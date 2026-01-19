@@ -1,0 +1,34 @@
+project_name: "Stroke_Triage_Prediction"
+
+# Đường dẫn dữ liệu
+data:
+  path: "/mnt/disk1/aiotlab/minhnn225043/Stroke/datasets/mimic-iv/final_dataset_for_ml/stroke_triage_binary_golden.csv"
+  target_col: "stroke_label"
+  test_size: 0.2
+  random_state: 42
+
+# Cấu hình Tuning
+optuna:
+  n_trials: 20           # Số lần thử nghiệm tìm tham số cho mỗi model (Tăng lên 100 nếu máy mạnh)
+  cv_folds: 5            # Số fold CV khi tuning
+
+# Danh sách model cần chạy
+# Các key này phải khớp với định nghĩa trong model_factory.py
+models_to_run:
+  # - "LogisticRegression"
+  # - "SVM"
+  # - "RandomForest"
+  # - "XGBoost"
+  # - "LightGBM"
+  # - "CatBoost"
+  # - "TabTransformer"
+  - "FTTransformer"
+
+dl_params:
+  epochs: 100
+  batch_size: 256
+  early_stopping_rounds: 10
+
+output:
+  result_dir: "./results"
+  log_dir: "./logs"

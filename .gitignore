@@ -1,0 +1,112 @@
+# =====================
+# Python
+# =====================
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+
+# Virtual environments
+venv/
+.env/
+.venv/
+env/
+conda-env/
+*.egg-info/
+
+# =====================
+# Jupyter
+# =====================
+.ipynb_checkpoints/
+*.nbconvert.ipynb
+
+# =====================
+# Logs & cache
+# =====================
+logs/
+*.log
+*.out
+*.err
+*.tmp
+
+# =====================
+# Data & experiments
+# =====================
+data/
+dataset/
+datasets/
+raw_data/
+processed_data/
+*.csv
+*.tsv
+*.parquet
+*.h5
+*.hdf5
+*.npz
+
+# =====================
+# Model checkpoints
+# =====================
+checkpoints/
+models/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# =====================
+# Results & outputs
+# =====================
+outputs/
+results/
+runs/          # tensorboard / wandb
+wandb/
+
+# =====================
+# Experiment configs
+# =====================
+config.local.*
+secrets.*
+*.key
+
+# =====================
+# IDE / Editor
+# =====================
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# =====================
+# OS
+# =====================
+.DS_Store
+Thumbs.db
+
+# =====================
+# LaTeX (paper / thesis)
+# =====================
+*.aux
+*.bbl
+*.blg
+*.log
+*.out
+*.toc
+*.synctex.gz
+
+# =====================
+# MIMIC / medical data (important)
+# =====================
+mimic/
+mimic-iv/
+*.dicom
+*.dcm
+
+# =====================
+# Others
+# =====================
+*.zip
+*.tar
+*.tar.gz
+*.7z
