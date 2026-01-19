@@ -15,7 +15,8 @@ class ModelFactory:
         if model_name == "XGBoost": return xgb.XGBClassifier
         if model_name == "LightGBM": return lgb.LGBMClassifier
         if model_name == "CatBoost": return cb.CatBoostClassifier
-        if model_name in ["TabTransformer", "FTTransformer"]: return PyTorchTabularWrapper
+        if model_name in ["TabTransformer", "FTTransformer", "StrokeFormer"]: # Thêm StrokeFormer
+            return PyTorchTabularWrapper
         raise ValueError(f"Unknown model: {model_name}")
 
     @staticmethod
@@ -83,6 +84,27 @@ class ModelFactory:
                 'early_stopping_patience': 5,  # ← NEW: Dừng sớm nếu không cải thiện
                 'use_scheduler': True,         # ← NEW: Tự động giảm learning rate
                 'device': None,                # ← Auto-detect GPU
+                'random_state': 42
+            }
+        
+        if model_name == "StrokeFormer":
+            return {
+                'model_name': model_name,
+                
+                # --- KHÓA CỨNG CÁC THAM SỐ KIẾN TRÚC THEO PRETRAIN ---
+                'dim': 192,        # BẮT BUỘC PHẢI LÀ 192 (để khớp weight)
+                'depth': 3,        # BẮT BUỘC PHẢI LÀ 3 (để khớp số layer)
+                'heads': 8,        # BẮT BUỘC PHẢI LÀ 8
+                # -----------------------------------------------------
+                
+                # Chỉ tune những cái này:
+                'learning_rate': trial.suggest_float('learning_rate', 1e-5, 1e-3, log=True),
+                'batch_size': 256,
+                'epochs': 1,
+                'attn_dropout': trial.suggest_float('attn_dropout', 0.1, 0.3),
+                'ff_dropout': trial.suggest_float('ff_dropout', 0.1, 0.3), # Thêm cái này nếu init có hỗ trợ
+                'pretrain_path': "./resources/weights/selected_layers.pth",
+                'freeze_transformer': False,
                 'random_state': 42
             }
             

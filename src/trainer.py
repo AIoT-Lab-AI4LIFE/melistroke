@@ -33,7 +33,7 @@ class Trainer:
         params = ModelFactory.get_optuna_trial(trial, model_name)
         
         # CRITICAL FIX: Inject num_cont TRƯỚC KHI khởi tạo model
-        if model_name in ["TabTransformer", "FTTransformer"]:
+        if model_name in ["TabTransformer", "FTTransformer", "StrokeFormer"]:
             params['num_cont'] = self.preprocessor.num_cont_features
             proc_type = "dl"
             cv_n_jobs = 1  # BẮT BUỘC = 1 cho Deep Learning
@@ -51,16 +51,6 @@ class Trainer:
             # CRITICAL: Khởi tạo model với FULL params ngay từ đầu
             model = model_cls(**params)
             
-            # DEBUG: Kiểm tra xem model có phải classifier không
-            if model_name in ["TabTransformer", "FTTransformer"]:
-                print(f"    [DEBUG] Model type: {type(model)}")
-                print(f"    [DEBUG] Has _estimator_type: {hasattr(model, '_estimator_type')}")
-                if hasattr(model, '_estimator_type'):
-                    print(f"    [DEBUG] _estimator_type value: {model._estimator_type}")
-                print(f"    [DEBUG] Has predict_proba: {hasattr(model, 'predict_proba')}")
-                from sklearn.base import is_classifier
-                print(f"    [DEBUG] is_classifier: {is_classifier(model)}")
-            
             # 3. Tạo pipeline
             pipeline = Pipeline([
                 ('preprocessor', self.preprocessor.get_pipeline(proc_type)),
@@ -70,7 +60,7 @@ class Trainer:
             # 4. Cross Validation - Tự implement để tránh clone issue
             cv = StratifiedKFold(n_splits=3, shuffle=True, random_state=42)
             
-            if model_name in ["TabTransformer", "FTTransformer"]:
+            if model_name in ["TabTransformer", "FTTransformer", "StrokeFormer"]:
                 # Manual CV cho DL models để tránh sklearn clone issues
                 from sklearn.metrics import roc_auc_score
                 scores = []
@@ -166,7 +156,7 @@ class Trainer:
             final_params[k] = v
         
         # Inject num_cont cho DL models
-        if model_name in ["TabTransformer", "FTTransformer"]:
+        if model_name in ["TabTransformer", "FTTransformer", "StrokeFormer"]:
             final_params['num_cont'] = self.preprocessor.num_cont_features
             final_params['model_name'] = model_name
             proc_type = "dl"
@@ -206,6 +196,15 @@ class Trainer:
         elif model_name in ["TabTransformer", "FTTransformer"]:
             final_params.setdefault('epochs', 15)
             final_params.setdefault('random_state', 42)
+
+        if model_name == "StrokeFormer":
+            final_params.setdefault('pretrain_path', "./resources/weights/selected_layers.pth")
+            final_params.setdefault('freeze_transformer', False)
+            final_params.setdefault('random_state', 42)
+            # Khóa cứng kiến trúc để khớp pretrain
+            final_params['dim'] = 192
+            final_params['depth'] = 3
+            final_params['heads'] = 8
         
         # Khởi tạo model với full params
         model_cls = ModelFactory.get_model_class(model_name)

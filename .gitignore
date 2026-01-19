@@ -110,3 +110,4 @@ mimic-iv/
 *.tar
 *.tar.gz
 *.7z
+tests/
