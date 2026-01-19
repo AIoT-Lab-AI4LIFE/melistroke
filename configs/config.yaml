@@ -9,8 +9,8 @@ data:
 
 # Cấu hình Tuning
 optuna:
-  n_trials: 1           # Số lần thử nghiệm tìm tham số cho mỗi model (Tăng lên 100 nếu máy mạnh)
-  cv_folds: 2            # Số fold CV khi tuning
+  n_trials: 20           # Số lần thử nghiệm tìm tham số cho mỗi model (Tăng lên 100 nếu máy mạnh)
+  cv_folds: 5            # Số fold CV khi tuning
 
 # Danh sách model cần chạy
 # Các key này phải khớp với định nghĩa trong model_factory.py
