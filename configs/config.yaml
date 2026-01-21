@@ -1,34 +1,91 @@
 project_name: "Stroke_Triage_Prediction"
 
-# Đường dẫn dữ liệu
-data:
-  path: "/mnt/disk1/aiotlab/minhnn225043/Stroke/datasets/mimic-iv/final_dataset_for_ml/stroke_triage_binary_golden.csv"
-  target_col: "stroke_label"
-  test_size: 0.2
+current_dataset: "mimic_stroke"
+
+datasets:
+  mimic_stroke:
+    path: "/mnt/disk1/aiotlab/minhnn225043/Stroke/datasets/mimic-iv/final_dataset_for_ml/stroke_triage_binary_golden.csv"
+    target_col: "stroke_label"
+    drop_cols: ["subject_id", "hadm_id", "detailed_label", "target_label"]
+    # Định nghĩa cứng các cột Category để Preprocessor không bị nhầm
+    categorical_columns: 
+      - "race"
+      - "gender"
+      - "Hypertension"
+      - "Atrial_Fibrillation"
+      - "Diabetes"
+      - "Smoking_History"
+      - "Ischemic_Heart_Disease"
+      - "ECG_Atrial_Fibrillation_24h"
+
+  # Ví dụ dataset mở rộng sau này
+  # another_dataset:
+  #   path: "..."
+  #   target_col: "label"
+  #   drop_cols: ["id"]
+  #   categorical_columns: ["sex", "city"]
+
+# 3. Chiến lược đánh giá (Outer Loop - Áp dụng cho cả ML và DL)
+cv_strategy:
+  n_folds: 5
   random_state: 42
 
-# Cấu hình Tuning
-optuna:
-  n_trials: 20           # Số lần thử nghiệm tìm tham số cho mỗi model (Tăng lên 100 nếu máy mạnh)
-  cv_folds: 5            # Số fold CV khi tuning
+# 4. Cấu hình ML Tuning (Inner Loop)
+ml_tuning:
+  n_trials: 20
+  cv_inner: 3
 
-# Danh sách model cần chạy
-# Các key này phải khớp với định nghĩa trong model_factory.py
+# 5. Danh sách Model chạy
 models_to_run:
-  # - "LogisticRegression"
-  # - "SVM"
-  # - "RandomForest"
+  # ML
   # - "XGBoost"
   # - "LightGBM"
   # - "CatBoost"
-  # - "TabTransformer"
+  # - "RandomForest"
+  # - "LogisticRegression"
+  # - "SVM"
+  
+  # DL
+  - "StrokeFormer"
+  - "TabTransformer"
   - "FTTransformer"
 
+# 6. Tham số cố định cho DL (Fixed Params & Training Settings)
 dl_params:
-  epochs: 100
-  batch_size: 256
-  early_stopping_rounds: 10
+  # Cài đặt chung cho vòng lặp train DL
+  train_settings:
+    epochs: 100
+    batch_size: 256
+    early_stopping_patience: 10
+    val_split_ratio: 0.125 # 12.5% của tập Pool (80%) -> ~10% tổng data làm Validation
+  
+  # Tham số từng model
+  StrokeFormer:
+    dim: 192
+    depth: 3
+    heads: 8
+    learning_rate: 0.0001
+    attn_dropout: 0.2
+    pretrain_path: "./resources/weights/selected_layers.pth"
+    freeze_transformer: False
 
+  TabTransformer:
+    dim: 32
+    depth: 6
+    heads: 8
+    learning_rate: 0.0001
+    attn_dropout: 0.1
+    ff_dropout: 0.1
+
+  FTTransformer:
+    dim: 192
+    depth: 3
+    heads: 8
+    learning_rate: 0.0001
+    attn_dropout: 0.2
+    ff_dropout: 0.1
+
+# 7. Cấu hình đầu ra
 output:
-  result_dir: "./results"
-  log_dir: "./logs"
+  result_dir: "./results_v2"
+  log_dir: "./logs_v2"

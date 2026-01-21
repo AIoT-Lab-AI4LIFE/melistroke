@@ -29,6 +29,7 @@ logs/
 *.out
 *.err
 *.tmp
+logs_*/
 
 # =====================
 # Data & experiments
@@ -62,6 +63,7 @@ outputs/
 results/
 runs/          # tensorboard / wandb
 wandb/
+results_*/
 
 # =====================
 # Experiment configs
@@ -110,3 +112,4 @@ mimic-iv/
 *.tar
 *.tar.gz
 *.7z
+tests/
