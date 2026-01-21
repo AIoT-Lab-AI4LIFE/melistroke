@@ -5,42 +5,85 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.svm import SVC
 from sklearn.ensemble import RandomForestClassifier
 from src.dl_wrappers import PyTorchTabularWrapper
+from functools import partial 
 
 class ModelFactory:
-    @staticmethod
-    def get_model_class(model_name):
-        if model_name == "LogisticRegression": return LogisticRegression
-        if model_name == "SVM": return SVC
-        if model_name == "RandomForest": return RandomForestClassifier
-        if model_name == "XGBoost": return xgb.XGBClassifier
-        if model_name == "LightGBM": return lgb.LGBMClassifier
-        if model_name == "CatBoost": return cb.CatBoostClassifier
-        if model_name in ["TabTransformer", "FTTransformer", "StrokeFormer"]: # Thêm StrokeFormer
-            return PyTorchTabularWrapper
-        raise ValueError(f"Unknown model: {model_name}")
 
     @staticmethod
-    def get_optuna_trial(trial, model_name):
+    def get_model(model_name, dl_config=None):
+        """
+        - Với DL: Trả về Instance.
+        - Với ML: Trả về 'Configured Class' (đã gắn sẵn tham số cố định).
+        """
+        # --- DEEP LEARNING MODELS ---
+        if model_name in ["StrokeFormer", "TabTransformer", "FTTransformer"]:
+            # (Giữ nguyên code cũ của phần DL)
+            common = dl_config['train_settings']
+            spec = dl_config[model_name]
+            return PyTorchTabularWrapper(
+                model_name=model_name,
+                batch_size=common['batch_size'],
+                epochs=common['epochs'],
+                early_stopping_patience=common['early_stopping_patience'],
+                val_split_ratio=common['val_split_ratio'],
+                dim=spec['dim'],
+                depth=spec['depth'],
+                heads=spec['heads'],
+                learning_rate=spec['learning_rate'],
+                attn_dropout=spec.get('attn_dropout', 0.1),
+                ff_dropout=spec.get('ff_dropout', 0.1),
+                pretrain_path=spec.get('pretrain_path', None),
+                freeze_transformer=spec.get('freeze_transformer', False)
+            )
+
+        # --- MACHINE LEARNING MODELS (SỬ DỤNG PARTIAL) ---
+        # Tại đây ta gắn cứng các tham số bắt buộc (như probability=True cho SVM)
+        # Trainer chỉ cần gọi model_cls(**optuna_params) là xong.
+        
+        if model_name == "XGBoost": 
+            return partial(xgb.XGBClassifier, n_jobs=8, scale_pos_weight=2.0, eval_metric='logloss', random_state=42)
+        
+        if model_name == "LightGBM": 
+            return partial(lgb.LGBMClassifier, n_jobs=8, class_weight='balanced', verbose=-1, random_state=42)
+        
+        if model_name == "CatBoost": 
+            return partial(cb.CatBoostClassifier, allow_writing_files=False, verbose=0, auto_class_weights='Balanced', random_state=42)
+        
+        if model_name == "RandomForest": 
+            return partial(RandomForestClassifier, n_jobs=8, class_weight='balanced', random_state=42)
+        
+        if model_name == "LogisticRegression": 
+            return partial(LogisticRegression, solver='liblinear', class_weight='balanced', random_state=42)
+        
+        if model_name == "SVM": 
+            # ✅ FIX LỖI TẠI ĐÂY: Luôn bật probability=True
+            return partial(SVC, probability=True, class_weight='balanced', random_state=42)
+        
+        raise ValueError(f"Unknown model: {model_name}")
+    
+    @staticmethod
+    def get_ml_space(trial, model_name):
+        """
+        Chỉ chứa các tham số cần Tuning (Search Space).
+        Các tham số cố định đã được chuyển lên get_model.
+        """
         if model_name == "LogisticRegression":
             return {
-                'C': trial.suggest_float('C', 1e-4, 10.0, log=True),
-                'solver': 'liblinear', 'class_weight': 'balanced', 'random_state': 42
+                'C': trial.suggest_float('C', 1e-4, 10.0, log=True)
             }
         
         if model_name == "SVM":
             return {
                 'C': trial.suggest_float('C', 0.1, 100.0, log=True),
                 'kernel': trial.suggest_categorical('kernel', ['linear', 'rbf']),
-                'gamma': trial.suggest_categorical('gamma', ['scale', 'auto']),
-                'probability': True, 'class_weight': 'balanced', 'random_state': 42
+                'gamma': trial.suggest_categorical('gamma', ['scale', 'auto'])
             }
 
         if model_name == "RandomForest":
             return {
                 'n_estimators': trial.suggest_int('n_estimators', 100, 300),
                 'max_depth': trial.suggest_int('max_depth', 5, 20),
-                'min_samples_split': trial.suggest_int('min_samples_split', 2, 10),
-                'class_weight': 'balanced', 'n_jobs': -1, 'random_state': 42
+                'min_samples_split': trial.suggest_int('min_samples_split', 2, 10)
             }
 
         if model_name == "XGBoost":
@@ -49,63 +92,21 @@ class ModelFactory:
                 'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.2),
                 'max_depth': trial.suggest_int('max_depth', 3, 8),
                 'subsample': trial.suggest_float('subsample', 0.6, 1.0),
-                'colsample_bytree': trial.suggest_float('colsample_bytree', 0.6, 1.0),
-                'scale_pos_weight': 2.0, 'n_jobs': -1, 'random_state': 42, 'eval_metric': 'logloss'
+                'colsample_bytree': trial.suggest_float('colsample_bytree', 0.6, 1.0)
             }
 
         if model_name == "LightGBM":
             return {
                 'n_estimators': trial.suggest_int('n_estimators', 100, 500),
                 'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.2),
-                'num_leaves': trial.suggest_int('num_leaves', 20, 100),
-                'class_weight': 'balanced', 'n_jobs': -1, 'random_state': 42, 'verbose': -1
+                'num_leaves': trial.suggest_int('num_leaves', 20, 100)
             }
 
         if model_name == "CatBoost":
             return {
                 'iterations': trial.suggest_int('iterations', 100, 500),
                 'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.2),
-                'depth': trial.suggest_int('depth', 4, 8),
-                'auto_class_weights': 'Balanced', 'allow_writing_files': False, 'verbose': 0, 'random_state': 42
-            }
-        
-        # ✅ OPTIMIZED: Giảm epochs, thêm early stopping, GPU support
-        if model_name in ["TabTransformer", "FTTransformer"]:
-            return {
-                'model_name': model_name,
-                'dim': trial.suggest_categorical('dim', [32, 64]),
-                'depth': trial.suggest_int('depth', 1, 3),
-                'heads': 4,
-                'learning_rate': trial.suggest_float('learning_rate', 1e-4, 5e-4, log=True),
-                'batch_size': trial.suggest_categorical('batch_size', [128, 256]),  # ← Tăng batch size cho GPU
-                'epochs': 30,  # ← Giảm xuống, vì có early stopping
-                'attn_dropout': trial.suggest_float('attn_dropout', 0.0, 0.3),
-                'ff_dropout': trial.suggest_float('ff_dropout', 0.0, 0.3),
-                'early_stopping_patience': 5,  # ← NEW: Dừng sớm nếu không cải thiện
-                'use_scheduler': True,         # ← NEW: Tự động giảm learning rate
-                'device': None,                # ← Auto-detect GPU
-                'random_state': 42
-            }
-        
-        if model_name == "StrokeFormer":
-            return {
-                'model_name': model_name,
-                
-                # --- KHÓA CỨNG CÁC THAM SỐ KIẾN TRÚC THEO PRETRAIN ---
-                'dim': 192,        # BẮT BUỘC PHẢI LÀ 192 (để khớp weight)
-                'depth': 3,        # BẮT BUỘC PHẢI LÀ 3 (để khớp số layer)
-                'heads': 8,        # BẮT BUỘC PHẢI LÀ 8
-                # -----------------------------------------------------
-                
-                # Chỉ tune những cái này:
-                'learning_rate': trial.suggest_float('learning_rate', 1e-5, 1e-3, log=True),
-                'batch_size': 256,
-                'epochs': 50,
-                'attn_dropout': trial.suggest_float('attn_dropout', 0.1, 0.3),
-                'ff_dropout': trial.suggest_float('ff_dropout', 0.1, 0.3), # Thêm cái này nếu init có hỗ trợ
-                'pretrain_path': "./resources/weights/selected_layers.pth",
-                'freeze_transformer': False,
-                'random_state': 42
+                'depth': trial.suggest_int('depth', 4, 8)
             }
             
         return {}
