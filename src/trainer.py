@@ -89,9 +89,18 @@ class Trainer:
         
         metrics = calculate_metrics(self.y_test, y_pred, y_prob)
         
-        # --- SỬA: Log đầy đủ chỉ số ---
+        # Log metrics 
         log_msg = f"   -> Fold {fold_id} Results: "
         log_msg += ", ".join([f"{k}={v:.4f}" for k, v in metrics.items()])
         self.log.info(log_msg)
+
+        fold_model_path = os.path.join(self.model_dir, f"{model_name}_fold{fold_id}.joblib")
+        joblib.dump(pipeline, fold_model_path)
+        
+        # Lưu đè file chính (để run_analysis.py đọc được file mới nhất)
+        main_model_path = os.path.join(self.model_dir, f"{model_name}.joblib")
+        joblib.dump(pipeline, main_model_path)
+        
+        self.log.info(f"   -> Saved model to: {main_model_path}")
         
         return metrics

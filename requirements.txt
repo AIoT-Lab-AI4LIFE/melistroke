@@ -10,3 +10,5 @@ tqdm
 torch
 tab-transformer-pytorch
 seaborn
+shap
+matplotlib
