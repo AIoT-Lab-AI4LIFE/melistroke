@@ -46,9 +46,9 @@ models_to_run:
   - "SVM"
   
   # DL
-  # - "StrokeFormer"
-  # - "TabTransformer"
-  # - "FTTransformer"
+  - "StrokeFormer"
+  - "TabTransformer"
+  - "FTTransformer"
 
 # 6. Tham số cố định cho DL (Fixed Params & Training Settings)
 dl_params:
