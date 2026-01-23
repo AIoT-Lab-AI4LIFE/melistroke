@@ -1,0 +1,228 @@
+# ============================================
+# ENSEMBLE CONFIGURATION (SOTA Version)
+# ============================================
+
+ensemble:
+  enable: true
+  
+  # Models để sử dụng trong ensemble
+  selected_models:
+    - "XGBoost"
+    - "LightGBM"
+    - "CatBoost"
+    - "StrokeFormer"
+    - "TabTransformer"
+  
+  # === 1. DIVERSITY ANALYSIS ===
+  diversity_analysis:
+    enable: true
+    # Loại bỏ models có correlation > threshold
+    correlation_threshold: 0.95
+    # Tính diversity metrics (Q-statistic, disagreement, etc.)
+    compute_metrics: true
+    # Tự động chọn subset models có diversity cao nhất
+    auto_select_diverse: false
+    min_models: 3
+    max_models: 7
+  
+  # === 2. CALIBRATION ===
+  calibration:
+    enable: true
+    method: "isotonic"  # "isotonic", "platt", "beta", "temperature"
+    # Calibrate trên validation set riêng (không phải test)
+    use_holdout: true
+    holdout_ratio: 0.2
+  
+  # === 3. WEIGHTED ENSEMBLE (Improved) ===
+  weighted:
+    enable: true
+    
+    # CRITICAL FIX: Tối ưu trọng số PER-FOLD để tránh leakage
+    optimization_mode: "per_fold"  # "per_fold", "global", "nested_cv"
+    
+    # Objective function - KHỚP VỚI TRAINER.PY (đang tune base models theo F1)
+    objective: "f1"  # "neg_log_loss", "auc", "f1", "brier_score"
+    # Nếu trainer.py tune theo AUC thì đổi thành "auc"
+    
+    # Optimization method
+    method: "differential_evolution"  # "SLSQP", "differential_evolution", "bayesian"
+    
+    # Constraints
+    constraints:
+      min_weight: 0.0
+      max_weight: 1.0
+      sum_to_one: true
+      # Regularization để tránh overfitting
+      l1_penalty: 0.01  # Khuyến khích sparse weights
+    
+    # Ensemble averaging methods
+    averaging:
+      - "arithmetic"   # Simple weighted average
+      - "geometric"    # Geometric mean (better for probabilities)
+      - "harmonic"     # Harmonic mean
+      - "rank"         # Rank averaging (robust to outliers)
+  
+  # === 4. STACKING ENSEMBLE (Multi-level) ===
+  stacking:
+    enable: true
+    
+    # Meta-learner options
+    meta_learners:
+      # Layer 1: Multiple meta-learners
+      layer1:
+        - name: "LogisticRegression"
+          params:
+            C: 1.0
+            max_iter: 1000
+            class_weight: "balanced"
+        
+        - name: "LightGBM"
+          params:
+            n_estimators: 100
+            learning_rate: 0.05
+            max_depth: 3
+            num_leaves: 7
+        
+        - name: "XGBoost"
+          params:
+            n_estimators: 100
+            learning_rate: 0.05
+            max_depth: 3
+      
+      # Layer 2: Final meta-learner (nếu dùng multi-layer)
+      layer2:
+        enable: false
+        name: "LogisticRegression"
+        params:
+          C: 0.1
+    
+    # Feature engineering cho stacking
+    feature_engineering:
+      # Sử dụng raw predictions
+      use_predictions: true
+      
+      # Thêm các features từ predictions
+      add_features:
+        # Statistics
+        - "mean"
+        - "std"
+        - "min"
+        - "max"
+        - "median"
+        
+        # Interactions
+        - "pairwise_product"      # P1 * P2
+        - "pairwise_difference"   # |P1 - P2|
+        - "pairwise_max"          # max(P1, P2)
+        
+        # Ranking
+        - "rank"                  # Rank of each prediction
+        - "rank_normalized"       # Rank / n_models
+      
+      # Polynomial features
+      polynomial_degree: 2
+      interaction_only: true
+    
+    # Cross-validation cho meta-learner
+    meta_cv:
+      strategy: "stratified_kfold"  # "stratified_kfold", "repeated_kfold"
+      n_folds: 5
+      n_repeats: 1  # Nếu dùng repeated
+  
+  # === 5. BLENDING ===
+  blending:
+    enable: true
+    # Holdout set ratio cho blending
+    holdout_ratio: 0.2
+    stratify: true
+    
+    # Blending methods
+    methods:
+      - "average"
+      - "weighted_by_performance"  # Weight theo AUC của từng model
+      - "meta_learner"             # Giống stacking nhưng train/holdout
+  
+  # === 6. ADVANCED METHODS ===
+  advanced:
+    # Dynamic Weighting: Trọng số thay đổi theo đặc điểm input
+    dynamic_weighting:
+      enable: false
+      method: "clustering"  # "clustering", "neural_network"
+      n_clusters: 5
+    
+    # Snapshot Ensemble: Ensemble các checkpoint của cùng 1 model
+    snapshot_ensemble:
+      enable: false
+      models: ["StrokeFormer"]
+      n_snapshots: 5
+    
+    # Pseudo-labeling: Dùng ensemble predictions để label unlabeled data
+    pseudo_labeling:
+      enable: false
+      confidence_threshold: 0.9
+    
+    # Test-Time Augmentation Ensemble
+    tta_ensemble:
+      enable: false
+      n_augmentations: 5
+  
+  # === 7. SELECTION STRATEGIES ===
+  model_selection:
+    # Greedy forward selection
+    greedy_selection:
+      enable: true
+      metric: "auc"
+      start_with_best: true
+      max_models: 5
+    
+    # Backward elimination
+    backward_elimination:
+      enable: false
+      metric: "auc"
+      min_models: 3
+    
+    # Genetic Algorithm
+    genetic_algorithm:
+      enable: false
+      population_size: 20
+      n_generations: 50
+      mutation_rate: 0.1
+  
+  # === 8. EVALUATION ===
+  evaluation:
+    # Metrics để đánh giá ensemble
+    metrics:
+      - "accuracy"
+      - "precision"
+      - "recall"
+      - "f1"
+      - "auc"
+      - "log_loss"
+      - "brier_score"
+    
+    # Confidence intervals
+    confidence_interval: 0.95
+    n_bootstrap: 1000
+    
+    # Statistical tests
+    statistical_tests:
+      enable: true
+      # So sánh ensemble vs best single model
+      tests:
+        - "mcnemar"
+        - "wilcoxon"
+        - "permutation"
+  
+  # === 9. OUTPUT ===
+  output:
+    save_predictions: true
+    save_weights: true
+    save_meta_models: true
+    
+    # Visualization
+    plots:
+      - "weight_distribution"
+      - "diversity_matrix"
+      - "calibration_curve"
+      - "prediction_distribution"
+      - "performance_comparison"
