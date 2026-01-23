@@ -12,3 +12,4 @@ tab-transformer-pytorch
 seaborn
 shap
 matplotlib
+transformers
