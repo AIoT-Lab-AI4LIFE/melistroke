@@ -408,7 +408,7 @@ class NoteTrainer:
         )
         
         if os.path.exists(checkpoint_path):
-            checkpoint = torch.load(checkpoint_path, map_location=self.device)
+            checkpoint = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
             self.model.load_state_dict(checkpoint['model_state_dict'])
             print(f"   ✅ Loaded best checkpoint from epoch {checkpoint['epoch']+1}")
         else:
@@ -427,7 +427,7 @@ class NoteTrainer:
         
         self.logger.info(f"Resuming from checkpoint: {checkpoint_path}")
         
-        checkpoint = torch.load(checkpoint_path, map_location=self.device)
+        checkpoint = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
         
         # Restore model, optimizer, scheduler states
         self.model.load_state_dict(checkpoint['model_state_dict'])
