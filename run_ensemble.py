@@ -199,6 +199,17 @@ def main():
             
             report_results(logger, f"WEIGHTED ({avg_method})", we_metrics_list)
             
+            we_summary = report_results(logger, f"WEIGHTED ({avg_method})", we_metrics_list)
+            # Lưu vào all_results để sau này append vào summary CSV
+            all_results['weighted_ensemble'][avg_method] = {
+                'metrics': {
+                    k: {'mean': we_summary[k], 'std': np.std([m[k] for m in we_metrics_list])}
+                    for k in we_summary
+                }
+            }
+            # Optional: lưu thêm fold-level nếu cần
+            all_results['weighted_ensemble'][avg_method]['per_fold'] = we_metrics_list
+
             # Save weights
             save_weights(config, we.global_weights, we.models, f"weighted_{avg_method}", 
             ensemble_dir, threshold=we.optimal_threshold)
@@ -228,6 +239,18 @@ def main():
             st_metrics_list.append(metrics)
         
         report_results(logger, "STACKING ENSEMBLE", st_metrics_list)
+
+        # === THÊM ĐOẠN NÀY ===
+        st_summary = report_results(logger, "STACKING ENSEMBLE", st_metrics_list)
+        # Lưu vào all_results để append vào summary CSV và dùng trong comparison
+        all_results['stacking_ensemble'] = {
+            'metrics': {
+                k: {'mean': st_summary[k], 'std': np.std([m[k] for m in st_metrics_list])}
+                for k in st_summary
+            }
+        }
+        # Optional: lưu per_fold
+        all_results['stacking_ensemble']['per_fold'] = st_metrics_list
         
         # Save stacking model
         import joblib
