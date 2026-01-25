@@ -45,7 +45,9 @@ class FusionTrainer:
                 batch = {k: v.to(self.device) for k, v in batch.items()}
                 
                 self.optimizer.zero_grad()
-                logits = self.model(batch).squeeze()
+                
+                logits = self.model(batch)          # [B, 1] hoặc [B]
+                logits = logits.squeeze(-1) if logits.dim() > 1 else logits  # Đảm bảo [B]
                 loss = self.criterion(logits, batch['label'])
                 
                 loss.backward()
@@ -106,8 +108,10 @@ class FusionTrainer:
             for batch in self.val_loader:
                 batch = {k: v.to(self.device) for k, v in batch.items()}
                 
-                logits = self.model(batch).squeeze()
+                logits = self.model(batch)
+                logits = logits.squeeze(-1) if logits.dim() > 1 else logits
                 loss = self.criterion(logits, batch['label'])
+
                 total_loss += loss.item()
                 
                 prob = torch.sigmoid(logits)
