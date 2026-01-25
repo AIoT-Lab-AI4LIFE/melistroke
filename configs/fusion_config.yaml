@@ -1,0 +1,102 @@
+project_name: "Stroke_Multimodal_Fusion"
+
+# Tên thí nghiệm hiện tại (sẽ dùng tạo tên thư mục kết quả)
+run_experiment: "exp03_strokeformer_clinicalbert_cross_attention"
+
+paths:
+  # Folder gốc để lưu kết quả fusion
+  root_output_dir: "./results_fusion"
+  
+  # Đường dẫn dữ liệu (như config cũ)
+  tabular_path: "/mnt/disk1/aiotlab/minhnn225043/Stroke/datasets/mimic-iv/final_dataset_for_ml/stroke_triage_binary_golden.csv"
+  note_path: "/mnt/disk1/aiotlab/minhnn225043/Stroke/datasets/mimic-iv/final_dataset_for_ml/stroke_clinical_notes.csv"
+  
+  # Thông tin cột
+  id_col: "hadm_id"
+  target_col: "stroke_label"
+  # Cột category dùng cho tabular (copy từ config cũ để đảm bảo khớp thứ tự)
+  cat_cols: ["race", "gender", "Hypertension", "Atrial_Fibrillation", "Diabetes", "Smoking_History", "Ischemic_Heart_Disease", "ECG_Atrial_Fibrillation_24h"]
+  
+  text_col_clinical: "clinical_text"
+  text_col_radiology: "rad_text"
+
+# Định nghĩa các thí nghiệm
+experiments:
+  exp01_strokeformer_clinicalbert_concat:
+    fusion:
+      strategy: "concatenation" # concat, gated
+      dim: 128
+      dropout: 0.2
+    
+    backbones:
+      tabular:
+        type: "StrokeFormer"
+        checkpoint_dir: "./results_v3/models/"
+        input_dim: 192
+        freeze: true
+      
+      text:
+        type: "ClinicalBERT"
+        checkpoint_dir: "./results_text/clinical_bert_base/models/"
+        input_dim: 768
+        freeze: true
+    
+    training:
+      batch_size: 16
+      learning_rate: 5.0e-5
+      epochs: 20
+      patience: 5
+  
+  exp02_strokeformer_clinicalbert_gated:
+    fusion:
+      strategy: "gated"
+      dim: 128
+      dropout: 0.2
+      gate_dim: 256
+    backbones:
+      tabular:
+        type: "StrokeFormer"
+        checkpoint_dir: "./results_v3/models/"
+        input_dim: 192
+        freeze: true
+      text:
+        type: "ClinicalBERT"
+        checkpoint_dir: "./results_text/clinical_bert_base/models/"
+        input_dim: 768
+        freeze: true
+    training:
+      batch_size: 16
+      learning_rate: 5.0e-5
+      epochs: 20
+      patience: 5
+
+  exp03_strokeformer_clinicalbert_cross_attention:
+    fusion:
+      strategy: "cross_attention"
+      dim: 128
+      dropout: 0.2
+      gate_dim: 256
+      num_attention_heads: 4
+      attention_layers: 2
+    backbones:
+      tabular:
+        type: "StrokeFormer"
+        checkpoint_dir: "./results_v3/models/"
+        input_dim: 192
+        freeze: true
+      text:
+        type: "ClinicalBERT"
+        checkpoint_dir: "./results_text/clinical_bert_base/models/"
+        input_dim: 768
+        freeze: true
+    training:
+      batch_size: 16
+      learning_rate: 5.0e-5
+      epochs: 20
+      patience: 5
+
+
+cv:
+  n_folds: 5
+  random_state: 42
+  val_split: 0.125

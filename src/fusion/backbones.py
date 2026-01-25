@@ -1,0 +1,99 @@
+import torch
+import torch.nn as nn
+import joblib
+import os
+from src.strokeformer_core.model import FITransformer
+from src.text.model_factory import TextModelFactory
+
+class BackboneFactory:
+    @staticmethod
+    def get_tabular(config, fold_id):
+        # Load logic cho StrokeFormer
+        type_name = config['backbones']['tabular']['type']
+        if type_name == "StrokeFormer":
+            return StrokeFormerBackbone(config, fold_id)
+        raise ValueError(f"Unknown Tabular Backbone: {type_name}")
+
+    @staticmethod
+    def get_text(config, fold_id):
+        # Load logic cho ClinicalBERT
+        type_name = config['backbones']['text']['type']
+        if type_name == "ClinicalBERT":
+            return ClinicalBertBackbone(config, fold_id)
+        raise ValueError(f"Unknown Text Backbone: {type_name}")
+
+class StrokeFormerBackbone(nn.Module):
+    def __init__(self, config, fold_id):
+        super().__init__()
+        model_dir = config['backbones']['tabular']['checkpoint_dir']
+        # Tìm file joblib
+        path = os.path.join(model_dir, f"StrokeFormer_fold{fold_id}.joblib")
+        if not os.path.exists(path):
+             path = os.path.join(model_dir, "StrokeFormer.joblib")
+        
+        print(f"   [Backbone] Loading Tabular: {path}")
+        self._load_from_joblib(path)
+        
+        if config['backbones']['tabular']['freeze']:
+            for p in self.model.parameters(): p.requires_grad = False
+            self.model.eval()
+
+    def _load_from_joblib(self, path):
+        pipeline = joblib.load(path)
+        # Truy cập vào wrapper gốc
+        wrapper = pipeline.named_steps['clf']
+        
+        # Khởi tạo lại model FITransformer dựa trên config đã lưu trong wrapper
+        self.model = FITransformer(
+            n_num_features=wrapper.num_cont,
+            cat_cardinalities=wrapper.categories_,
+            d_token=wrapper.dim,
+            n_blocks=wrapper.depth,
+            n_heads=wrapper.heads,
+            attention_dropout=wrapper.attn_dropout,
+            # === SỬA LỖI TẠI ĐÂY (ffn_dropout -> ff_dropout) ===
+            ffn_dropout=wrapper.ff_dropout 
+            # ====================================================
+        )
+        
+        # Load state dict
+        self.model.load_state_dict(wrapper.model_.state_dict())
+        
+        # Monkey Patch để lấy embedding (bỏ qua head)
+        self.model.forward = self._forward_features.__get__(self.model, FITransformer)
+
+    @staticmethod
+    def _forward_features(self, x_num, x_cat):
+        x = self.feature_tokenizer(x_num, x_cat)
+        x = self.cls_token(x) 
+        for block in self.blocks: x = block(x)
+        # Trả về CLS token (token cuối cùng)
+        return x[:, -1, :] 
+
+    def forward(self, x_cont, x_cat):
+        return self.model(x_cont, x_cat)
+
+class ClinicalBertBackbone(nn.Module):
+    def __init__(self, config, fold_id):
+        super().__init__()
+        model_dir = config['backbones']['text']['checkpoint_dir']
+        path = os.path.join(model_dir, f"best_fold_{fold_id}.pth")
+        
+        print(f"   [Backbone] Loading Text: {path}")
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Checkpoint not found: {path}")
+            
+        ckpt = torch.load(path, map_location='cpu', weights_only=False)
+        self.model = TextModelFactory.create_model(ckpt['config'])
+        self.model.load_state_dict(ckpt['model_state_dict'])
+        
+        if config['backbones']['text']['freeze']:
+            for p in self.model.parameters(): p.requires_grad = False
+            self.model.eval()
+
+    def forward(self, input_ids, attention_mask):
+        outputs = self.model.backbone(input_ids, attention_mask)
+        # Smart Pooling
+        if hasattr(outputs, 'pooler_output') and outputs.pooler_output is not None:
+            return outputs.pooler_output
+        return outputs.last_hidden_state[:, 0, :]

@@ -1,0 +1,98 @@
+import torch
+import torch.nn as nn
+
+class FusionClassifier(nn.Module):
+    def __init__(self, tab_backbone, text_backbone, config):
+        super().__init__()
+        self.tab = tab_backbone
+        self.text = text_backbone
+        self.strategy = config['fusion']['strategy']
+        
+        dim_tab = config['backbones']['tabular']['input_dim']   # thường là 192
+        dim_text = config['backbones']['text']['input_dim']     # thường là 768
+        dim_fusion = config['fusion']['dim']                    # 128
+        dropout = config['fusion']['dropout']
+        
+        # Projection layers để align dims (dùng chung cho gated & cross_attention)
+        gate_dim = config['fusion'].get('gate_dim', 256)
+        self.proj_tab = nn.Linear(dim_tab, gate_dim)
+        self.proj_text = nn.Linear(dim_text, gate_dim)
+        
+        # Chọn fused_dim dựa trên strategy
+        if self.strategy == "concatenation":
+            fused_dim = dim_tab + dim_text  # 960
+        elif self.strategy == "gated":
+            self.gate_mlp = nn.Sequential(
+                nn.Linear(gate_dim * 2, gate_dim),
+                nn.ReLU(),
+                nn.Linear(gate_dim, gate_dim),
+                nn.Sigmoid()
+            )
+            fused_dim = gate_dim
+        elif self.strategy == "cross_attention":
+            num_heads = config['fusion'].get('num_attention_heads', 4)
+            num_layers = config['fusion'].get('attention_layers', 2)
+            self.cross_attn_layers = nn.ModuleList([
+                CrossAttentionLayer(gate_dim, num_heads, dropout)
+                for _ in range(num_layers)
+            ])
+            fused_dim = gate_dim * 2  # concat hai hướng
+        else:
+            raise ValueError(f"Unknown fusion strategy: {self.strategy}")
+        
+        # MLP head chung
+        self.head = nn.Sequential(
+            nn.Linear(fused_dim, dim_fusion),
+            nn.BatchNorm1d(dim_fusion),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim_fusion, 1)
+        )
+
+    def forward(self, batch):
+        v_tab = self.tab(batch['tab_cont'], batch['tab_cat'])
+        v_text = self.text(batch['text_input_ids'], batch['text_attention_mask'])
+        
+        if self.strategy != "concatenation":
+            p_tab = self.proj_tab(v_tab)
+            p_text = self.proj_text(v_text)
+        
+        if self.strategy == "concatenation":
+            combined = torch.cat([v_tab, v_text], dim=1)
+        elif self.strategy == "gated":
+            gate_input = torch.cat([p_tab, p_text], dim=1)
+            z = self.gate_mlp(gate_input)
+            combined = z * p_tab + (1 - z) * p_text
+        elif self.strategy == "cross_attention":
+            # Treat as sequence length 1
+            fused_tab = p_tab.unsqueeze(1)   # [B, 1, D]
+            fused_text = p_text.unsqueeze(1) # [B, 1, D]
+            
+            for layer in self.cross_attn_layers:
+                fused_tab = layer(fused_tab, fused_text)
+                fused_text = layer(fused_text, fused_tab)
+            
+            combined = torch.cat([
+                fused_tab.squeeze(1),
+                fused_text.squeeze(1)
+            ], dim=1)
+        
+        logits = self.head(combined)
+        return logits
+    
+
+class CrossAttentionLayer(nn.Module):
+    def __init__(self, dim, num_heads, dropout=0.1):
+        super().__init__()
+        self.attn = nn.MultiheadAttention(
+            embed_dim=dim,
+            num_heads=num_heads,
+            dropout=dropout,
+            batch_first=True
+        )
+        self.norm = nn.LayerNorm(dim)
+        self.dropout = nn.Dropout(dropout)
+    
+    def forward(self, query, key_value):
+        attn_output, _ = self.attn(query, key_value, key_value)
+        return self.norm(query + self.dropout(attn_output))
