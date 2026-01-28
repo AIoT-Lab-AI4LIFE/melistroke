@@ -49,10 +49,40 @@ def main():
     
     # 1. Load Data
     loader = DataLoader(config)
-    X, y = loader.load_data()
+    X_base, y_base = loader.load_data()
+    folds = None
+    
+    # === FAIRNESS FIX: align với text folds snapshot nếu có ===
+    SNAPSHOT_PATH = "configs/text_folds_snapshot.csv"
+    if os.path.exists(SNAPSHOT_PATH):
+        df_snapshot = pd.read_csv(SNAPSHOT_PATH)
+        logger.info(f"   📖 Loaded snapshot folds: {len(df_snapshot)} rows")
+        
+        # Đọc lại data gốc để lấy hadm_id và ghép fold_id
+        df_full = pd.read_csv(loader.data_path)
+        df_full.replace([np.inf, -np.inf], np.nan, inplace=True)
+        
+        df_merged = df_full.merge(df_snapshot[['hadm_id', 'fold_id']], on='hadm_id', how='inner')
+        logger.info(f"   ✅ Aligned ensemble dataset size: {len(df_merged)}")
+        
+        folds = df_merged['fold_id'].values
+        cols_to_drop = loader.drop_cols + ['fold_id', 'hadm_id', loader.target_col]
+        X = df_merged.drop(columns=[c for c in cols_to_drop if c in df_merged.columns], errors='ignore')
+        y = df_merged[loader.target_col]
+        
+        # Cho phép override model_dir để dùng models train trên snapshot
+        default_model_dir = config['ensemble'].get('model_dir') or "./results_tabular_filter_data/models"
+        config['ensemble']['model_dir'] = default_model_dir
+        logger.info(f"   📦 Using base models from: {config['ensemble']['model_dir']}")
+    else:
+        logger.warning(f"Snapshot not found at {SNAPSHOT_PATH}, falling back to standard StratifiedKFold.")
+        X, y = X_base, y_base
+        default_model_dir = config['ensemble'].get('model_dir') or os.path.join(config['output']['result_dir'], 'models')
+        config['ensemble']['model_dir'] = default_model_dir
+        logger.info(f"   📦 Using base models from: {config['ensemble']['model_dir']}")
     
     # 2. Generate OOF predictions
-    oof_gen = OOFGenerator(X, y, logger, config)
+    oof_gen = OOFGenerator(X, y, logger, config, folds=folds)
     all_folds_data = oof_gen.get_fold_predictions()
     
     # ============================================

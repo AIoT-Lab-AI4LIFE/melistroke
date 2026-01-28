@@ -22,53 +22,53 @@ paths:
 
 # Định nghĩa các thí nghiệm
 experiments:
-  exp01_strokeformer_clinicalbert_concat:
-    fusion:
-      strategy: "concatenation" # concat, gated
-      dim: 128
-      dropout: 0.2
+  # exp01_strokeformer_clinicalbert_concat:
+  #   fusion:
+  #     strategy: "concatenation" # concat, gated
+  #     dim: 128
+  #     dropout: 0.2
     
-    backbones:
-      tabular:
-        type: "StrokeFormer"
-        checkpoint_dir: "./results_v3/models/"
-        input_dim: 192
-        freeze: true
+  #   backbones:
+  #     tabular:
+  #       type: "StrokeFormer"
+  #       checkpoint_dir: "./results_tabular_filter_data/models/"
+  #       input_dim: 192
+  #       freeze: true
       
-      text:
-        type: "ClinicalBERT"
-        checkpoint_dir: "./results_text/clinical_bert_base/models/"
-        input_dim: 768
-        freeze: true
+  #     text:
+  #       type: "ClinicalBERT"
+  #       checkpoint_dir: "./results_text/clinical_bert_base/models/"
+  #       input_dim: 768
+  #       freeze: true
     
-    training:
-      batch_size: 16
-      learning_rate: 5.0e-5
-      epochs: 15
-      patience: 5
+  #   training:
+  #     batch_size: 16
+  #     learning_rate: 5.0e-5
+  #     epochs: 15
+  #     patience: 5
   
-  exp02_strokeformer_clinicalbert_gated:
-    fusion:
-      strategy: "gated"
-      dim: 128
-      dropout: 0.2
-      gate_dim: 256
-    backbones:
-      tabular:
-        type: "StrokeFormer"
-        checkpoint_dir: "./results_v3/models/"
-        input_dim: 192
-        freeze: true
-      text:
-        type: "ClinicalBERT"
-        checkpoint_dir: "./results_text/clinical_bert_base/models/"
-        input_dim: 768
-        freeze: true
-    training:
-      batch_size: 16
-      learning_rate: 5.0e-5
-      epochs: 15
-      patience: 5
+  # exp02_strokeformer_clinicalbert_gated:
+  #   fusion:
+  #     strategy: "gated"
+  #     dim: 128
+  #     dropout: 0.2
+  #     gate_dim: 256
+  #   backbones:
+  #     tabular:
+  #       type: "StrokeFormer"
+  #       checkpoint_dir: "./results_tabular_filter_data/models/"
+  #       input_dim: 192
+  #       freeze: true
+  #     text:
+  #       type: "ClinicalBERT"
+  #       checkpoint_dir: "./results_text/clinical_bert_base/models/"
+  #       input_dim: 768
+  #       freeze: true
+  #   training:
+  #     batch_size: 16
+  #     learning_rate: 5.0e-5
+  #     epochs: 15
+  #     patience: 5
 
   exp03_strokeformer_clinicalbert_cross_attention:
     fusion:

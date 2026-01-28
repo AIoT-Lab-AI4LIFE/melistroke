@@ -6,16 +6,22 @@ from sklearn.model_selection import StratifiedKFold
 from src.utils import calculate_metrics
 
 class OOFGenerator:
-    def __init__(self, X, y, logger, config):
-        self.X = X # Full Data
-        self.y = y # Full Labels
+    def __init__(self, X, y, logger, config, folds=None):
+        self.X = X  # Full Data
+        self.y = y  # Full Labels
         self.logger = logger
         self.config = config
         
+        # Nếu đã có snapshot fold_id (ưu tiên fairness với text splits)
+        self.folds = folds
         self.n_folds = config['cv_strategy']['n_folds']
         self.seed = config['cv_strategy']['random_state']
         self.models_to_use = config['ensemble']['selected_models']
-        self.model_dir = os.path.join(config['output']['result_dir'], 'models')
+        # Cho phép override model_dir để dùng models đã train với snapshot
+        self.model_dir = config['ensemble'].get(
+            'model_dir', 
+            os.path.join(config['output']['result_dir'], 'models')
+        )
 
     def get_fold_predictions(self):
         """
@@ -28,8 +34,17 @@ class OOFGenerator:
 
         self.logger.info(f"🚀 Collecting predictions from {self.n_folds} folds for Ensemble...")
 
-        # Tái tạo lại các Fold y hệt main.py
-        for fold_id, (pool_idx, test_idx) in enumerate(skf.split(self.X, self.y)):
+        # Nếu đã có fold assignments từ snapshot thì dùng trực tiếp
+        if self.folds is not None:
+            fold_splits = [
+                (np.where(self.folds != (i + 1))[0], np.where(self.folds == (i + 1))[0])
+                for i in range(self.n_folds)
+            ]
+        else:
+            # Tái tạo lại các Fold y hệt main.py
+            fold_splits = list(skf.split(self.X, self.y))
+
+        for fold_id, (pool_idx, test_idx) in enumerate(fold_splits):
             fold_num = fold_id + 1
             X_test_fold = self.X.iloc[test_idx]
             y_test_fold = self.y.iloc[test_idx]

@@ -87,5 +87,5 @@ dl_params:
 
 # 7. Cấu hình đầu ra
 output:
-  result_dir: "./results_v3"
-  log_dir: "./logs_v3"
+  result_dir: "./results_tabular_filter_data"
+  log_dir: "./results_tabular_filter_data/logs"
