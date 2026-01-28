@@ -38,12 +38,12 @@ ml_tuning:
 # 5. Danh sách Model chạy
 models_to_run:
   # ML
-  - "XGBoost"
-  - "LightGBM"
-  - "CatBoost"
-  - "RandomForest"
-  - "LogisticRegression"
-  - "SVM"
+  # - "XGBoost"
+  # - "LightGBM"
+  # - "CatBoost"
+  # - "RandomForest"
+  # - "LogisticRegression"
+  # - "SVM"
   
   # DL
   - "StrokeFormer"

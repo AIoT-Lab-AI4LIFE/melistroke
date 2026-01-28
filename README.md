@@ -80,6 +80,20 @@ Huấn luyện các mô hình trên dữ liệu bảng (StrokeFormer, CatBoost, 
     ```
 *   **Output:** Model được lưu tại `results_v3/models/`.
 
+Huấn luyện với dữ liệu bảng filter theo số bản ghi và chiến lược text note (do dữ liệu text note ít hơn bảng, nên cần so sánh công bằng hơn)
+*   **Cấu hình:** `configs/config.yaml`
+*   **Lệnh chạy tạo ra text fold đã train của text note:**
+    ```bash
+    python tools/extract_text_folds.py
+    ```
+*   **Output:** File text_folds_snapshot.csv được lưu tại `configs/text_folds_snapshot.csv`.
+
+*   **Lệnh train data:**
+    ```bash
+    python run_tabular_filter_data.py
+    ```
+*   **Output:** Model tốt nhất được lưu tại `run_tabular_filter_data/models/`.
+
 ### 2️⃣ Giai đoạn 2: Train Text Models
 Fine-tune mô hình ngôn ngữ (như ClinicalBERT) trên dữ liệu văn bản.
 
