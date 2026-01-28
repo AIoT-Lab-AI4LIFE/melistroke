@@ -1,7 +1,9 @@
+import os
 import pandas as pd
 import numpy as np
 import torch
 from torch.utils.data import Dataset
+from sklearn.model_selection import StratifiedKFold
 from src.text.preprocessor import TextPreprocessor
 
 class FusionDataset(Dataset):
@@ -64,22 +66,29 @@ def load_and_merge_data(config):
     """
     Load data aligned with Snapshot logic.
     """
-    # 1. Load Snapshot (The Truth)
-    snapshot_path = "configs/text_folds_snapshot.csv"
-    print(f"   📖 Loading Snapshot: {snapshot_path}")
-    df_snapshot = pd.read_csv(snapshot_path)
-    
-    # 2. Load Tabular & Text
+    # 1. Load Tabular & Text
     df_tab = pd.read_csv(config['paths']['tabular_path'])
     df_tab.replace([np.inf, -np.inf], np.nan, inplace=True)
     df_note = pd.read_csv(config['paths']['note_path'])
     
-    # 3. MERGE LOGIC (INNER JOIN with Snapshot)
-    df_main = df_tab.merge(df_snapshot[['hadm_id', 'fold_id']], on='hadm_id', how='inner')
+    # 2. MERGE LOGIC: ưu tiên snapshot nếu có
+    snapshot_path = "configs/text_folds_snapshot.csv"
+    if os.path.exists(snapshot_path):
+        print(f"   📖 Loading Snapshot: {snapshot_path}")
+        df_snapshot = pd.read_csv(snapshot_path)
+        df_main = df_tab.merge(df_snapshot[['hadm_id', 'fold_id']], on='hadm_id', how='inner')
+        df_merged = df_main.merge(df_note, on=config['paths']['id_col'], how='inner')
+    else:
+        print(f"   ⚠️ Snapshot not found at {snapshot_path}; falling back to fresh StratifiedKFold.")
+        df_merged = df_tab.merge(df_note, on=config['paths']['id_col'], how='inner')
+        # Tạo fold_id mới theo label
+        target_col = config['paths']['target_col']
+        skf = StratifiedKFold(n_splits=config['cv']['n_folds'], shuffle=True, random_state=config['cv']['random_state'])
+        df_merged['fold_id'] = -1
+        for fold, (_, val_idx) in enumerate(skf.split(df_merged, df_merged[target_col])):
+            df_merged.loc[df_merged.index[val_idx], 'fold_id'] = fold + 1
     
-    df_merged = df_main.merge(df_note, on=config['paths']['id_col'], how='inner')
-    
-    # 4. Text Processing
+    # 3. Text Processing
     cli_col = config['paths']['text_col_clinical']
     rad_col = config['paths']['text_col_radiology']
     df_merged[cli_col] = df_merged[cli_col].fillna("no clinical history")
@@ -90,5 +99,5 @@ def load_and_merge_data(config):
         lambda x: prep.combine_notes(x[cli_col], x[rad_col]), axis=1
     )
     
-    print(f"   📊 Final Aligned Dataset Size: {len(df_merged)} (Should be 18172)")
+    print(f"   📊 Final Aligned Dataset Size: {len(df_merged)} (Should be 18172 if using snapshot)")
     return df_merged
