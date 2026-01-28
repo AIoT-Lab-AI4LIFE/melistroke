@@ -61,31 +61,34 @@ class FusionDataset(Dataset):
         }
 
 def load_and_merge_data(config):
-    """Load 2 CSV, Merge Left Join vào Tabular, điền text rỗng"""
-    # Load Tabular
-    df_tab = pd.read_csv(config['paths']['tabular_path'])
+    """
+    Load data aligned with Snapshot logic.
+    """
+    # 1. Load Snapshot (The Truth)
+    snapshot_path = "configs/text_folds_snapshot.csv"
+    print(f"   📖 Loading Snapshot: {snapshot_path}")
+    df_snapshot = pd.read_csv(snapshot_path)
     
-    # === FIX LỖI INF TẠI ĐÂY ===
-    # Thay thế vô cực bằng NaN để SimpleImputer xử lý được
+    # 2. Load Tabular & Text
+    df_tab = pd.read_csv(config['paths']['tabular_path'])
     df_tab.replace([np.inf, -np.inf], np.nan, inplace=True)
-    # ===========================
-
-    # Load Text
     df_note = pd.read_csv(config['paths']['note_path'])
     
-    # Merge
-    df_merged = df_tab.merge(df_note, on=config['paths']['id_col'], how='left')
+    # 3. MERGE LOGIC (INNER JOIN with Snapshot)
+    df_main = df_tab.merge(df_snapshot[['hadm_id', 'fold_id']], on='hadm_id', how='inner')
     
-    # Fill Missing Text
+    df_merged = df_main.merge(df_note, on=config['paths']['id_col'], how='inner')
+    
+    # 4. Text Processing
     cli_col = config['paths']['text_col_clinical']
     rad_col = config['paths']['text_col_radiology']
     df_merged[cli_col] = df_merged[cli_col].fillna("no clinical history")
     df_merged[rad_col] = df_merged[rad_col].fillna("no radiology report")
     
-    # Combine
     prep = TextPreprocessor()
     df_merged['combined_text'] = df_merged.apply(
         lambda x: prep.combine_notes(x[cli_col], x[rad_col]), axis=1
     )
     
+    print(f"   📊 Final Aligned Dataset Size: {len(df_merged)} (Should be 18172)")
     return df_merged

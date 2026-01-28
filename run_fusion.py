@@ -38,44 +38,30 @@ def main():
     tokenizer = TextModelFactory.get_tokenizer({'checkpoint': "emilyalsentzer/Bio_ClinicalBERT"})
     
     # 4. Cross-Validation
-    skf = StratifiedKFold(n_splits=global_cfg['cv']['n_folds'], shuffle=True, random_state=42)
+    n_folds = global_cfg['cv']['n_folds']
     fold_results = []
-    
-    target_col = global_cfg['paths']['target_col']
-    
-    for fold, (train_idx, val_idx) in enumerate(skf.split(df, df[target_col])):
-        fold_id = fold + 1
+        
+    for fold_id in range(1, n_folds + 1):
         logger.info(f"--- STARTING FOLD {fold_id} ---")
         
-        # Prep Data for this fold
-        df_train, df_val = df.iloc[train_idx], df.iloc[val_idx]
+        ## 1. SPLIT BY FOLD_ID (Đã có trong DF nhờ hàm merge)
+        df_train = df[df['fold_id'] != fold_id]
+        df_val = df[df['fold_id'] == fold_id]
         
-        # === FIX LỖI TẠI ĐÂY ===
-        # 1. Xác định các cột KHÔNG PHẢI là Feature để loại bỏ
+        # 2. Fit Preprocessor 
         cols_to_exclude = [
-            global_cfg['paths']['id_col'],
-            global_cfg['paths']['target_col'],
-            global_cfg['paths']['text_col_clinical'],
-            global_cfg['paths']['text_col_radiology'],
-            'combined_text',
-            'subject_id', 'detailed_label', 'target_label' # Các cột rác nếu có
+            global_cfg['paths']['id_col'], global_cfg['paths']['target_col'],
+            global_cfg['paths']['text_col_clinical'], global_cfg['paths']['text_col_radiology'],
+            'combined_text', 'subject_id', 'detailed_label', 'target_label', 
+            'fold_id' 
         ]
         
-        # 2. Tạo DataFrame chỉ chứa Feature (Num + Cat) để fit Preprocessor
-        # Chỉ lấy những cột có trong df_train và không nằm trong danh sách loại trừ
         feature_cols = [c for c in df_train.columns if c not in cols_to_exclude]
-        df_train_features_only = df_train[feature_cols]
-        
-        logger.info(f"   ⚙️  Fitting Tabular Preprocessor on {len(feature_cols)} features...")
-        
-        # 3. Fit Preprocessor chỉ trên feature columns
-        prep = DataPreprocessor(df_train_features_only, explicit_cat_cols=global_cfg['paths']['cat_cols'])
+        prep = DataPreprocessor(df_train[feature_cols], explicit_cat_cols=global_cfg['paths']['cat_cols'])
         tab_pipeline = prep.get_pipeline("dl")
-        tab_pipeline.fit(df_train_features_only)
-        # =======================
+        tab_pipeline.fit(df_train[feature_cols])
 
-        # Datasets (Truyền thêm tab_pipeline đã fit)
-        # Lưu ý: FusionDataset sẽ tự dùng prep.num_cols và prep.cat_cols để lấy đúng cột từ df_train đầy đủ
+        # 3. Loaders
         train_ds = FusionDataset(df_train, prep, tab_pipeline, tokenizer, max_length=512)
         val_ds = FusionDataset(df_val, prep, tab_pipeline, tokenizer, max_length=512)
         

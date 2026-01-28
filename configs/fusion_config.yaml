@@ -44,7 +44,7 @@ experiments:
     training:
       batch_size: 16
       learning_rate: 5.0e-5
-      epochs: 20
+      epochs: 15
       patience: 5
   
   exp02_strokeformer_clinicalbert_gated:
@@ -67,7 +67,7 @@ experiments:
     training:
       batch_size: 16
       learning_rate: 5.0e-5
-      epochs: 20
+      epochs: 15
       patience: 5
 
   exp03_strokeformer_clinicalbert_cross_attention:
@@ -81,7 +81,7 @@ experiments:
     backbones:
       tabular:
         type: "StrokeFormer"
-        checkpoint_dir: "./results_v3/models/"
+        checkpoint_dir: "./results_tabular_filter_data/models/"
         input_dim: 192
         freeze: true
       text:
@@ -92,7 +92,7 @@ experiments:
     training:
       batch_size: 16
       learning_rate: 5.0e-5
-      epochs: 20
+      epochs: 15
       patience: 5
 
 
