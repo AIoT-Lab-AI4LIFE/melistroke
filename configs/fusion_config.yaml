@@ -1,7 +1,7 @@
 project_name: "Stroke_Multimodal_Fusion"
 
 # Tên thí nghiệm hiện tại (sẽ dùng tạo tên thư mục kết quả)
-run_experiment: "exp03_strokeformer_clinicalbert_cross_attention"
+run_experiment: "exp04_strokeformer_clinicallongformer_cross_attention"
 
 paths:
   # Folder gốc để lưu kết quả fusion
@@ -94,6 +94,33 @@ experiments:
       learning_rate: 5.0e-5
       epochs: 15
       patience: 5
+
+  exp04_strokeformer_clinicallongformer_cross_attention:
+    fusion:
+      strategy: "cross_attention"
+      dim: 128
+      dropout: 0.2
+      gate_dim: 256
+      num_attention_heads: 4
+      attention_layers: 2
+    backbones:
+      tabular:
+        type: "StrokeFormer"
+        checkpoint_dir: "./results_tabular_filter_data/models/"
+        input_dim: 192
+        freeze: true
+      text:
+        type: "ClinicalLongformer"
+        # Không cần checkpoint finetune, load trực tiếp từ HF
+        hf_checkpoint: "yikuan8/Clinical-Longformer"
+        input_dim: 768
+        freeze: true
+        dropout: 0.1
+    training:
+      batch_size: 8  # longformer tốn VRAM hơn
+      learning_rate: 5.0e-5
+      epochs: 8
+      patience: 3
 
 
 cv:

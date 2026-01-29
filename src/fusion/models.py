@@ -43,7 +43,7 @@ class FusionClassifier(nn.Module):
         # MLP head chung
         self.head = nn.Sequential(
             nn.Linear(fused_dim, dim_fusion),
-            nn.BatchNorm1d(dim_fusion),
+            nn.LayerNorm(dim_fusion),
             nn.ReLU(),
             nn.Dropout(dropout),
             nn.Linear(dim_fusion, 1)
