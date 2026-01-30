@@ -23,6 +23,8 @@ class BackboneFactory:
             return ClinicalLongformerBackbone(config, fold_id)
         if type_name == "ClinicalModernBERT":
             return ClinicalModernBertBackbone(config, fold_id)
+        if type_name == "BioClinicalModernBERT":
+            return BioClinicalModernBertBackbone(config, fold_id)
         raise ValueError(f"Unknown Text Backbone: {type_name}")
 
 class StrokeFormerBackbone(nn.Module):
@@ -169,6 +171,43 @@ class ClinicalModernBertBackbone(nn.Module):
             print(f"   [Backbone] Loading HF Text: {hf_name}")
             exp_cfg = {
                 'model_arch': 'bert',  # ModernBERT follows bert interface
+                'checkpoint': hf_name,
+                'dropout_rate': dropout
+            }
+            self.model = TextModelFactory.create_model(exp_cfg)
+
+        if text_cfg.get('freeze', True):
+            for p in self.model.parameters(): p.requires_grad = False
+            self.model.eval()
+
+    def forward(self, input_ids, attention_mask):
+        outputs = self.model.backbone(input_ids, attention_mask)
+        if hasattr(outputs, 'pooler_output') and outputs.pooler_output is not None:
+            return outputs.pooler_output
+        return outputs.last_hidden_state[:, 0, :]
+
+
+class BioClinicalModernBertBackbone(nn.Module):
+    """
+    BioClinical-ModernBERT (base) pretrained on clinical corpora (incl. MIMIC).
+    """
+    def __init__(self, config, fold_id):
+        super().__init__()
+        text_cfg = config['backbones']['text']
+        ckpt_dir = text_cfg.get('checkpoint_dir')
+        hf_name = text_cfg.get('hf_checkpoint', 'thomas-sounack/BioClinical-ModernBERT-base')
+        dropout = text_cfg.get('dropout', 0.1)
+
+        path = os.path.join(ckpt_dir, f"best_fold_{fold_id}.pth") if ckpt_dir else None
+        if path and os.path.exists(path):
+            print(f"   [Backbone] Loading Text checkpoint: {path}")
+            ckpt = torch.load(path, map_location='cpu', weights_only=False)
+            self.model = TextModelFactory.create_model(ckpt['config'])
+            self.model.load_state_dict(ckpt['model_state_dict'])
+        else:
+            print(f"   [Backbone] Loading HF Text: {hf_name}")
+            exp_cfg = {
+                'model_arch': 'bert',  # ModernBERT keeps BERT interface
                 'checkpoint': hf_name,
                 'dropout_rate': dropout
             }
