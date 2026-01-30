@@ -35,7 +35,12 @@ def main():
 
     # 3. Data Loading
     df = load_and_merge_data(global_cfg)
-    tokenizer = TextModelFactory.get_tokenizer({'checkpoint': "emilyalsentzer/Bio_ClinicalBERT"})
+
+    # Chọn tokenizer theo checkpoint text của experiment
+    text_cfg = exp_config['backbones']['text']
+    tokenizer_ckpt = text_cfg.get('tokenizer_checkpoint') or text_cfg.get('hf_checkpoint') or "emilyalsentzer/Bio_ClinicalBERT"
+    tokenizer = TextModelFactory.get_tokenizer({'checkpoint': tokenizer_ckpt})
+    max_length = text_cfg.get('max_length', 512)
     
     # 4. Cross-Validation
     n_folds = global_cfg['cv']['n_folds']
@@ -62,8 +67,8 @@ def main():
         tab_pipeline.fit(df_train[feature_cols])
 
         # 3. Loaders
-        train_ds = FusionDataset(df_train, prep, tab_pipeline, tokenizer, max_length=512)
-        val_ds = FusionDataset(df_val, prep, tab_pipeline, tokenizer, max_length=512)
+        train_ds = FusionDataset(df_train, prep, tab_pipeline, tokenizer, max_length=max_length)
+        val_ds = FusionDataset(df_val, prep, tab_pipeline, tokenizer, max_length=max_length)
         
         train_loader = DataLoader(train_ds, batch_size=exp_config['training']['batch_size'], shuffle=True, num_workers=4)
         val_loader = DataLoader(val_ds, batch_size=exp_config['training']['batch_size'], shuffle=False, num_workers=4)
