@@ -8,8 +8,8 @@ class FusionClassifier(nn.Module):
         self.text = text_backbone
         self.strategy = config['fusion']['strategy']
         
-        dim_tab = config['backbones']['tabular']['input_dim']   # thường là 192
-        dim_text = config['backbones']['text']['input_dim']     # thường là 768
+        dim_tab = getattr(tab_backbone, 'output_dim', config['backbones']['tabular']['input_dim'])
+        dim_text = getattr(text_backbone, 'output_dim', config['backbones']['text']['input_dim'])
         dim_fusion = config['fusion']['dim']                    # 128
         dropout = config['fusion']['dropout']
         
@@ -77,6 +77,34 @@ class FusionClassifier(nn.Module):
                 fused_text.squeeze(1)
             ], dim=1)
         
+        logits = self.head(combined)
+        return logits
+
+
+class FusionProbClassifier(nn.Module):
+    """
+    Late fusion: concatenate tabular probability (scalar) with text embedding.
+    """
+    def __init__(self, text_backbone, config):
+        super().__init__()
+        self.text = text_backbone
+        dim_text = getattr(text_backbone, 'output_dim', config['backbones']['text']['input_dim'])
+        dim_fusion = config['fusion']['dim']
+        dropout = config['fusion']['dropout']
+
+        self.proj_text = nn.Linear(dim_text, dim_fusion)
+        self.head = nn.Sequential(
+            nn.LayerNorm(dim_fusion + 1),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim_fusion + 1, 1)
+        )
+
+    def forward(self, batch):
+        v_text = self.text(batch['text_input_ids'], batch['text_attention_mask'])
+        t = self.proj_text(v_text)
+        tab_p = batch['tab_prob'].unsqueeze(1)
+        combined = torch.cat([t, tab_p], dim=1)
         logits = self.head(combined)
         return logits
     

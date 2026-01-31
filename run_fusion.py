@@ -1,8 +1,11 @@
 import os
 import yaml
 import pandas as pd
+import numpy as np
 import torch
 import logging
+import os
+import joblib
 from sklearn.model_selection import StratifiedKFold
 from torch.utils.data import DataLoader
 
@@ -10,10 +13,45 @@ from src.utils import setup_logger, set_seed
 from src.preprocessor import DataPreprocessor
 from src.text.model_factory import TextModelFactory
 from src.fusion.utils import ExperimentManager
-from src.fusion.dataset import FusionDataset, load_and_merge_data
+from src.fusion.dataset import FusionDataset, FusionProbDataset, load_and_merge_data
 from src.fusion.backbones import BackboneFactory
-from src.fusion.models import FusionClassifier
+from src.fusion.models import FusionClassifier, FusionProbClassifier
 from src.fusion.trainer import FusionTrainer
+
+
+def compute_tabular_probs(exp_config, global_cfg):
+    """Compute per-sample tabular probability from pretrained ML models using snapshot folds."""
+    cfg = exp_config['tabular_prob']
+    model_name = cfg['model_name']
+    model_dir = cfg['model_dir']
+    snapshot_path = cfg['snapshot_path']
+    base_cfg_path = cfg['base_config']
+
+    with open(base_cfg_path) as f:
+        base_cfg = yaml.safe_load(f)
+    ds_name = base_cfg['current_dataset']
+    drop_cols = base_cfg['datasets'][ds_name].get('drop_cols', [])
+    target_col = base_cfg['datasets'][ds_name]['target_col']
+
+    df_tab = pd.read_csv(global_cfg['paths']['tabular_path'])
+    df_tab.replace([np.inf, -np.inf], np.nan, inplace=True)
+    df_snapshot = pd.read_csv(snapshot_path)
+    df_merged = df_tab.merge(df_snapshot[['hadm_id', 'fold_id']], on='hadm_id', how='inner')
+
+    feature_cols = [c for c in df_merged.columns if c not in ['fold_id', 'hadm_id', target_col] + drop_cols]
+    probs = np.zeros(len(df_merged))
+    n_folds = global_cfg['cv']['n_folds']
+
+    for fold in range(1, n_folds + 1):
+        path = os.path.join(model_dir, f"{model_name}_fold{fold}.joblib")
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Missing tabular model: {path}")
+        pipeline = joblib.load(path)
+        idx = df_merged['fold_id'] == fold
+        X_fold = df_merged.loc[idx, feature_cols]
+        probs[idx] = pipeline.predict_proba(X_fold)[:, 1]
+
+    return df_merged[['hadm_id', 'fold_id', target_col]].assign(tab_prob=probs)
 
 def main():
     # 1. Config & Experiment Setup
@@ -42,6 +80,14 @@ def main():
     tokenizer = TextModelFactory.get_tokenizer({'checkpoint': tokenizer_ckpt})
     max_length = text_cfg.get('max_length', 512)
     
+    fusion_mode = exp_config['fusion'].get('mode', 'cross_attention')
+
+    tab_prob_df = None
+    if fusion_mode == "text_prob":
+        logger.info("   🧮 Computing tabular probabilities for text_prob fusion...")
+        tab_prob_df = compute_tabular_probs(exp_config, global_cfg)
+        df = df.merge(tab_prob_df[['hadm_id', 'tab_prob']], on='hadm_id', how='inner')
+
     # 4. Cross-Validation
     n_folds = global_cfg['cv']['n_folds']
     fold_results = []
@@ -53,33 +99,40 @@ def main():
         df_train = df[df['fold_id'] != fold_id]
         df_val = df[df['fold_id'] == fold_id]
         
-        # 2. Fit Preprocessor 
-        cols_to_exclude = [
-            global_cfg['paths']['id_col'], global_cfg['paths']['target_col'],
-            global_cfg['paths']['text_col_clinical'], global_cfg['paths']['text_col_radiology'],
-            'combined_text', 'subject_id', 'detailed_label', 'target_label', 
-            'fold_id' 
-        ]
-        
-        feature_cols = [c for c in df_train.columns if c not in cols_to_exclude]
-        prep = DataPreprocessor(df_train[feature_cols], explicit_cat_cols=global_cfg['paths']['cat_cols'])
-        tab_pipeline = prep.get_pipeline("dl")
-        tab_pipeline.fit(df_train[feature_cols])
+        # 2. Prepare data & loaders
+        if fusion_mode == "cross_attention":
+            cols_to_exclude = [
+                global_cfg['paths']['id_col'], global_cfg['paths']['target_col'],
+                global_cfg['paths']['text_col_clinical'], global_cfg['paths']['text_col_radiology'],
+                'combined_text', 'subject_id', 'detailed_label', 'target_label', 
+                'fold_id' 
+            ]
+            
+            feature_cols = [c for c in df_train.columns if c not in cols_to_exclude]
+            prep = DataPreprocessor(df_train[feature_cols], explicit_cat_cols=global_cfg['paths']['cat_cols'])
+            tab_pipeline = prep.get_pipeline("dl")
+            tab_pipeline.fit(df_train[feature_cols])
 
-        # 3. Loaders
-        train_ds = FusionDataset(df_train, prep, tab_pipeline, tokenizer, max_length=max_length)
-        val_ds = FusionDataset(df_val, prep, tab_pipeline, tokenizer, max_length=max_length)
-        
-        train_loader = DataLoader(train_ds, batch_size=exp_config['training']['batch_size'], shuffle=True, num_workers=4)
-        val_loader = DataLoader(val_ds, batch_size=exp_config['training']['batch_size'], shuffle=False, num_workers=4)
-        
-        # Backbones
-        logger.info("   🏗️  Loading Backbones...")
-        tab_backbone = BackboneFactory.get_tabular(exp_config, fold_id)
-        text_backbone = BackboneFactory.get_text(exp_config, fold_id)
-        
-        # Model
-        model = FusionClassifier(tab_backbone, text_backbone, exp_config)
+            train_ds = FusionDataset(df_train, prep, tab_pipeline, tokenizer, max_length=max_length)
+            val_ds = FusionDataset(df_val, prep, tab_pipeline, tokenizer, max_length=max_length)
+            
+            train_loader = DataLoader(train_ds, batch_size=exp_config['training']['batch_size'], shuffle=True, num_workers=4)
+            val_loader = DataLoader(val_ds, batch_size=exp_config['training']['batch_size'], shuffle=False, num_workers=4)
+            
+            logger.info("   🏗️  Loading Backbones...")
+            tab_backbone = BackboneFactory.get_tabular(exp_config, fold_id)
+            text_backbone = BackboneFactory.get_text(exp_config, fold_id)
+            model = FusionClassifier(tab_backbone, text_backbone, exp_config)
+        else:  # text_prob
+            df_train_prob = df_train[['combined_text', 'tab_prob', 'stroke_label']].copy()
+            df_val_prob = df_val[['combined_text', 'tab_prob', 'stroke_label']].copy()
+            train_ds = FusionProbDataset(df_train_prob, tokenizer, max_length=max_length)
+            val_ds = FusionProbDataset(df_val_prob, tokenizer, max_length=max_length)
+            train_loader = DataLoader(train_ds, batch_size=exp_config['training']['batch_size'], shuffle=True, num_workers=4)
+            val_loader = DataLoader(val_ds, batch_size=exp_config['training']['batch_size'], shuffle=False, num_workers=4)
+            logger.info("   🏗️  Loading Text Backbone...")
+            text_backbone = BackboneFactory.get_text(exp_config, fold_id)
+            model = FusionProbClassifier(text_backbone, exp_config)
         
         # Train
         trainer = FusionTrainer(model, train_loader, val_loader, exp_config, fold_id, exp_manager, logger)

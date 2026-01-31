@@ -1,7 +1,7 @@
 project_name: "Stroke_Multimodal_Fusion"
 
 # Tên thí nghiệm hiện tại (sẽ dùng tạo tên thư mục kết quả)
-run_experiment: "exp04_strokeformer_clinicallongformer_cross_attention"
+run_experiment: "exp08_catboost_textprob_fusion"
 
 paths:
   # Folder gốc để lưu kết quả fusion
@@ -119,7 +119,7 @@ experiments:
         input_dim: 768
         freeze: true
         dropout: 0.1
-        max_length: 1024
+        max_length: 4096
     training:
       batch_size: 8  # longformer tốn VRAM hơn
       learning_rate: 5.0e-5
@@ -147,7 +147,7 @@ experiments:
         input_dim: 768
         freeze: true
         dropout: 0.1
-        max_length: 1024
+        max_length: 8192
     training:
       batch_size: 12
       learning_rate: 5.0e-5
@@ -175,12 +175,68 @@ experiments:
         input_dim: 768
         freeze: true
         dropout: 0.1
-        max_length: 1024
+        max_length: 8192
     training:
       batch_size: 12
       learning_rate: 5.0e-5
       epochs: 10
       patience: 4
+
+  exp07_strokeformer_gatortron_cross_attention:
+    fusion:
+      strategy: "cross_attention"
+      mode: "cross_attention"
+      dim: 128
+      dropout: 0.2
+      gate_dim: 256
+      num_attention_heads: 4
+      attention_layers: 2
+    backbones:
+      tabular:
+        type: "StrokeFormer"
+        checkpoint_dir: "./results_tabular_filter_data/models/"
+        input_dim: 192
+        freeze: true
+      text:
+        type: "GatorTron"
+        hf_checkpoint: "UFNLP/gatortron-base-2k"
+        tokenizer_checkpoint: "UFNLP/gatortron-base-2k"
+        input_dim: 1024
+        freeze: true
+        dropout: 0.1
+        max_length: 2048 
+    training:
+      batch_size: 10
+      learning_rate: 5.0e-5
+      epochs: 10
+      patience: 4
+
+  exp08_catboost_textprob_fusion:
+    fusion:
+      mode: "text_prob"   # prob-level late fusion
+      dim: 128
+      dropout: 0.2
+    backbones:
+      tabular:
+        type: "None"    # placeholder, not used
+      text:
+        type: "ClinicalModernBERT"
+        hf_checkpoint: "Simonlee711/Clinical_ModernBERT"
+        tokenizer_checkpoint: "Simonlee711/Clinical_ModernBERT"
+        input_dim: 768
+        freeze: true
+        dropout: 0.1
+        max_length: 8192
+    tabular_prob:
+      model_name: "CatBoost"
+      model_dir: "./results_tabular_filter_data/models/"
+      snapshot_path: "configs/text_folds_snapshot.csv"
+      base_config: "configs/config.yaml"   # to know drop_cols/target
+    training:
+      batch_size: 16
+      learning_rate: 5.0e-5
+      epochs: 8
+      patience: 3
 
 
 cv:

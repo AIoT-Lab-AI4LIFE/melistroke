@@ -6,6 +6,35 @@ from torch.utils.data import Dataset
 from sklearn.model_selection import StratifiedKFold
 from src.text.preprocessor import TextPreprocessor
 
+class FusionProbDataset(Dataset):
+    """Dataset cho late fusion: tabular prob (scalar) + text inputs."""
+    def __init__(self, df, tokenizer, max_length):
+        self.df = df.reset_index(drop=True)
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+        self.texts = df['combined_text'].tolist()
+        self.tab_prob = df['tab_prob'].values.astype(np.float32)
+        self.labels = df['stroke_label'].values.astype(np.float32)
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        text = str(self.texts[idx])
+        encoding = self.tokenizer(
+            text,
+            max_length=self.max_length,
+            padding='max_length',
+            truncation=True,
+            return_tensors='pt'
+        )
+        return {
+            'tab_prob': torch.tensor(self.tab_prob[idx], dtype=torch.float32),
+            'text_input_ids': encoding['input_ids'].flatten(),
+            'text_attention_mask': encoding['attention_mask'].flatten(),
+            'label': torch.tensor(self.labels[idx], dtype=torch.float32)
+        }
+
 class FusionDataset(Dataset):
     def __init__(self, df, tabular_preprocessor, fitted_pipeline, tokenizer, max_length):
         self.df = df.reset_index(drop=True)
