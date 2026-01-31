@@ -81,18 +81,27 @@ class StrokeFormerBackbone(nn.Module):
 class ClinicalBertBackbone(nn.Module):
     def __init__(self, config, fold_id):
         super().__init__()
-        model_dir = config['backbones']['text']['checkpoint_dir']
-        path = os.path.join(model_dir, f"best_fold_{fold_id}.pth")
+        text_cfg = config['backbones']['text']
+        model_dir = text_cfg.get('checkpoint_dir')
+        path = os.path.join(model_dir, f"best_fold_{fold_id}.pth") if model_dir else None
         
-        print(f"   [Backbone] Loading Text: {path}")
-        if not os.path.exists(path):
-            raise FileNotFoundError(f"Checkpoint not found: {path}")
-            
-        ckpt = torch.load(path, map_location='cpu', weights_only=False)
-        self.model = TextModelFactory.create_model(ckpt['config'])
-        self.model.load_state_dict(ckpt['model_state_dict'])
+        if path and os.path.exists(path):
+            print(f"   [Backbone] Loading Text: {path}")
+            ckpt = torch.load(path, map_location='cpu', weights_only=False)
+            self.model = TextModelFactory.create_model(ckpt['config'])
+            self.model.load_state_dict(ckpt['model_state_dict'])
+        else:
+            hf_name = text_cfg.get('hf_checkpoint', 'emilyalsentzer/Bio_ClinicalBERT')
+            dropout = text_cfg.get('dropout', 0.1)
+            print(f"   [Backbone] Loading HF Text: {hf_name}")
+            exp_cfg = {
+                'model_arch': 'bert',
+                'checkpoint': hf_name,
+                'dropout_rate': dropout
+            }
+            self.model = TextModelFactory.create_model(exp_cfg)
         
-        if config['backbones']['text']['freeze']:
+        if text_cfg.get('freeze', True):
             for p in self.model.parameters(): p.requires_grad = False
             self.model.eval()
 

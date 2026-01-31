@@ -1,7 +1,7 @@
 project_name: "Stroke_Multimodal_Fusion"
 
 # Tên thí nghiệm hiện tại (sẽ dùng tạo tên thư mục kết quả)
-run_experiment: "exp06_strokeformer_bioclinicalmodernbert_cross_attention"
+run_experiment: "exp04_strokeformer_clinicallongformer_cross_attention"
 
 paths:
   # Folder gốc để lưu kết quả fusion
@@ -86,11 +86,11 @@ experiments:
         freeze: true
       text:
         type: "ClinicalBERT"
-        checkpoint_dir: "./results_text/clinical_bert_base/models/"
-        input_dim: 768
-        freeze: true
+        # checkpoint_dir: "./results_text/clinical_bert_base/models/"  # deprecated for fairness
         hf_checkpoint: "emilyalsentzer/Bio_ClinicalBERT"
         tokenizer_checkpoint: "emilyalsentzer/Bio_ClinicalBERT"
+        input_dim: 768
+        freeze: true
         max_length: 512
     training:
       batch_size: 16
@@ -114,7 +114,6 @@ experiments:
         freeze: true
       text:
         type: "ClinicalLongformer"
-        # Không cần checkpoint finetune, load trực tiếp từ HF
         hf_checkpoint: "yikuan8/Clinical-Longformer"
         tokenizer_checkpoint: "yikuan8/Clinical-Longformer"
         input_dim: 768
