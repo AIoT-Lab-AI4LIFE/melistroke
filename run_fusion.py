@@ -13,9 +13,9 @@ from src.utils import setup_logger, set_seed
 from src.preprocessor import DataPreprocessor
 from src.text.model_factory import TextModelFactory
 from src.fusion.utils import ExperimentManager
-from src.fusion.dataset import FusionDataset, FusionProbDataset, load_and_merge_data
+from src.fusion.dataset import FusionDataset, FusionProbDataset, FusionLeafDataset, load_and_merge_data
 from src.fusion.backbones import BackboneFactory
-from src.fusion.models import FusionClassifier, FusionProbClassifier
+from src.fusion.models import FusionClassifier, FusionProbClassifier, FusionLeafClassifier
 from src.fusion.trainer import FusionTrainer
 
 
@@ -88,6 +88,21 @@ def main():
         tab_prob_df = compute_tabular_probs(exp_config, global_cfg)
         df = df.merge(tab_prob_df[['hadm_id', 'tab_prob']], on='hadm_id', how='inner')
 
+    # For leaf_attention: determine feature columns
+    leaf_feature_cols = None
+    if fusion_mode == "leaf_attention":
+        with open(exp_config['backbones']['tabular']['base_config']) as f:
+            base_cfg = yaml.safe_load(f)
+        ds_name = base_cfg['current_dataset']
+        drop_cols = base_cfg['datasets'][ds_name].get('drop_cols', [])
+        target_col = base_cfg['datasets'][ds_name]['target_col']
+        exclude_cols = ['fold_id', 'hadm_id', target_col, 'combined_text',
+                        global_cfg['paths']['text_col_clinical'],
+                        global_cfg['paths']['text_col_radiology'],
+                        'subject_id', 'detailed_label', 'target_label'] + drop_cols
+        leaf_feature_cols = [c for c in df.columns if c not in exclude_cols]
+        logger.info(f"   🍃 Leaf attention mode: using {len(leaf_feature_cols)} features")
+
     # 4. Cross-Validation
     n_folds = global_cfg['cv']['n_folds']
     fold_results = []
@@ -104,10 +119,10 @@ def main():
             cols_to_exclude = [
                 global_cfg['paths']['id_col'], global_cfg['paths']['target_col'],
                 global_cfg['paths']['text_col_clinical'], global_cfg['paths']['text_col_radiology'],
-                'combined_text', 'subject_id', 'detailed_label', 'target_label', 
-                'fold_id' 
+                'combined_text', 'subject_id', 'detailed_label', 'target_label',
+                'fold_id'
             ]
-            
+
             feature_cols = [c for c in df_train.columns if c not in cols_to_exclude]
             prep = DataPreprocessor(df_train[feature_cols], explicit_cat_cols=global_cfg['paths']['cat_cols'])
             tab_pipeline = prep.get_pipeline("dl")
@@ -115,14 +130,28 @@ def main():
 
             train_ds = FusionDataset(df_train, prep, tab_pipeline, tokenizer, max_length=max_length)
             val_ds = FusionDataset(df_val, prep, tab_pipeline, tokenizer, max_length=max_length)
-            
+
             train_loader = DataLoader(train_ds, batch_size=exp_config['training']['batch_size'], shuffle=True, num_workers=4)
             val_loader = DataLoader(val_ds, batch_size=exp_config['training']['batch_size'], shuffle=False, num_workers=4)
-            
+
             logger.info("   🏗️  Loading Backbones...")
             tab_backbone = BackboneFactory.get_tabular(exp_config, fold_id)
             text_backbone = BackboneFactory.get_text(exp_config, fold_id)
             model = FusionClassifier(tab_backbone, text_backbone, exp_config)
+
+        elif fusion_mode == "leaf_attention":
+            logger.info("   🏗️  Loading CatBoost Leaf Backbone...")
+            leaf_backbone = BackboneFactory.get_tabular(exp_config, fold_id)
+            text_backbone = BackboneFactory.get_text(exp_config, fold_id)
+
+            train_ds = FusionLeafDataset(df_train, leaf_backbone, leaf_feature_cols, tokenizer, max_length=max_length)
+            val_ds = FusionLeafDataset(df_val, leaf_backbone, leaf_feature_cols, tokenizer, max_length=max_length)
+
+            train_loader = DataLoader(train_ds, batch_size=exp_config['training']['batch_size'], shuffle=True, num_workers=4)
+            val_loader = DataLoader(val_ds, batch_size=exp_config['training']['batch_size'], shuffle=False, num_workers=4)
+
+            model = FusionLeafClassifier(leaf_backbone, text_backbone, exp_config)
+
         else:  # text_prob
             df_train_prob = df_train[['combined_text', 'tab_prob', 'stroke_label']].copy()
             df_val_prob = df_val[['combined_text', 'tab_prob', 'stroke_label']].copy()

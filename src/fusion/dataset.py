@@ -35,6 +35,44 @@ class FusionProbDataset(Dataset):
             'label': torch.tensor(self.labels[idx], dtype=torch.float32)
         }
 
+
+class FusionLeafDataset(Dataset):
+    """Dataset cho CatBoost Leaf Embedding + Text fusion."""
+    def __init__(self, df, catboost_backbone, feature_cols, tokenizer, max_length):
+        self.df = df.reset_index(drop=True)
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+
+        # Precompute leaf indices using pipeline's transform
+        X_tab = df[feature_cols].copy()
+        X_tab = X_tab.replace([np.inf, -np.inf], np.nan)
+        self.leaf_indices = catboost_backbone.get_leaf_indices(X_tab)  # [N, n_trees]
+
+        # Text
+        self.texts = df['combined_text'].tolist()
+
+        # Labels
+        self.labels = df['stroke_label'].values.astype(np.float32)
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        text = str(self.texts[idx])
+        encoding = self.tokenizer(
+            text,
+            max_length=self.max_length,
+            padding='max_length',
+            truncation=True,
+            return_tensors='pt'
+        )
+        return {
+            'leaf_indices': torch.tensor(self.leaf_indices[idx], dtype=torch.long),
+            'text_input_ids': encoding['input_ids'].flatten(),
+            'text_attention_mask': encoding['attention_mask'].flatten(),
+            'label': torch.tensor(self.labels[idx], dtype=torch.float32)
+        }
+
 class FusionDataset(Dataset):
     def __init__(self, df, tabular_preprocessor, fitted_pipeline, tokenizer, max_length):
         self.df = df.reset_index(drop=True)

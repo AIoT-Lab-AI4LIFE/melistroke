@@ -2,16 +2,18 @@ import torch
 import torch.nn as nn
 import joblib
 import os
+import numpy as np
 from src.strokeformer_core.model import FITransformer
 from src.text.model_factory import TextModelFactory
 
 class BackboneFactory:
     @staticmethod
     def get_tabular(config, fold_id):
-        # Load logic cho StrokeFormer
         type_name = config['backbones']['tabular']['type']
         if type_name == "StrokeFormer":
             return StrokeFormerBackbone(config, fold_id)
+        if type_name == "CatBoostLeaf":
+            return CatBoostLeafBackbone(config, fold_id)
         raise ValueError(f"Unknown Tabular Backbone: {type_name}")
 
     @staticmethod
@@ -276,3 +278,79 @@ class GatorTronBackbone(nn.Module):
         if hasattr(outputs, 'pooler_output') and outputs.pooler_output is not None:
             return outputs.pooler_output
         return outputs.last_hidden_state[:, 0, :]
+
+
+class CatBoostLeafBackbone(nn.Module):
+    """
+    Extract leaf indices from CatBoost and create learnable embeddings.
+    Each tree votes for a leaf -> learnable embedding per leaf -> self-attention aggregate.
+    """
+    def __init__(self, config, fold_id):
+        super().__init__()
+        tab_cfg = config['backbones']['tabular']
+        model_dir = tab_cfg['checkpoint_dir']
+        model_name = tab_cfg.get('model_name', 'CatBoost')
+
+        path = os.path.join(model_dir, f"{model_name}_fold{fold_id}.joblib")
+        if not os.path.exists(path):
+            path = os.path.join(model_dir, f"{model_name}.joblib")
+
+        print(f"   [Backbone] Loading CatBoost for leaf extraction: {path}")
+        self.pipeline = joblib.load(path)
+        self.catboost_model = self.pipeline.named_steps['clf']
+
+        # Get tree structure info
+        self.n_trees = self.catboost_model.tree_count_
+        self.max_leaves = 2 ** self.catboost_model.get_param('depth')
+
+        # Learnable embeddings for each leaf of each tree
+        embed_dim = tab_cfg.get('embed_dim', 64)
+        self.leaf_embeddings = nn.Embedding(self.n_trees * self.max_leaves, embed_dim)
+
+        # Register tree offsets as buffer
+        tree_offsets = torch.arange(self.n_trees) * self.max_leaves
+        self.register_buffer('tree_offsets', tree_offsets)
+
+        # Self-attention aggregation
+        num_heads = tab_cfg.get('num_heads', 4)
+        self.cls_token = nn.Parameter(torch.randn(1, 1, embed_dim) * 0.02)
+        self.self_attn = nn.MultiheadAttention(embed_dim, num_heads, dropout=0.1, batch_first=True)
+        self.norm = nn.LayerNorm(embed_dim)
+
+        self.output_dim = embed_dim
+        nn.init.normal_(self.leaf_embeddings.weight, std=0.02)
+
+    def get_leaf_indices(self, X_df) -> np.ndarray:
+        """
+        Get leaf indices for each tree from CatBoost.
+        X_df: DataFrame with raw features (will be transformed by pipeline).
+        """
+        # Transform using the same pipeline used during training
+        X_transformed = self.pipeline[:-1].transform(X_df)  # All steps except final clf
+        return self.catboost_model.calc_leaf_indexes(X_transformed)  # [B, n_trees]
+
+    def forward(self, leaf_indices: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            leaf_indices: [B, n_trees] - precomputed leaf indices from dataset
+        Returns:
+            embeddings: [B, embed_dim]
+        """
+        device = leaf_indices.device
+        batch_size = leaf_indices.size(0)
+
+        # Add offsets to get unique embedding index per tree
+        indices = leaf_indices + self.tree_offsets.to(device)  # [B, n_trees]
+
+        # Lookup leaf embeddings
+        tree_embs = self.leaf_embeddings(indices)  # [B, n_trees, embed_dim]
+
+        # Prepend CLS token
+        cls = self.cls_token.expand(batch_size, -1, -1).to(device)
+        seq = torch.cat([cls, tree_embs], dim=1)  # [B, n_trees+1, embed_dim]
+
+        # Self-attention + residual
+        attn_out, _ = self.self_attn(seq, seq, seq)
+        out = self.norm(seq + attn_out)
+
+        return out[:, 0, :]  # [B, embed_dim] - CLS token
