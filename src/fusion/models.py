@@ -8,8 +8,8 @@ class FusionClassifier(nn.Module):
         self.text = text_backbone
         self.strategy = config['fusion']['strategy']
         
-        dim_tab = config['backbones']['tabular']['input_dim']   # thường là 192
-        dim_text = config['backbones']['text']['input_dim']     # thường là 768
+        dim_tab = getattr(tab_backbone, 'output_dim', config['backbones']['tabular']['input_dim'])
+        dim_text = getattr(text_backbone, 'output_dim', config['backbones']['text']['input_dim'])
         dim_fusion = config['fusion']['dim']                    # 128
         dropout = config['fusion']['dropout']
         
@@ -43,7 +43,7 @@ class FusionClassifier(nn.Module):
         # MLP head chung
         self.head = nn.Sequential(
             nn.Linear(fused_dim, dim_fusion),
-            nn.BatchNorm1d(dim_fusion),
+            nn.LayerNorm(dim_fusion),
             nn.ReLU(),
             nn.Dropout(dropout),
             nn.Linear(dim_fusion, 1)
@@ -79,6 +79,97 @@ class FusionClassifier(nn.Module):
         
         logits = self.head(combined)
         return logits
+
+
+class FusionProbClassifier(nn.Module):
+    """
+    Late fusion: concatenate tabular probability (scalar) with text embedding.
+    """
+    def __init__(self, text_backbone, config):
+        super().__init__()
+        self.text = text_backbone
+        dim_text = getattr(text_backbone, 'output_dim', config['backbones']['text']['input_dim'])
+        dim_fusion = config['fusion']['dim']
+        dropout = config['fusion']['dropout']
+
+        self.proj_text = nn.Linear(dim_text, dim_fusion)
+        self.head = nn.Sequential(
+            nn.LayerNorm(dim_fusion + 1),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim_fusion + 1, 1)
+        )
+
+    def forward(self, batch):
+        v_text = self.text(batch['text_input_ids'], batch['text_attention_mask'])
+        t = self.proj_text(v_text)
+        tab_p = batch['tab_prob'].unsqueeze(1)
+        combined = torch.cat([t, tab_p], dim=1)
+        logits = self.head(combined)
+        return logits
+
+
+class FusionLeafClassifier(nn.Module):
+    """
+    Cross-Attention fusion between CatBoost Leaf Embeddings and Text Embeddings.
+    """
+    def __init__(self, leaf_backbone, text_backbone, config):
+        super().__init__()
+        self.leaf = leaf_backbone
+        self.text = text_backbone
+
+        dim_leaf = getattr(leaf_backbone, 'output_dim', config['backbones']['tabular']['embed_dim'])
+        dim_text = getattr(text_backbone, 'output_dim', config['backbones']['text']['input_dim'])
+        dim_fusion = config['fusion']['dim']
+        dropout = config['fusion']['dropout']
+        gate_dim = config['fusion'].get('gate_dim', 256)
+
+        # Project both to same dimension
+        self.proj_leaf = nn.Linear(dim_leaf, gate_dim)
+        self.proj_text = nn.Linear(dim_text, gate_dim)
+
+        # Cross-attention layers
+        num_heads = config['fusion'].get('num_attention_heads', 4)
+        num_layers = config['fusion'].get('attention_layers', 2)
+        self.cross_attn_layers = nn.ModuleList([
+            CrossAttentionLayer(gate_dim, num_heads, dropout)
+            for _ in range(num_layers)
+        ])
+
+        # MLP head
+        fused_dim = gate_dim * 2  # concat both directions
+        self.head = nn.Sequential(
+            nn.Linear(fused_dim, dim_fusion),
+            nn.LayerNorm(dim_fusion),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim_fusion, 1)
+        )
+
+    def forward(self, batch):
+        # Get embeddings
+        v_leaf = self.leaf(batch['leaf_indices'])  # [B, dim_leaf]
+        v_text = self.text(batch['text_input_ids'], batch['text_attention_mask'])  # [B, dim_text]
+
+        # Project to shared dimension
+        p_leaf = self.proj_leaf(v_leaf)   # [B, gate_dim]
+        p_text = self.proj_text(v_text)   # [B, gate_dim]
+
+        # Cross-attention (treat as seq_len=1)
+        fused_leaf = p_leaf.unsqueeze(1)   # [B, 1, gate_dim]
+        fused_text = p_text.unsqueeze(1)   # [B, 1, gate_dim]
+
+        for layer in self.cross_attn_layers:
+            fused_leaf = layer(fused_leaf, fused_text)  # Leaf attends to Text
+            fused_text = layer(fused_text, fused_leaf)  # Text attends to Leaf
+
+        # Concat both
+        combined = torch.cat([
+            fused_leaf.squeeze(1),
+            fused_text.squeeze(1)
+        ], dim=1)  # [B, gate_dim * 2]
+
+        return self.head(combined)
     
 
 class CrossAttentionLayer(nn.Module):
