@@ -41,7 +41,7 @@ ensemble:
     optimization_mode: "per_fold"  # "per_fold", "global", "nested_cv"
     
     # Objective function - KHỚP VỚI TRAINER.PY (đang tune base models theo F1)
-    objective: "f1"  # "neg_log_loss", "auc", "f1", "brier_score"
+    objective: "neg_log_loss"  # "neg_log_loss", "auc", "f1", "brier_score"
     # Nếu trainer.py tune theo AUC thì đổi thành "auc"
     
     # Optimization method
