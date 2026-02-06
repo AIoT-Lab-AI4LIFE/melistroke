@@ -7,7 +7,7 @@ class DownstreamLoss(nn.Module):
     Hàm Loss cho bài toán phân loại (Downstream).
     Hỗ trợ class weighting (alpha) hoặc Focal Loss.
     """
-    def __init__(self, type='bce', weight=None, gamma=2.0):
+    def __init__(self, type='ce', weight=None, gamma=2.0):
         super().__init__()
         self.type = type
         self.weight = weight
@@ -24,7 +24,7 @@ class DownstreamLoss(nn.Module):
             # BCE yêu cầu targets cùng shape và kiểu float
             return self.criterion(logits.squeeze(), targets.float())
         else:
-            return self.criterion(logits, targets)
+            return self.criterion(logits, targets.long())
 
 class PretrainLoss(nn.Module):
     """

@@ -91,43 +91,31 @@ def calculate_metrics(
     y_true: np.ndarray, 
     y_pred: np.ndarray, 
     y_prob: np.ndarray = None,
-    average: str = 'binary'
+    average: str = 'macro' # Đổi mặc định thành macro cho bài toán đa lớp
 ) -> Dict[str, float]:
     """
-    Calculate comprehensive classification metrics
-    
-    Args:
-        y_true: True labels
-        y_pred: Predicted labels
-        y_prob: Predicted probabilities (for AUC calculation)
-        average: Averaging strategy for multiclass ('binary', 'macro', 'micro', 'weighted')
-        
-    Returns:
-        Dictionary of metrics
+    Calculate comprehensive classification metrics for Multiclass
     """
     metrics = {
         "Accuracy": accuracy_score(y_true, y_pred),
+        # Precision/Recall/F1 dùng average='macro' để đánh giá đều các lớp (đặc biệt khi mất cân bằng)
         "Precision": precision_score(y_true, y_pred, average=average, zero_division=0),
         "Recall": recall_score(y_true, y_pred, average=average, zero_division=0),
         "F1-Score": f1_score(y_true, y_pred, average=average, zero_division=0),
     }
     
-    # Add AUC if probabilities provided
+    # Calculate Multiclass AUC
     if y_prob is not None:
         try:
-            metrics["AUC"] = roc_auc_score(y_true, y_prob)
+            # Nếu y_prob là multiclass (N_samples, N_classes), dùng multi_class='ovr'
+            if y_prob.ndim > 1 and y_prob.shape[1] > 1:
+                metrics["AUC"] = roc_auc_score(y_true, y_prob, multi_class='ovr', average=average)
+            else:
+                # Fallback nếu vô tình truyền vào dạng binary
+                metrics["AUC"] = 0.0
         except ValueError:
             metrics["AUC"] = 0.0
-    
-    # Add specificity for binary classification
-    if average == 'binary':
-        tn, fp, fn, tp = confusion_matrix(y_true, y_pred).ravel()
-        metrics["Specificity"] = tn / (tn + fp) if (tn + fp) > 0 else 0.0
-        metrics["TP"] = int(tp)
-        metrics["TN"] = int(tn)
-        metrics["FP"] = int(fp)
-        metrics["FN"] = int(fn)
-    
+            
     return metrics
 
 

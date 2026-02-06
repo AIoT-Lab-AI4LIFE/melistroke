@@ -43,7 +43,7 @@ class Trainer:
             cv = StratifiedKFold(n_splits=self.cfg['ml_tuning']['cv_inner'], shuffle=True, random_state=42)
             try:
                 # --- SỬA: Tune theo F1 ---
-                score = cross_val_score(pipe, self.X_pool, self.y_pool, cv=cv, scoring='f1', n_jobs=8).mean()
+                score = cross_val_score(pipe, self.X_pool, self.y_pool, cv=cv, scoring='f1_macro', n_jobs=8).mean()
             except Exception as e:
                 score = 0.0
             return score
@@ -83,9 +83,12 @@ class Trainer:
         
         # SVM giờ đã có predict_proba nhờ partial(probability=True)
         if hasattr(pipeline, "predict_proba"):
-            y_prob = pipeline.predict_proba(self.X_test)[:, 1]
+            # Lấy toàn bộ ma trận xác suất (N_samples, 3) cho metric Multiclass AUC
+            y_prob = pipeline.predict_proba(self.X_test)
         else:
-            y_prob = y_pred
+            # Fallback (ít khi xảy ra vì đã config probability=True)
+            # Tạo dummy proba one-hot
+            y_prob = np.eye(len(np.unique(self.y_pool)))[y_pred]
         
         metrics = calculate_metrics(self.y_test, y_pred, y_prob)
         
