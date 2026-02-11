@@ -1,20 +1,15 @@
 project_name: "Stroke_Multimodal_Fusion"
 
 # Tên thí nghiệm hiện tại (sẽ dùng tạo tên thư mục kết quả)
-run_experiment: "exp10_catboost_leaf_clinicalmodernbert_cross_attention"
+run_experiment: "exp09_xgboost_leaf_clinicalmodernbert_cross_attention"
 
 paths:
-  # Folder gốc để lưu kết quả fusion
-  root_output_dir: "./results_fusion"
+  root_output_dir: "./results_fusion_multiclass"
   
-  # Đường dẫn dữ liệu (như config cũ)
-  tabular_path: "/mnt/disk1/aiotlab/minhnn225043/Stroke/datasets/mimic-iv/final_dataset_for_ml/stroke_triage_binary_golden.csv"
-  note_path: "/mnt/disk1/aiotlab/minhnn225043/Stroke/datasets/mimic-iv/final_dataset_for_ml/stroke_clinical_notes.csv"
+  data_path: "data/stroke_multimodal_golden.csv"
   
-  # Thông tin cột
   id_col: "hadm_id"
   target_col: "stroke_label"
-  # Cột category dùng cho tabular (copy từ config cũ để đảm bảo khớp thứ tự)
   cat_cols: ["race", "gender", "Hypertension", "Atrial_Fibrillation", "Diabetes", "Smoking_History", "Ischemic_Heart_Disease", "ECG_Atrial_Fibrillation_24h"]
   
   text_col_clinical: "clinical_text"
@@ -22,55 +17,8 @@ paths:
 
 # Định nghĩa các thí nghiệm
 experiments:
-  # exp01_strokeformer_clinicalbert_concat:
-  #   fusion:
-  #     strategy: "concatenation" # concat, gated
-  #     dim: 128
-  #     dropout: 0.2
-    
-  #   backbones:
-  #     tabular:
-  #       type: "StrokeFormer"
-  #       checkpoint_dir: "./results_tabular_filter_data/models/"
-  #       input_dim: 192
-  #       freeze: true
-      
-  #     text:
-  #       type: "ClinicalBERT"
-  #       checkpoint_dir: "./results_text/clinical_bert_base/models/"
-  #       input_dim: 768
-  #       freeze: true
-    
-  #   training:
-  #     batch_size: 16
-  #     learning_rate: 5.0e-5
-  #     epochs: 15
-  #     patience: 5
-  
-  # exp02_strokeformer_clinicalbert_gated:
-  #   fusion:
-  #     strategy: "gated"
-  #     dim: 128
-  #     dropout: 0.2
-  #     gate_dim: 256
-  #   backbones:
-  #     tabular:
-  #       type: "StrokeFormer"
-  #       checkpoint_dir: "./results_tabular_filter_data/models/"
-  #       input_dim: 192
-  #       freeze: true
-  #     text:
-  #       type: "ClinicalBERT"
-  #       checkpoint_dir: "./results_text/clinical_bert_base/models/"
-  #       input_dim: 768
-  #       freeze: true
-  #   training:
-  #     batch_size: 16
-  #     learning_rate: 5.0e-5
-  #     epochs: 15
-  #     patience: 5
 
-  exp03_strokeformer_clinicalbert_cross_attention:
+  exp01_strokeformer_clinicalbert_cross_attention:
     fusion:
       strategy: "cross_attention"
       dim: 128
@@ -81,7 +29,7 @@ experiments:
     backbones:
       tabular:
         type: "StrokeFormer"
-        checkpoint_dir: "./results_tabular_filter_data/models/"
+        checkpoint_dir: "./results_tabular_multiclass/models/"
         input_dim: 192
         freeze: true
       text:
@@ -98,7 +46,7 @@ experiments:
       epochs: 15
       patience: 5
 
-  exp04_strokeformer_clinicallongformer_cross_attention:
+  exp02_strokeformer_clinicallongformer_cross_attention:
     fusion:
       strategy: "cross_attention"
       dim: 128
@@ -109,7 +57,7 @@ experiments:
     backbones:
       tabular:
         type: "StrokeFormer"
-        checkpoint_dir: "./results_tabular_filter_data/models/"
+        checkpoint_dir: "./results_tabular_multiclass/models/"
         input_dim: 192
         freeze: true
       text:
@@ -126,7 +74,7 @@ experiments:
       epochs: 10
       patience: 4
 
-  exp05_strokeformer_clinicalmodernbert_cross_attention:
+  exp03_strokeformer_clinicalmodernbert_cross_attention:
     fusion:
       strategy: "cross_attention"
       dim: 128
@@ -137,7 +85,7 @@ experiments:
     backbones:
       tabular:
         type: "StrokeFormer"
-        checkpoint_dir: "./results_tabular_filter_data/models/"
+        checkpoint_dir: "./results_tabular_multiclass/models/"
         input_dim: 192
         freeze: true
       text:
@@ -151,10 +99,10 @@ experiments:
     training:
       batch_size: 12
       learning_rate: 5.0e-5
-      epochs: 10
-      patience: 4
+      epochs: 7
+      patience: 3
 
-  exp06_strokeformer_bioclinicalmodernbert_cross_attention:
+  exp04_strokeformer_bioclinicalmodernbert_cross_attention:
     fusion:
       strategy: "cross_attention"
       dim: 128
@@ -165,7 +113,7 @@ experiments:
     backbones:
       tabular:
         type: "StrokeFormer"
-        checkpoint_dir: "./results_tabular_filter_data/models/"
+        checkpoint_dir: "./results_tabular_multiclass/models/"
         input_dim: 192
         freeze: true
       text:
@@ -182,7 +130,7 @@ experiments:
       epochs: 10
       patience: 4
 
-  exp07_strokeformer_gatortron_cross_attention:
+  exp05_strokeformer_gatortron_cross_attention:
     fusion:
       strategy: "cross_attention"
       mode: "cross_attention"
@@ -194,7 +142,7 @@ experiments:
     backbones:
       tabular:
         type: "StrokeFormer"
-        checkpoint_dir: "./results_tabular_filter_data/models/"
+        checkpoint_dir: "./results_tabular_multiclass/models/"
         input_dim: 192
         freeze: true
       text:
@@ -211,38 +159,7 @@ experiments:
       epochs: 10
       patience: 4
 
-  # exp08_catboost_textprob_fusion:
-  #   fusion:
-  #     mode: "text_prob"   # prob-level late fusion
-  #     dim: 128
-  #     dropout: 0.2
-  #   backbones:
-  #     tabular:
-  #       type: "None"    # placeholder, not used
-  #     text:
-  #       type: "ClinicalModernBERT"
-  #       hf_checkpoint: "Simonlee711/Clinical_ModernBERT"
-  #       tokenizer_checkpoint: "Simonlee711/Clinical_ModernBERT"
-  #       input_dim: 768
-  #       freeze: true
-  #       dropout: 0.1
-  #       max_length: 8192
-  #   tabular_prob:
-  #     model_name: "CatBoost"
-  #     model_dir: "./results_tabular_filter_data/models/"
-  #     snapshot_path: "configs/text_folds_snapshot.csv"
-  #     base_config: "configs/config.yaml"   # to know drop_cols/target
-  #   training:
-  #     batch_size: 16
-  #     learning_rate: 5.0e-5
-  #     epochs: 8
-  #     patience: 3
-
-  # ============================================================
-  # CatBoost Leaf Embedding + Cross-Attention Fusion Experiments
-  # ============================================================
-
-  exp09_catboost_leaf_clinicalbert_cross_attention:
+  exp06_catboost_leaf_clinicalbert_cross_attention:
     fusion:
       mode: "leaf_attention"
       strategy: "cross_attention"
@@ -254,7 +171,7 @@ experiments:
     backbones:
       tabular:
         type: "CatBoostLeaf"
-        checkpoint_dir: "./results_tabular_filter_data/models/"
+        checkpoint_dir: "./results_tabular_multiclass/models/"
         model_name: "CatBoost"
         embed_dim: 64
         num_heads: 4
@@ -272,7 +189,7 @@ experiments:
       epochs: 15
       patience: 5
 
-  exp10_catboost_leaf_clinicalmodernbert_cross_attention:
+  exp07_catboost_leaf_clinicalmodernbert_cross_attention:
     fusion:
       mode: "leaf_attention"
       strategy: "cross_attention"
@@ -284,7 +201,7 @@ experiments:
     backbones:
       tabular:
         type: "CatBoostLeaf"
-        checkpoint_dir: "./results_tabular_filter_data/models/"
+        checkpoint_dir: "./results_tabular_multiclass/models/"
         model_name: "CatBoost"
         embed_dim: 64
         num_heads: 4
@@ -300,10 +217,10 @@ experiments:
     training:
       batch_size: 12
       learning_rate: 5.0e-5
-      epochs: 12
-      patience: 4
+      epochs: 7
+      patience: 3
 
-  exp11_catboost_leaf_bioclinicalmodernbert_cross_attention:
+  exp08_catboost_leaf_bioclinicalmodernbert_cross_attention:
     fusion:
       mode: "leaf_attention"
       strategy: "cross_attention"
@@ -315,7 +232,7 @@ experiments:
     backbones:
       tabular:
         type: "CatBoostLeaf"
-        checkpoint_dir: "./results_tabular_filter_data/models/"
+        checkpoint_dir: "./results_tabular_multiclass/models/"
         model_name: "CatBoost"
         embed_dim: 64
         num_heads: 4
@@ -333,6 +250,36 @@ experiments:
       learning_rate: 5.0e-5
       epochs: 12
       patience: 4
+
+  exp09_xgboost_leaf_clinicalmodernbert_cross_attention:
+    fusion:
+      mode: "leaf_attention"
+      strategy: "cross_attention"
+      dim: 128
+      dropout: 0.2
+      gate_dim: 256
+      num_attention_heads: 4
+      attention_layers: 2
+    backbones:
+      tabular:
+        type: "CatBoostLeaf"
+        checkpoint_dir: "./results_tabular_multiclass/models/"
+        model_name: "XGBoost"  
+        embed_dim: 32
+        num_heads: 4
+        base_config: "configs/config.yaml"
+      text:
+        type: "ClinicalModernBERT"
+        hf_checkpoint: "Simonlee711/Clinical_ModernBERT"
+        tokenizer_checkpoint: "Simonlee711/Clinical_ModernBERT"
+        input_dim: 768
+        freeze: false
+        max_length: 2048
+    training:
+      batch_size: 4
+      learning_rate: 5.0e-5
+      epochs: 7
+      patience: 3
 
 
 cv:

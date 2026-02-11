@@ -29,7 +29,7 @@ class FusionTrainer:
             filter(lambda p: p.requires_grad, model.parameters()), 
             lr=float(self.params['learning_rate'])
         )
-        self.criterion = nn.BCEWithLogitsLoss()
+        self.criterion = nn.CrossEntropyLoss()
         
         self.best_auc = 0.0
         self.history = []
@@ -46,9 +46,8 @@ class FusionTrainer:
                 
                 self.optimizer.zero_grad()
                 
-                logits = self.model(batch)          # [B, 1] hoặc [B]
-                logits = logits.squeeze(-1) if logits.dim() > 1 else logits  # Đảm bảo [B]
-                loss = self.criterion(logits, batch['label'])
+                logits = self.model(batch)          # [B, 3]
+                loss = self.criterion(logits, batch['label'])  # label: [B] với giá trị 0/1/2
                 
                 loss.backward()
                 self.optimizer.step()
@@ -68,8 +67,8 @@ class FusionTrainer:
                 f"[Fold {self.fold_id}][Ep {epoch:02d}] "
                 f"Train Loss: {avg_train_loss:.4f} | Val Loss: {val_loss:.4f} | "
                 f"AUC: {metrics['AUC']:.4f} | F1: {metrics['F1']:.4f} | "
-                f"Acc: {metrics['Accuracy']:.4f} | Sens: {metrics['Recall']:.4f} | "
-                f"Spec: {metrics['Specificity']:.4f}"
+                f"Acc: {metrics['Accuracy']:.4f} | "
+                f"Precision: {metrics['Precision']:.4f} | Recall: {metrics['Recall']:.4f}"
             )
             self.logger.info(log_msg)
             
@@ -88,56 +87,63 @@ class FusionTrainer:
         
         # Save History to CSV
         hist_df = pd.DataFrame(self.history)
-        # Sắp xếp lại cột cho dễ nhìn
-        cols = ['epoch', 'train_loss', 'val_loss', 'AUC', 'F1', 'Accuracy', 'Precision', 'Recall', 'Specificity', 'TP', 'TN', 'FP', 'FN']
-        # Chỉ lấy những cột có trong df (đề phòng trường hợp lỗi)
+
+        cols = ['epoch', 'train_loss', 'val_loss', 'AUC', 'F1', 'Accuracy', 'Precision', 'Recall']
         existing_cols = [c for c in cols if c in hist_df.columns]
         hist_df = hist_df[existing_cols]
-        
+
         hist_path = os.path.join(self.exp_manager.log_dir, f"history_fold_{self.fold_id}.csv")
         hist_df.to_csv(hist_path, index=False)
         
         return self.best_auc
 
     def evaluate(self):
+        """
+        ✅ SỬA: Evaluate cho MULTICLASS (3 classes).
+        """
         self.model.eval()
-        probs, preds, labels = [], [], []
+        all_probs, all_preds, all_labels = [], [], []
         total_loss = 0
         
         with torch.no_grad():
             for batch in self.val_loader:
                 batch = {k: v.to(self.device) for k, v in batch.items()}
                 
-                logits = self.model(batch)
-                logits = logits.squeeze(-1) if logits.dim() > 1 else logits
+                logits = self.model(batch)  # [B, 3]
                 loss = self.criterion(logits, batch['label'])
-
                 total_loss += loss.item()
                 
-                prob = torch.sigmoid(logits)
-                probs.extend(prob.cpu().numpy())
-                preds.extend((prob > 0.5).long().cpu().numpy())
-                labels.extend(batch['label'].cpu().numpy())
+                # ✅ SỬA: MULTICLASS probabilities
+                probs = torch.softmax(logits, dim=1)  # [B, 3]
+                preds = torch.argmax(probs, dim=1)    # [B]
+                
+                all_probs.append(probs.cpu().numpy())
+                all_preds.extend(preds.cpu().numpy())
+                all_labels.extend(batch['label'].cpu().numpy())
         
-        # --- TÍNH TOÁN METRICS ĐẦY ĐỦ ---
-        y_true = np.array(labels)
-        y_pred = np.array(preds)
-        y_prob = np.array(probs)
+        # ✅ SỬA: Concatenate probabilities
+        y_true = np.array(all_labels)
+        y_pred = np.array(all_preds)
+        y_prob = np.vstack(all_probs)  # [N, 3]
         
-        tn, fp, fn, tp = confusion_matrix(y_true, y_pred).ravel()
-        
+        # ✅ SỬA: MULTICLASS metrics
         metrics = {
-            'AUC': roc_auc_score(y_true, y_prob),
-            'F1': f1_score(y_true, y_pred),
+            'AUC': roc_auc_score(y_true, y_prob, multi_class='ovr', average='macro'),
+            'F1': f1_score(y_true, y_pred, average='macro'),
             'Accuracy': accuracy_score(y_true, y_pred),
-            'Precision': precision_score(y_true, y_pred, zero_division=0),
-            'Recall': recall_score(y_true, y_pred, zero_division=0), # Sensitivity
-            'Specificity': tn / (tn + fp) if (tn + fp) > 0 else 0,
-            'TP': int(tp),
-            'TN': int(tn),
-            'FP': int(fp),
-            'FN': int(fn)
+            'Precision': precision_score(y_true, y_pred, average='macro', zero_division=0),
+            'Recall': recall_score(y_true, y_pred, average='macro', zero_division=0)
         }
+        
+        # ✅ SỬA: Confusion matrix cho 3 classes
+        cm = confusion_matrix(y_true, y_pred)
+        # Log confusion matrix
+        self.logger.info(f"Confusion Matrix:\n{cm}")
+        
+        # Optional: Per-class metrics
+        for i in range(3):
+            f1_class = f1_score(y_true, y_pred, labels=[i], average='macro')
+            metrics[f'F1_class_{i}'] = f1_class
         
         return metrics, total_loss / len(self.val_loader)
 

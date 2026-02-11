@@ -50,10 +50,20 @@ class StrokeFormerBackbone(nn.Module):
 
     def _load_from_joblib(self, path):
         pipeline = joblib.load(path)
-        # Truy cập vào wrapper gốc
         wrapper = pipeline.named_steps['clf']
         
-        # Khởi tạo lại model FITransformer dựa trên config đã lưu trong wrapper
+        # ✅ SỬA: Thêm n_classes parameter (lấy từ model đã train)
+        # Wrapper.model_ chứa model gốc, kiểm tra output dim của head
+        if hasattr(wrapper, 'n_classes_'):
+            n_classes = wrapper.n_classes_
+        elif hasattr(wrapper.model_, 'head_linear'):
+            # Infer từ weight shape của head
+            n_classes = wrapper.model_.head_linear.weight.shape[0]
+        else:
+            # Fallback: Assume multiclass 3
+            n_classes = 3
+        
+        # Khởi tạo lại model FITransformer với đúng n_classes
         self.model = FITransformer(
             n_num_features=wrapper.num_cont,
             cat_cardinalities=wrapper.categories_,
@@ -61,9 +71,8 @@ class StrokeFormerBackbone(nn.Module):
             n_blocks=wrapper.depth,
             n_heads=wrapper.heads,
             attention_dropout=wrapper.attn_dropout,
-            # === SỬA LỖI TẠI ĐÂY (ffn_dropout -> ff_dropout) ===
-            ffn_dropout=wrapper.ff_dropout 
-            # ====================================================
+            ffn_dropout=wrapper.ff_dropout,
+            d_out=n_classes  # ← THÊM DÒNG NÀY
         )
         
         # Load state dict
@@ -107,7 +116,7 @@ class ClinicalBertBackbone(nn.Module):
             self.model = TextModelFactory.create_model(exp_cfg)
         
         if text_cfg.get('freeze', True):
-            for p in self.model.parameters(): p.requires_grad = False
+            for p in self.model.backbone.parameters(): p.requires_grad = False
             self.model.eval()
         self.output_dim = getattr(self.model.config, 'hidden_size', text_cfg.get('input_dim', 768))
 
@@ -148,7 +157,7 @@ class ClinicalLongformerBackbone(nn.Module):
             self.model = TextModelFactory.create_model(exp_cfg)
         
         if text_cfg.get('freeze', True):
-            for p in self.model.parameters(): p.requires_grad = False
+            for p in self.model.backbone.parameters(): p.requires_grad = False
             self.model.eval()
         self.output_dim = getattr(self.model.config, 'hidden_size', text_cfg.get('input_dim', 768))
 
@@ -193,8 +202,11 @@ class ClinicalModernBertBackbone(nn.Module):
             self.model = TextModelFactory.create_model(exp_cfg)
 
         if text_cfg.get('freeze', True):
-            for p in self.model.parameters(): p.requires_grad = False
-            self.model.eval()
+            for p in self.model.backbone.parameters():
+                p.requires_grad = False
+            self.model.backbone.eval()
+            print(f"   🔒 Text backbone frozen ({self.model.checkpoint_name})")
+
         self.output_dim = getattr(self.model.config, 'hidden_size', text_cfg.get('input_dim', 768))
 
     def forward(self, input_ids, attention_mask):
@@ -231,7 +243,7 @@ class BioClinicalModernBertBackbone(nn.Module):
             self.model = TextModelFactory.create_model(exp_cfg)
 
         if text_cfg.get('freeze', True):
-            for p in self.model.parameters(): p.requires_grad = False
+            for p in self.model.backbone.parameters(): p.requires_grad = False
             self.model.eval()
         self.output_dim = getattr(self.model.config, 'hidden_size', text_cfg.get('input_dim', 768))
 
@@ -269,7 +281,7 @@ class GatorTronBackbone(nn.Module):
             self.model = TextModelFactory.create_model(exp_cfg)
 
         if text_cfg.get('freeze', True):
-            for p in self.model.parameters(): p.requires_grad = False
+            for p in self.model.backbone.parameters(): p.requires_grad = False
             self.model.eval()
         self.output_dim = getattr(self.model.config, 'hidden_size', text_cfg.get('input_dim', 768))
 
@@ -282,8 +294,7 @@ class GatorTronBackbone(nn.Module):
 
 class CatBoostLeafBackbone(nn.Module):
     """
-    Extract leaf indices from CatBoost and create learnable embeddings.
-    Each tree votes for a leaf -> learnable embedding per leaf -> self-attention aggregate.
+    ✅ SỬA: Hỗ trợ cả CatBoost và XGBoost
     """
     def __init__(self, config, fold_id):
         super().__init__()
@@ -295,13 +306,32 @@ class CatBoostLeafBackbone(nn.Module):
         if not os.path.exists(path):
             path = os.path.join(model_dir, f"{model_name}.joblib")
 
-        print(f"   [Backbone] Loading CatBoost for leaf extraction: {path}")
+        print(f"   [Backbone] Loading {model_name} for leaf extraction: {path}")
         self.pipeline = joblib.load(path)
-        self.catboost_model = self.pipeline.named_steps['clf']
+        self.model = self.pipeline.named_steps['clf']
 
-        # Get tree structure info
-        self.n_trees = self.catboost_model.tree_count_
-        self.max_leaves = 2 ** self.catboost_model.get_param('depth')
+        # ✅ SỬA: Auto-detect model type và lấy tree info
+        if hasattr(self.model, 'tree_count_'):
+            # CatBoost
+            self.model_type = 'catboost'
+            self.n_trees = self.model.tree_count_
+            self.max_leaves = 2 ** self.model.get_param('depth')
+        elif hasattr(self.model, 'n_estimators'):
+            # XGBoost hoặc LightGBM
+            self.model_type = 'xgboost'
+            
+            # ✅ SỬA: XGBoost multiclass tạo n_estimators × n_classes trees
+            n_classes = getattr(self.model, 'n_classes_', 3)  # Default 3 nếu không có
+            self.n_trees = self.model.n_estimators * n_classes
+            
+            max_depth = self.model.get_params().get('max_depth', 6)
+            self.max_leaves = 2 ** max_depth
+            
+            print(f"   📊 XGBoost multiclass: {self.model.n_estimators} estimators × {n_classes} classes = {self.n_trees} total trees")
+        else:
+            raise ValueError(f"Unknown model type: {type(self.model)}")
+
+        print(f"   📊 Model type: {self.model_type} | Trees: {self.n_trees} | Max leaves: {self.max_leaves}")
 
         # Learnable embeddings for each leaf of each tree
         embed_dim = tab_cfg.get('embed_dim', 64)
@@ -322,15 +352,23 @@ class CatBoostLeafBackbone(nn.Module):
 
     def get_leaf_indices(self, X_df) -> np.ndarray:
         """
-        Get leaf indices for each tree from CatBoost.
-        X_df: DataFrame with raw features (will be transformed by pipeline).
+        ✅ SỬA: Get leaf indices - works for both CatBoost and XGBoost.
         """
-        # Transform using the same pipeline used during training
-        X_transformed = self.pipeline[:-1].transform(X_df)  # All steps except final clf
-        return self.catboost_model.calc_leaf_indexes(X_transformed)  # [B, n_trees]
+        X_transformed = self.pipeline[:-1].transform(X_df)
+        
+        if self.model_type == 'catboost':
+            # CatBoost
+            return self.model.calc_leaf_indexes(X_transformed)
+        elif self.model_type == 'xgboost':
+            # XGBoost: apply() trả về leaf indices
+            leaf_indices = self.model.apply(X_transformed)  # [N, n_trees]
+            return leaf_indices.astype(np.int64)
+        else:
+            raise ValueError(f"Unknown model type: {self.model_type}")
 
     def forward(self, leaf_indices: torch.Tensor) -> torch.Tensor:
         """
+        ✅ FIXED: Safe forward với bounds checking
         Args:
             leaf_indices: [B, n_trees] - precomputed leaf indices from dataset
         Returns:
@@ -338,10 +376,17 @@ class CatBoostLeafBackbone(nn.Module):
         """
         device = leaf_indices.device
         batch_size = leaf_indices.size(0)
-
+        
+        # ✅ SỬA 1: Clip leaf indices (0 đến max_leaves-1)
+        leaf_indices = torch.clamp(leaf_indices.long(), 0, self.max_leaves - 1)
+        
         # Add offsets to get unique embedding index per tree
         indices = leaf_indices + self.tree_offsets.to(device)  # [B, n_trees]
-
+        
+        # ✅ SỬA 2: Clip final indices để chắc chắn trong bounds
+        max_valid_index = self.leaf_embeddings.num_embeddings - 1
+        indices = torch.clamp(indices, 0, max_valid_index)
+        
         # Lookup leaf embeddings
         tree_embs = self.leaf_embeddings(indices)  # [B, n_trees, embed_dim]
 
