@@ -1,0 +1,43 @@
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+
+class SequenceDataset(Dataset):
+    def __init__(self, X_seq, lengths, y, X_static=None, meta_idx=None):
+        self.X_seq = X_seq.astype(np.float32)
+        self.lengths = lengths.astype(np.int64)
+        self.y = y.astype(np.int64)
+        self.X_static = None if X_static is None else X_static.astype(np.float32)
+        self.meta_idx = meta_idx
+
+    def __len__(self):
+        return len(self.y)
+
+    def __getitem__(self, idx):
+        meta_idx = idx if self.meta_idx is None else int(self.meta_idx[idx])
+        item = {
+            "seq": torch.tensor(self.X_seq[idx], dtype=torch.float32),
+            "length": torch.tensor(self.lengths[idx], dtype=torch.long),
+            "label": torch.tensor(self.y[idx], dtype=torch.long),
+            "idx": meta_idx,
+        }
+        if self.X_static is not None:
+            item["static"] = torch.tensor(self.X_static[idx], dtype=torch.float32)
+        else:
+            item["static"] = None
+        return item
+
+
+def sequence_collate(batch):
+    seq = torch.stack([b["seq"] for b in batch], dim=0)
+    lengths = torch.stack([b["length"] for b in batch], dim=0)
+    labels = torch.stack([b["label"] for b in batch], dim=0)
+    static_list = [b["static"] for b in batch]
+    if static_list[0] is None:
+        static = None
+    else:
+        static = torch.stack(static_list, dim=0)
+
+    idxs = torch.tensor([b["idx"] for b in batch], dtype=torch.long)
+    return {"seq": seq, "lengths": lengths, "static": static, "label": labels, "idxs": idxs}

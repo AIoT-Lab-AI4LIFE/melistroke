@@ -1,0 +1,28 @@
+project_name: "Stroke_Sequence_LSTM"
+
+data:
+  sequence_npz: "data/sequence/sequence_data.npz"
+  meta_csv: "data/sequence/sequence_meta.csv"
+
+cv:
+  n_folds: 5
+  random_state: 42
+  val_ratio: 0.125
+
+model:
+  hidden_dim: 128
+  num_layers: 1
+  dropout: 0.2
+  bidirectional: false
+  num_classes: 3
+
+training:
+  epochs: 30
+  batch_size: 256
+  learning_rate: 0.001
+  early_stopping_patience: 5
+  weight_decay: 0.00001
+
+output:
+  result_dir: "./results_sequence_lstm"
+  log_dir: "./results_sequence_lstm/logs"
