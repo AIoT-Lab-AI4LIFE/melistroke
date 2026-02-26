@@ -1,0 +1,43 @@
+# configs/config.yaml
+project: "Stroke_Hybrid_ODE_GAT_RealData"
+seed: 42
+
+data:
+  file_path: "data/mimic_stroke.csv"
+  id_col: "subject_id"
+  time_col: "admittime"
+  label_col: "is_stroke_visit" 
+  # Chọn các cột số liên tục làm feature
+  feature_cols: [
+    "age", 
+    "BP_Diastolic_mean", "BP_Systolic_mean", 
+    "GCS_Eye_mean", "GCS_Motor_mean", "GCS_Verbal_mean", 
+    "Glucose_mean", "HeartRate_mean", "Hemoglobin_mean", 
+    "PT_mean", "Platelet_mean", "SpO2_mean", "Troponin_mean"
+  ]
+  pearson_threshold: 0.3
+  time_scale_days: 365.0
+  batch_size: 64
+  train_split: 0.8
+
+model:
+  ode:
+    hidden_dim: 32
+    solver: "dopri5" # Đổi thành dopri5 để giải chính xác hơn
+  gat:
+    num_heads: 4
+    hidden_dim: 16
+    dropout: 0.3
+  fusion:
+    mlp_hidden: [64, 32]
+    dropout: 0.3
+
+training:
+  epochs: 100
+  learning_rate: 0.001
+  weight_decay: 0.00001
+  gradient_clip_val: 1.0
+  
+loss:
+  lambda_1: 0.1
+  lambda_2: 0.01

@@ -1,0 +1,17 @@
+torch
+torchvision
+torchaudio
+
+
+torchdiffeq
+
+numpy
+pandas
+scikit-learn
+scipy
+
+PyYAML
+
+tqdm
+matplotlib
+seaborn
