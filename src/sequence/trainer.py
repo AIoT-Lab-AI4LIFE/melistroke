@@ -20,13 +20,25 @@ from src.sequence.dataset import sequence_collate
 
 
 class SequenceTrainer:
-    def __init__(self, model, train_ds, val_ds, config, logger, fold_id, output_dir):
+    def __init__(
+        self,
+        model,
+        train_ds,
+        val_ds,
+        config,
+        logger,
+        fold_id,
+        output_dir,
+        model_name="lstm",
+        criterion=None,
+    ):
         self.model = model
         self.train_ds = train_ds
         self.val_ds = val_ds
         self.cfg = config
         self.logger = logger
         self.fold_id = fold_id
+        self.model_name = model_name
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model.to(self.device)
@@ -49,12 +61,16 @@ class SequenceTrainer:
             lr=float(train_cfg["learning_rate"]),
             weight_decay=float(train_cfg.get("weight_decay", 1e-5)),
         )
-        class_weights = train_cfg.get("class_weights")
-        if class_weights is not None and not torch.is_tensor(class_weights):
-            class_weights = torch.tensor(class_weights, dtype=torch.float32)
-        if class_weights is not None:
-            class_weights = class_weights.to(self.device)
-        self.criterion = nn.CrossEntropyLoss(weight=class_weights)
+        self.criterion = criterion
+        if self.criterion is None:
+            class_weights = train_cfg.get("class_weights")
+            if class_weights is not None and not torch.is_tensor(class_weights):
+                class_weights = torch.tensor(class_weights, dtype=torch.float32)
+            if class_weights is not None:
+                class_weights = class_weights.to(self.device)
+            self.criterion = nn.CrossEntropyLoss(weight=class_weights)
+        if isinstance(self.criterion, nn.Module):
+            self.criterion = self.criterion.to(self.device)
 
         self.best_auc = -1.0
         self.best_state = None
@@ -77,8 +93,23 @@ class SequenceTrainer:
         x_static = batch["static"]
         if x_static is not None:
             x_static = x_static.to(self.device)
-        logits = self.model(x_seq, lengths, x_static)
-        loss = self.criterion(logits, labels)
+        times = batch.get("times")
+        if times is not None:
+            times = times.to(self.device)
+        outputs = self.model(x_seq, lengths, x_static, times=times)
+        if isinstance(outputs, tuple):
+            logits = outputs[0]
+            aux = outputs[1:]
+        else:
+            logits = outputs
+            aux = None
+
+        if getattr(self.criterion, "requires_aux", False):
+            max_len = x_seq.size(1)
+            mask = (torch.arange(max_len, device=self.device)[None, :] < lengths[:, None]).float()
+            loss, *_ = self.criterion(logits, labels, aux[0], aux[1], mask)
+        else:
+            loss = self.criterion(logits, labels)
         return logits, loss
 
     def train(self):
@@ -158,6 +189,9 @@ class SequenceTrainer:
                 logits, loss = self._forward_batch(batch)
                 total_loss += loss.item()
 
+                if logits.dim() == 3:
+                    last_idx = (batch["lengths"].to(self.device) - 1).clamp(min=0)
+                    logits = logits[torch.arange(logits.size(0), device=self.device), last_idx]
                 probs = torch.softmax(logits, dim=1)
                 preds = torch.argmax(probs, dim=1)
 
@@ -203,6 +237,9 @@ class SequenceTrainer:
         with torch.no_grad():
             for batch in loader:
                 logits, _ = self._forward_batch(batch)
+                if logits.dim() == 3:
+                    last_idx = (batch["lengths"].to(self.device) - 1).clamp(min=0)
+                    logits = logits[torch.arange(logits.size(0), device=self.device), last_idx]
                 probs = torch.softmax(logits, dim=1)
                 preds = torch.argmax(probs, dim=1)
 
@@ -230,7 +267,9 @@ class SequenceTrainer:
         df.to_csv(out_path, index=False)
 
     def _save_checkpoint(self):
-        path = os.path.join(self.model_dir, f"lstm_fold_{self.fold_id}_best.pth")
+        path = os.path.join(
+            self.model_dir, f"{self.model_name}_fold_{self.fold_id}_best.pth"
+        )
         torch.save(self.best_state, path)
         self.logger.info(f"Saved best checkpoint to: {path}")
 

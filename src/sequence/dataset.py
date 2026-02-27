@@ -4,12 +4,13 @@ from torch.utils.data import Dataset
 
 
 class SequenceDataset(Dataset):
-    def __init__(self, X_seq, lengths, y, X_static=None, meta_idx=None):
+    def __init__(self, X_seq, lengths, y, X_static=None, meta_idx=None, times=None):
         self.X_seq = X_seq.astype(np.float32)
         self.lengths = lengths.astype(np.int64)
         self.y = y.astype(np.int64)
         self.X_static = None if X_static is None else X_static.astype(np.float32)
         self.meta_idx = meta_idx
+        self.times = None if times is None else times.astype(np.float32)
 
     def __len__(self):
         return len(self.y)
@@ -26,6 +27,10 @@ class SequenceDataset(Dataset):
             item["static"] = torch.tensor(self.X_static[idx], dtype=torch.float32)
         else:
             item["static"] = None
+        if self.times is not None:
+            item["times"] = torch.tensor(self.times[idx], dtype=torch.float32)
+        else:
+            item["times"] = None
         return item
 
 
@@ -39,5 +44,18 @@ def sequence_collate(batch):
     else:
         static = torch.stack(static_list, dim=0)
 
+    times_list = [b["times"] for b in batch]
+    if times_list[0] is None:
+        times = None
+    else:
+        times = torch.stack(times_list, dim=0)
+
     idxs = torch.tensor([b["idx"] for b in batch], dtype=torch.long)
-    return {"seq": seq, "lengths": lengths, "static": static, "label": labels, "idxs": idxs}
+    return {
+        "seq": seq,
+        "lengths": lengths,
+        "static": static,
+        "times": times,
+        "label": labels,
+        "idxs": idxs,
+    }

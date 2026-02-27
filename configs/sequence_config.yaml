@@ -1,28 +1,63 @@
-project_name: "Stroke_Sequence_LSTM"
+project_name: "Stroke_Sequence_Benchmark"
 
-data:
+# Thí nghiệm sẽ chạy
+run_experiment: "exp02_ode_gat"
+
+paths:
+  root_output_dir: "./results_sequence"
   sequence_npz: "data/sequence/sequence_data.npz"
   meta_csv: "data/sequence/sequence_meta.csv"
+  feature_meta_json: "data/sequence/sequence_feature_names.json"
 
 cv:
   n_folds: 5
   random_state: 42
   val_ratio: 0.125
 
-model:
-  hidden_dim: 128
-  num_layers: 1
-  dropout: 0.2
-  bidirectional: false
-  num_classes: 3
+experiments:
+  exp01_lstm:
+    model:
+      type: "lstm"
+      hidden_dim: 128
+      num_layers: 1
+      dropout: 0.2
+      bidirectional: false
+      num_classes: 3
+    training:
+      epochs: 30
+      batch_size: 256
+      learning_rate: 0.001
+      early_stopping_patience: 5
+      weight_decay: 0.00001
 
-training:
-  epochs: 30
-  batch_size: 256
-  learning_rate: 0.001
-  early_stopping_patience: 5
-  weight_decay: 0.00001
-
-output:
-  result_dir: "./results_sequence_lstm"
-  log_dir: "./results_sequence_lstm/logs"
+  exp02_ode_gat:
+    model:
+      type: "ode_gat"
+      num_classes: 3
+      time_mode: "feature"  # feature | uniform
+      time_feature_name: "delta_days"
+      time_scale: 365.0
+      adj_threshold: 0.3
+      ode:
+        hidden_dim: 64
+        solver: "dopri5"
+        atol: 1.0e-3
+        rtol: 1.0e-3
+        max_delta_t: 10.0
+      gat:
+        num_heads: 4
+        hidden_dim: 32
+        dropout: 0.3
+      fusion:
+        mlp_hidden: [64, 32]
+        dropout: 0.3
+    training:
+      epochs: 100
+      batch_size: 128
+      learning_rate: 0.001
+      early_stopping_patience: 5
+      weight_decay: 0.00001
+    loss:
+      lambda_1: 0.1
+      lambda_2: 0.01
+      ce_mode: "last"

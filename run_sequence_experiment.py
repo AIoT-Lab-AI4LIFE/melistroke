@@ -1,0 +1,390 @@
+import os
+import argparse
+import json
+import yaml
+import numpy as np
+import pandas as pd
+import torch
+from sklearn.model_selection import GroupKFold, GroupShuffleSplit
+import matplotlib.pyplot as plt
+
+from src.sequence.dataset import SequenceDataset
+from src.sequence.model import LSTMClassifier
+from src.sequence.ode_gat import ODEGATClassifier
+from src.sequence.trainer import SequenceTrainer
+from src.sequence.graph_builder import build_adjacency_matrix_from_sequences
+from src.sequence.losses import ODEGATCompositeLoss
+from src.utils import setup_logger, set_seed
+
+
+def compute_seq_stats(X_seq, lengths):
+    parts = []
+    for i, L in enumerate(lengths):
+        if L > 0:
+            parts.append(X_seq[i, :L])
+    if not parts:
+        stacked = np.zeros((1, X_seq.shape[2]), dtype=np.float32)
+    else:
+        stacked = np.concatenate(parts, axis=0)
+    mean = stacked.mean(axis=0)
+    std = stacked.std(axis=0)
+    std[std < 1e-6] = 1.0
+    return mean, std
+
+
+def compute_static_stats(X_static):
+    if X_static is None or X_static.size == 0:
+        return None, None
+    mean = X_static.mean(axis=0)
+    std = X_static.std(axis=0)
+    std[std < 1e-6] = 1.0
+    return mean, std
+
+
+def normalize_seq(X_seq, mean, std):
+    return (X_seq - mean[None, None, :]) / std[None, None, :]
+
+
+def normalize_static(X_static, mean, std):
+    if X_static is None:
+        return None
+    return (X_static - mean[None, :]) / std[None, :]
+
+
+def load_feature_meta(meta_path):
+    if not meta_path:
+        return None
+    if not os.path.exists(meta_path):
+        return None
+    with open(meta_path, "r") as f:
+        return json.load(f)
+
+
+def resolve_time_index(model_cfg, feature_meta):
+    if model_cfg.get("time_mode", "feature") == "uniform":
+        return None
+    if "time_feature_index" in model_cfg:
+        return int(model_cfg["time_feature_index"])
+    time_name = model_cfg.get("time_feature_name", "delta_days")
+    if feature_meta and "dyn_feature_names" in feature_meta:
+        names = feature_meta["dyn_feature_names"]
+        if time_name in names:
+            return int(names.index(time_name))
+    return None
+
+
+def build_times_from_raw(X_seq_raw, lengths, time_index, time_scale):
+    if time_index is None:
+        return None
+    delta = X_seq_raw[:, :, time_index]
+    delta = np.where(delta < 0, 0.0, delta)
+    times = np.cumsum(delta, axis=1)
+    if time_scale and time_scale > 0:
+        times = times / float(time_scale)
+    return times.astype(np.float32)
+
+
+def build_model(model_cfg, input_dim, static_dim):
+    model_type = model_cfg.get("type", "lstm")
+    if model_type == "lstm":
+        return LSTMClassifier(
+            input_dim=input_dim,
+            static_dim=static_dim,
+            hidden_dim=int(model_cfg["hidden_dim"]),
+            num_layers=int(model_cfg["num_layers"]),
+            dropout=float(model_cfg["dropout"]),
+            bidirectional=bool(model_cfg["bidirectional"]),
+            num_classes=int(model_cfg["num_classes"]),
+        )
+
+    if model_type == "ode_gat":
+        ode_cfg = model_cfg["ode"]
+        gat_cfg = model_cfg["gat"]
+        fusion_cfg = model_cfg["fusion"]
+        return ODEGATClassifier(
+            input_dim=input_dim,
+            static_dim=static_dim,
+            num_classes=int(model_cfg["num_classes"]),
+            ode_hidden=int(ode_cfg["hidden_dim"]),
+            gat_hidden=int(gat_cfg["hidden_dim"]),
+            gat_heads=int(gat_cfg["num_heads"]),
+            gat_dropout=float(gat_cfg["dropout"]),
+            mlp_hidden=fusion_cfg["mlp_hidden"],
+            mlp_dropout=float(fusion_cfg.get("dropout", 0.2)),
+            solver=ode_cfg.get("solver", "dopri5"),
+            atol=float(ode_cfg.get("atol", 1e-3)),
+            rtol=float(ode_cfg.get("rtol", 1e-3)),
+            max_delta_t=ode_cfg.get("max_delta_t"),
+        )
+
+    raise ValueError(f"Unknown model type: {model_type}")
+
+
+def main(config_path: str = "configs/sequence_config.yaml", experiment: str | None = None):
+    with open(config_path, "r") as f:
+        config = yaml.safe_load(f)
+
+    exp_name = experiment or config.get("run_experiment")
+    if not exp_name:
+        raise ValueError("run_experiment is not set in config and --experiment not provided.")
+    if exp_name not in config.get("experiments", {}):
+        raise ValueError(f"Experiment '{exp_name}' not found in config.")
+
+    exp_cfg = config["experiments"][exp_name]
+    config["model"] = exp_cfg["model"]
+    config["training"] = exp_cfg["training"]
+    config["loss"] = exp_cfg.get("loss", {})
+
+    set_seed(config["cv"]["random_state"])
+
+    root_output = config["paths"]["root_output_dir"]
+    output_dir = os.path.join(root_output, exp_name)
+    log_dir = os.path.join(output_dir, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    logger = setup_logger(log_dir, f"sequence_{exp_name}")
+
+    if torch.cuda.is_available():
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES", None)
+        logger.info(f"CUDA_VISIBLE_DEVICES={visible}")
+        logger.info(f"Visible CUDA devices: {torch.cuda.device_count()}")
+        for i in range(torch.cuda.device_count()):
+            logger.info(f"GPU {i}: {torch.cuda.get_device_name(i)}")
+
+    data_cfg = config["paths"]
+    npz = np.load(data_cfg["sequence_npz"], allow_pickle=True)
+    X_seq = npz["X_seq"]
+    X_static = npz["X_static"] if "X_static" in npz.files else None
+    lengths = npz["lengths"]
+    y = npz["y"]
+    subject_ids = npz["subject_id"]
+
+    meta_df = pd.read_csv(data_cfg["meta_csv"])
+    if "idx" not in meta_df.columns:
+        meta_df["idx"] = np.arange(len(meta_df))
+
+    static_shape = X_static.shape if X_static is not None else None
+    logger.info(f"Loaded sequences: {X_seq.shape}, static: {static_shape}")
+    logger.info(f"Classes: {np.unique(y)}")
+
+    feature_meta = load_feature_meta(data_cfg.get("feature_meta_json"))
+    model_cfg = config["model"]
+    model_type = model_cfg.get("type", "lstm")
+
+    time_index = resolve_time_index(model_cfg, feature_meta)
+    time_scale = float(model_cfg.get("time_scale", 365.0))
+    if model_type == "ode_gat":
+        if time_index is None:
+            logger.info("Time feature not resolved; using uniform time steps for ODE-GAT.")
+        else:
+            logger.info(f"Using time feature index {time_index} with scale {time_scale}.")
+
+    n_folds = int(config["cv"]["n_folds"])
+    gkf = GroupKFold(n_splits=n_folds)
+    val_ratio = float(config["cv"].get("val_ratio", 0.1))
+
+    all_fold_metrics = []
+
+    for fold_id, (train_val_idx, test_idx) in enumerate(
+        gkf.split(X_seq, y, groups=subject_ids), start=1
+    ):
+        logger.info(f"\n=== FOLD {fold_id}/{n_folds} ===")
+
+        gss = GroupShuffleSplit(n_splits=1, test_size=val_ratio, random_state=fold_id)
+        inner_train_idx, inner_val_idx = next(
+            gss.split(
+                X_seq[train_val_idx],
+                y[train_val_idx],
+                groups=subject_ids[train_val_idx],
+            )
+        )
+        train_idx = train_val_idx[inner_train_idx]
+        val_idx = train_val_idx[inner_val_idx]
+
+        X_seq_train_raw = X_seq[train_idx].copy()
+        X_seq_val_raw = X_seq[val_idx].copy()
+        X_seq_test_raw = X_seq[test_idx].copy()
+        lengths_train = lengths[train_idx].copy()
+        lengths_val = lengths[val_idx].copy()
+        lengths_test = lengths[test_idx].copy()
+
+        if X_static is not None:
+            X_static_train = X_static[train_idx].copy()
+            X_static_val = X_static[val_idx].copy()
+            X_static_test = X_static[test_idx].copy()
+        else:
+            X_static_train = None
+            X_static_val = None
+            X_static_test = None
+
+        y_train = y[train_idx]
+        y_val = y[val_idx]
+        y_test = y[test_idx]
+        logger.info(
+            f"Split sizes | train: {len(train_idx)} | val: {len(val_idx)} | test: {len(test_idx)}"
+        )
+
+        times_train = build_times_from_raw(
+            X_seq_train_raw, lengths_train, time_index, time_scale
+        )
+        times_val = build_times_from_raw(
+            X_seq_val_raw, lengths_val, time_index, time_scale
+        )
+        times_test = build_times_from_raw(
+            X_seq_test_raw, lengths_test, time_index, time_scale
+        )
+
+        # Normalize using train stats only
+        seq_mean, seq_std = compute_seq_stats(X_seq_train_raw, lengths_train)
+        X_seq_train = normalize_seq(X_seq_train_raw, seq_mean, seq_std)
+        X_seq_val = normalize_seq(X_seq_val_raw, seq_mean, seq_std)
+        X_seq_test = normalize_seq(X_seq_test_raw, seq_mean, seq_std)
+
+        static_mean, static_std = compute_static_stats(X_static_train)
+        X_static_train = normalize_static(X_static_train, static_mean, static_std)
+        X_static_val = normalize_static(X_static_val, static_mean, static_std)
+        X_static_test = normalize_static(X_static_test, static_mean, static_std)
+
+        # Class weights (robust to missing classes in a fold)
+        counts = np.bincount(y_train, minlength=int(model_cfg["num_classes"]))
+        total = counts.sum()
+        weights = np.zeros_like(counts, dtype=np.float32)
+        for i, c in enumerate(counts):
+            weights[i] = (total / (len(counts) * c)) if c > 0 else 0.0
+        config["training"]["class_weights"] = weights.tolist()
+
+        criterion = None
+        if model_type == "ode_gat":
+            loss_cfg = config.get("loss", {})
+            criterion = ODEGATCompositeLoss(
+                lambda_1=float(loss_cfg.get("lambda_1", 0.1)),
+                lambda_2=float(loss_cfg.get("lambda_2", 0.01)),
+                ce_mode=str(loss_cfg.get("ce_mode", "last")),
+                class_weights=weights.tolist(),
+            )
+
+        # Build datasets
+        train_ds = SequenceDataset(
+            X_seq_train,
+            lengths_train,
+            y_train,
+            X_static=X_static_train,
+            meta_idx=train_idx,
+            times=times_train,
+        )
+        val_ds = SequenceDataset(
+            X_seq_val,
+            lengths_val,
+            y_val,
+            X_static=X_static_val,
+            meta_idx=val_idx,
+            times=times_val,
+        )
+        test_ds = SequenceDataset(
+            X_seq_test,
+            lengths_test,
+            y_test,
+            X_static=X_static_test,
+            meta_idx=test_idx,
+            times=times_test,
+        )
+
+        static_dim = X_static.shape[1] if X_static is not None else 0
+        model = build_model(model_cfg, input_dim=X_seq.shape[2], static_dim=static_dim)
+
+        if model_type == "ode_gat":
+            adj = build_adjacency_matrix_from_sequences(
+                X_seq_train, lengths_train, threshold=float(model_cfg.get("adj_threshold", 0.3))
+            )
+            model.set_adj_matrix(adj)
+
+        trainer = SequenceTrainer(
+            model,
+            train_ds,
+            val_ds,
+            config,
+            logger,
+            fold_id,
+            output_dir,
+            model_name=model_type,
+            criterion=criterion,
+        )
+        trainer.train()
+
+        # Evaluate on TEST (untouched)
+        test_loader = trainer._get_loader(test_ds, shuffle=False)
+        test_metrics, _ = trainer.evaluate(test_loader)
+
+        # Save test predictions with meta
+        trainer.save_predictions(test_loader, meta_df)
+
+        # Save test metrics + confusion matrix
+        fold_res_dir = os.path.join(output_dir, "results")
+        os.makedirs(fold_res_dir, exist_ok=True)
+        metrics_path = os.path.join(fold_res_dir, f"test_metrics_fold_{fold_id}.json")
+        with open(metrics_path, "w") as f:
+            json.dump(
+                {k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in test_metrics.items()},
+                f,
+                indent=2,
+            )
+
+        cm = test_metrics.get("ConfusionMatrix")
+        if cm is not None:
+            cm_csv = os.path.join(fold_res_dir, f"confusion_matrix_test_fold_{fold_id}.csv")
+            pd.DataFrame(cm, index=[0, 1, 2], columns=[0, 1, 2]).to_csv(cm_csv)
+            plt.figure(figsize=(4, 4))
+            plt.imshow(cm, interpolation="nearest", cmap="Blues")
+            plt.title(f"Confusion Matrix Test Fold {fold_id}")
+            plt.colorbar()
+            tick_marks = np.arange(3)
+            plt.xticks(tick_marks, [0, 1, 2])
+            plt.yticks(tick_marks, [0, 1, 2])
+            plt.xlabel("Predicted")
+            plt.ylabel("True")
+            plt.tight_layout()
+            img_path = os.path.join(fold_res_dir, f"confusion_matrix_test_fold_{fold_id}.png")
+            plt.savefig(img_path, dpi=200)
+            plt.close()
+
+        all_fold_metrics.append(test_metrics)
+
+    # Summary
+    if all_fold_metrics:
+        summary = {}
+        keys = [k for k in all_fold_metrics[0].keys() if k != "ConfusionMatrix"]
+        for k in keys:
+            vals = [m[k] for m in all_fold_metrics]
+            summary[k] = {"mean": float(np.mean(vals)), "std": float(np.std(vals))}
+
+        summary_path = os.path.join(output_dir, "final_summary.json")
+        with open(summary_path, "w") as f:
+            json.dump(summary, f, indent=2)
+
+        summary_df = pd.DataFrame(
+            [
+                {"Metric": k, "Mean": v["mean"], "Std": v["std"]}
+                for k, v in summary.items()
+            ]
+        )
+        summary_csv = os.path.join(output_dir, "final_summary.csv")
+        summary_df.to_csv(summary_csv, index=False)
+
+        logger.info("✅ Final summary saved.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run sequence experiments (LSTM / ODE-GAT).")
+    parser.add_argument(
+        "--config",
+        type=str,
+        default="configs/sequence_config.yaml",
+        help="Path to YAML config file.",
+    )
+    parser.add_argument(
+        "--experiment",
+        type=str,
+        default=None,
+        help="Override run_experiment in config.",
+    )
+    args = parser.parse_args()
+    main(args.config, experiment=args.experiment)

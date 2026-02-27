@@ -238,6 +238,16 @@ def main():
         subject_id=subject_ids,
         hadm_id=hadm_ids,
     )
+
+    feature_meta = {
+        "dyn_feature_names": dyn_feature_names,
+        "static_feature_names": static_feature_names,
+        "time_feature_name": "delta_days",
+    }
+    meta_path = out_dir / "sequence_feature_names.json"
+    with open(meta_path, "w") as f:
+        json.dump(feature_meta, f, indent=2)
+    print(f"✅ Saved feature meta: {meta_path}")
     print(f"✅ Saved dataset matrix: {npz_path}")
 
     meta_df = df[["idx", "subject_id", "hadm_id", "admittime", "stroke_label"]].copy()

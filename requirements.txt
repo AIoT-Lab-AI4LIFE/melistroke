@@ -8,6 +8,7 @@ catboost
 pyyaml
 tqdm
 torch
+torchdiffeq
 tab-transformer-pytorch
 seaborn
 shap

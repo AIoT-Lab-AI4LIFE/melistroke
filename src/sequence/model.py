@@ -39,7 +39,7 @@ class LSTMClassifier(nn.Module):
             nn.Linear(hidden_dim, num_classes),
         )
 
-    def forward(self, x_seq, lengths, x_static=None):
+    def forward(self, x_seq, lengths, x_static=None, times=None):
         # x_seq: [B, L, F]
         # lengths: [B]
         packed = pack_padded_sequence(
