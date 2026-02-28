@@ -1,7 +1,7 @@
 project_name: "Stroke_Sequence_Benchmark"
 
 # Thí nghiệm sẽ chạy
-run_experiment: "exp02_ode_gat"
+run_experiment: "exp03_ethos_transformer"
 
 paths:
   root_output_dir: "./results_sequence"
@@ -61,3 +61,31 @@ experiments:
       lambda_1: 0.1
       lambda_2: 0.01
       ce_mode: "last"
+
+  exp03_ethos_transformer:
+    model:
+      type: "ethos_transformer"
+      num_classes: 3
+      time_mode: "feature"  # feature | uniform
+      time_feature_name: "delta_days"
+      time_scale: 365.0
+      tokenizer:
+        n_quantiles: 10
+        max_seq_len: 512
+        dynamic_top_k: 16
+        static_top_k: 12
+        include_time_tokens: true
+      transformer:
+        d_model: 256
+        num_heads: 8
+        num_layers: 4
+        ff_mult: 4
+        dropout: 0.1
+        tie_weights: true
+    training:
+      epochs: 40
+      batch_size: 64
+      learning_rate: 0.0005
+      early_stopping_patience: 6
+      weight_decay: 0.01
+      grad_clip: 1.0

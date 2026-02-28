@@ -14,6 +14,10 @@ from src.sequence.ode_gat import ODEGATClassifier
 from src.sequence.trainer import SequenceTrainer
 from src.sequence.graph_builder import build_adjacency_matrix_from_sequences
 from src.sequence.losses import ODEGATCompositeLoss
+from src.sequence.ethos_dataset import EthosSequenceDataset
+from src.sequence.ethos_model import EthosTransformerLM
+from src.sequence.ethos_trainer import EthosSequenceTrainer
+from src.sequence.ethos_tokenizer import EthosSequenceTokenizer
 from src.utils import setup_logger, set_seed
 
 
@@ -84,7 +88,7 @@ def build_times_from_raw(X_seq_raw, lengths, time_index, time_scale):
     return times.astype(np.float32)
 
 
-def build_model(model_cfg, input_dim, static_dim):
+def build_model(model_cfg, input_dim, static_dim, vocab_size=None):
     model_type = model_cfg.get("type", "lstm")
     if model_type == "lstm":
         return LSTMClassifier(
@@ -115,6 +119,22 @@ def build_model(model_cfg, input_dim, static_dim):
             atol=float(ode_cfg.get("atol", 1e-3)),
             rtol=float(ode_cfg.get("rtol", 1e-3)),
             max_delta_t=ode_cfg.get("max_delta_t"),
+        )
+
+    if model_type == "ethos_transformer":
+        if vocab_size is None:
+            raise ValueError("vocab_size is required for ethos_transformer.")
+        tr_cfg = model_cfg["transformer"]
+        tok_cfg = model_cfg.get("tokenizer", {})
+        return EthosTransformerLM(
+            vocab_size=int(vocab_size),
+            max_seq_len=int(tok_cfg.get("max_seq_len", 512)),
+            d_model=int(tr_cfg.get("d_model", 256)),
+            num_heads=int(tr_cfg.get("num_heads", 8)),
+            num_layers=int(tr_cfg.get("num_layers", 4)),
+            ff_mult=int(tr_cfg.get("ff_mult", 4)),
+            dropout=float(tr_cfg.get("dropout", 0.1)),
+            tie_weights=bool(tr_cfg.get("tie_weights", True)),
         )
 
     raise ValueError(f"Unknown model type: {model_type}")
@@ -172,9 +192,9 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
 
     time_index = resolve_time_index(model_cfg, feature_meta)
     time_scale = float(model_cfg.get("time_scale", 365.0))
-    if model_type == "ode_gat":
+    if model_type in ("ode_gat", "ethos_transformer"):
         if time_index is None:
-            logger.info("Time feature not resolved; using uniform time steps for ODE-GAT.")
+            logger.info("Time feature not resolved; using uniform time steps.")
         else:
             logger.info(f"Using time feature index {time_index} with scale {time_scale}.")
 
@@ -233,81 +253,153 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
             X_seq_test_raw, lengths_test, time_index, time_scale
         )
 
-        # Normalize using train stats only
-        seq_mean, seq_std = compute_seq_stats(X_seq_train_raw, lengths_train)
-        X_seq_train = normalize_seq(X_seq_train_raw, seq_mean, seq_std)
-        X_seq_val = normalize_seq(X_seq_val_raw, seq_mean, seq_std)
-        X_seq_test = normalize_seq(X_seq_test_raw, seq_mean, seq_std)
-
-        static_mean, static_std = compute_static_stats(X_static_train)
-        X_static_train = normalize_static(X_static_train, static_mean, static_std)
-        X_static_val = normalize_static(X_static_val, static_mean, static_std)
-        X_static_test = normalize_static(X_static_test, static_mean, static_std)
-
-        # Class weights (robust to missing classes in a fold)
-        counts = np.bincount(y_train, minlength=int(model_cfg["num_classes"]))
-        total = counts.sum()
-        weights = np.zeros_like(counts, dtype=np.float32)
-        for i, c in enumerate(counts):
-            weights[i] = (total / (len(counts) * c)) if c > 0 else 0.0
-        config["training"]["class_weights"] = weights.tolist()
-
-        criterion = None
-        if model_type == "ode_gat":
-            loss_cfg = config.get("loss", {})
-            criterion = ODEGATCompositeLoss(
-                lambda_1=float(loss_cfg.get("lambda_1", 0.1)),
-                lambda_2=float(loss_cfg.get("lambda_2", 0.01)),
-                ce_mode=str(loss_cfg.get("ce_mode", "last")),
-                class_weights=weights.tolist(),
+        if model_type == "ethos_transformer":
+            tok_cfg = model_cfg.get("tokenizer", {})
+            tokenizer = EthosSequenceTokenizer(
+                n_quantiles=int(tok_cfg.get("n_quantiles", 10)),
+                max_seq_len=int(tok_cfg.get("max_seq_len", 512)),
+                dynamic_top_k=int(tok_cfg.get("dynamic_top_k", 12)),
+                static_top_k=int(tok_cfg.get("static_top_k", 8)),
+                time_feature_index=time_index,
+                include_time_tokens=bool(tok_cfg.get("include_time_tokens", True)),
+            )
+            tokenizer.fit(
+                X_seq=X_seq_train_raw,
+                lengths=lengths_train,
+                X_static=X_static_train,
+                times=times_train,
             )
 
-        # Build datasets
-        train_ds = SequenceDataset(
-            X_seq_train,
-            lengths_train,
-            y_train,
-            X_static=X_static_train,
-            meta_idx=train_idx,
-            times=times_train,
-        )
-        val_ds = SequenceDataset(
-            X_seq_val,
-            lengths_val,
-            y_val,
-            X_static=X_static_val,
-            meta_idx=val_idx,
-            times=times_val,
-        )
-        test_ds = SequenceDataset(
-            X_seq_test,
-            lengths_test,
-            y_test,
-            X_static=X_static_test,
-            meta_idx=test_idx,
-            times=times_test,
-        )
-
-        static_dim = X_static.shape[1] if X_static is not None else 0
-        model = build_model(model_cfg, input_dim=X_seq.shape[2], static_dim=static_dim)
-
-        if model_type == "ode_gat":
-            adj = build_adjacency_matrix_from_sequences(
-                X_seq_train, lengths_train, threshold=float(model_cfg.get("adj_threshold", 0.3))
+            tokenized_train = tokenizer.transform(
+                X_seq=X_seq_train_raw,
+                lengths=lengths_train,
+                y=y_train,
+                X_static=X_static_train,
+                times=times_train,
             )
-            model.set_adj_matrix(adj)
+            tokenized_val = tokenizer.transform(
+                X_seq=X_seq_val_raw,
+                lengths=lengths_val,
+                y=y_val,
+                X_static=X_static_val,
+                times=times_val,
+            )
+            tokenized_test = tokenizer.transform(
+                X_seq=X_seq_test_raw,
+                lengths=lengths_test,
+                y=y_test,
+                X_static=X_static_test,
+                times=times_test,
+            )
 
-        trainer = SequenceTrainer(
-            model,
-            train_ds,
-            val_ds,
-            config,
-            logger,
-            fold_id,
-            output_dir,
-            model_name=model_type,
-            criterion=criterion,
-        )
+            tok_dir = os.path.join(output_dir, "tokenizers")
+            os.makedirs(tok_dir, exist_ok=True)
+            tok_meta_path = os.path.join(tok_dir, f"ethos_tokenizer_fold_{fold_id}.json")
+            tokenizer.dump_metadata(tok_meta_path)
+            logger.info(
+                f"ETHOS tokenizer | vocab_size={tokenizer.vocab_size} | "
+                f"dyn={len(tokenizer.dynamic_indices)} | sta={len(tokenizer.static_indices)}"
+            )
+
+            train_ds = EthosSequenceDataset(tokenized_train, meta_idx=train_idx)
+            val_ds = EthosSequenceDataset(tokenized_val, meta_idx=val_idx)
+            test_ds = EthosSequenceDataset(tokenized_test, meta_idx=test_idx)
+
+            static_dim = X_static.shape[1] if X_static is not None else 0
+            model = build_model(
+                model_cfg,
+                input_dim=X_seq.shape[2],
+                static_dim=static_dim,
+                vocab_size=tokenizer.vocab_size,
+            )
+            trainer = EthosSequenceTrainer(
+                model,
+                train_ds,
+                val_ds,
+                config,
+                logger,
+                fold_id,
+                output_dir,
+                label_token_ids=tokenizer.label_token_ids,
+                model_name=model_type,
+            )
+        else:
+            # Normalize using train stats only
+            seq_mean, seq_std = compute_seq_stats(X_seq_train_raw, lengths_train)
+            X_seq_train = normalize_seq(X_seq_train_raw, seq_mean, seq_std)
+            X_seq_val = normalize_seq(X_seq_val_raw, seq_mean, seq_std)
+            X_seq_test = normalize_seq(X_seq_test_raw, seq_mean, seq_std)
+
+            static_mean, static_std = compute_static_stats(X_static_train)
+            X_static_train = normalize_static(X_static_train, static_mean, static_std)
+            X_static_val = normalize_static(X_static_val, static_mean, static_std)
+            X_static_test = normalize_static(X_static_test, static_mean, static_std)
+
+            # Class weights (robust to missing classes in a fold)
+            counts = np.bincount(y_train, minlength=int(model_cfg["num_classes"]))
+            total = counts.sum()
+            weights = np.zeros_like(counts, dtype=np.float32)
+            for i, c in enumerate(counts):
+                weights[i] = (total / (len(counts) * c)) if c > 0 else 0.0
+            config["training"]["class_weights"] = weights.tolist()
+
+            criterion = None
+            if model_type == "ode_gat":
+                loss_cfg = config.get("loss", {})
+                criterion = ODEGATCompositeLoss(
+                    lambda_1=float(loss_cfg.get("lambda_1", 0.1)),
+                    lambda_2=float(loss_cfg.get("lambda_2", 0.01)),
+                    ce_mode=str(loss_cfg.get("ce_mode", "last")),
+                    class_weights=weights.tolist(),
+                )
+
+            train_ds = SequenceDataset(
+                X_seq_train,
+                lengths_train,
+                y_train,
+                X_static=X_static_train,
+                meta_idx=train_idx,
+                times=times_train,
+            )
+            val_ds = SequenceDataset(
+                X_seq_val,
+                lengths_val,
+                y_val,
+                X_static=X_static_val,
+                meta_idx=val_idx,
+                times=times_val,
+            )
+            test_ds = SequenceDataset(
+                X_seq_test,
+                lengths_test,
+                y_test,
+                X_static=X_static_test,
+                meta_idx=test_idx,
+                times=times_test,
+            )
+
+            static_dim = X_static.shape[1] if X_static is not None else 0
+            model = build_model(model_cfg, input_dim=X_seq.shape[2], static_dim=static_dim)
+
+            if model_type == "ode_gat":
+                adj = build_adjacency_matrix_from_sequences(
+                    X_seq_train,
+                    lengths_train,
+                    threshold=float(model_cfg.get("adj_threshold", 0.3)),
+                )
+                model.set_adj_matrix(adj)
+
+            trainer = SequenceTrainer(
+                model,
+                train_ds,
+                val_ds,
+                config,
+                logger,
+                fold_id,
+                output_dir,
+                model_name=model_type,
+                criterion=criterion,
+            )
         trainer.train()
 
         # Evaluate on TEST (untouched)
@@ -373,7 +465,9 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Run sequence experiments (LSTM / ODE-GAT).")
+    parser = argparse.ArgumentParser(
+        description="Run sequence experiments (LSTM / ODE-GAT / ETHOS-Transformer)."
+    )
     parser.add_argument(
         "--config",
         type=str,
