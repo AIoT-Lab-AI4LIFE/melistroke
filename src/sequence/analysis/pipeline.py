@@ -41,6 +41,8 @@ class SequenceAnalysisConfig:
     high_conf_threshold: float = 0.8
     hardest_top_k: int = 300
     pca_max_points: int | None = None
+    feature_dist_top_k: int = 12
+    feature_dist_plot_max_points: int | None = 8000
     random_state: int = 42
 
 
@@ -58,6 +60,7 @@ class SequenceAnalysisPipeline:
         self.confidence_dir = self.plots_dir / "confidence"
         self.disagreement_dir = self.plots_dir / "disagreement"
         self.pca_dir = self.plots_dir / "pca"
+        self.feature_dist_dir = self.plots_dir / "feature_distribution"
 
         self.repo = PredictionRepository(self.results_root, self.cfg.experiments)
         self.feature_store = SequenceFeatureStore(self.cfg.sequence_npz)
@@ -89,6 +92,7 @@ class SequenceAnalysisPipeline:
         self._save_disagreement(comparison_df)
 
         if self.feature_store.available:
+            self._run_feature_distribution(comparison_df)
             self._run_pca(comparison_df)
 
     def _ensure_dirs(self) -> None:
@@ -102,6 +106,7 @@ class SequenceAnalysisPipeline:
             self.confidence_dir,
             self.disagreement_dir,
             self.pca_dir,
+            self.feature_dist_dir,
         ]:
             d.mkdir(parents=True, exist_ok=True)
 
@@ -525,6 +530,484 @@ class SequenceAnalysisPipeline:
         for exp in self.cfg.experiments:
             self._plot_pca_correctness(merged, exp, n_before)
 
+    def _run_feature_distribution(self, comparison_df: pd.DataFrame) -> None:
+        feat_df = self.feature_store.build_pca_features()
+        merged = comparison_df.merge(feat_df, on="idx", how="inner")
+        if merged.empty:
+            return
+
+        feat_cols = [c for c in merged.columns if c.startswith("f_")]
+        if not feat_cols:
+            return
+
+        y_true = merged["y_true"].to_numpy(dtype=np.int64)
+        score_rows: list[dict] = []
+        for feat in feat_cols:
+            values = merged[feat].to_numpy(dtype=np.float32)
+            mask = np.isfinite(values)
+            if mask.sum() < 5:
+                continue
+            vals = values[mask]
+            y = y_true[mask]
+            score_rows.append(
+                {
+                    "feature": feat,
+                    "class_separation_score": self._class_separation_score(vals, y),
+                    "mean": float(np.mean(vals)),
+                    "std": float(np.std(vals)),
+                    "q05": float(np.quantile(vals, 0.05)),
+                    "q50": float(np.quantile(vals, 0.50)),
+                    "q95": float(np.quantile(vals, 0.95)),
+                }
+            )
+
+        if not score_rows:
+            return
+
+        score_df = pd.DataFrame(score_rows).sort_values(
+            "class_separation_score", ascending=False
+        )
+        score_df.to_csv(self.metrics_dir / "feature_class_separation_scores.csv", index=False)
+
+        top_k = max(1, int(self.cfg.feature_dist_top_k))
+        top_features = score_df["feature"].head(top_k).tolist()
+        plot_df = self._sample_for_plot(merged)
+
+        self._save_top_feature_class_summary(plot_df, top_features)
+        self._plot_feature_distribution_by_true_class(plot_df, top_features)
+        if "history_length" in merged.columns:
+            history_full_df = merged.copy()
+            history_full_df["history_bin"] = self._history_bins(history_full_df["history_length"])
+            history_full_df = history_full_df.dropna(subset=["history_bin"])
+            if not history_full_df.empty:
+                self._save_feature_history_bin_summary(history_full_df, top_features)
+                history_plot_df = self._sample_for_plot(history_full_df)
+                self._plot_feature_distribution_by_history_bin(history_plot_df, top_features)
+                self._plot_feature_history_bin_zscore_heatmap(history_full_df, top_features)
+
+        effect_tables: list[pd.DataFrame] = []
+        for exp in self.cfg.experiments:
+            correct_col = f"{exp}__correct"
+            if correct_col not in plot_df.columns:
+                continue
+            exp_effect_df = self._build_feature_shift_table(merged, exp, top_features)
+            if exp_effect_df.empty:
+                continue
+            exp_effect_df.to_csv(
+                self.metrics_dir / f"{exp}_feature_correct_wrong_shift.csv",
+                index=False,
+            )
+            effect_tables.append(exp_effect_df)
+            self._plot_feature_distribution_by_correctness(plot_df, exp, exp_effect_df)
+
+        if effect_tables:
+            all_effects = pd.concat(effect_tables, ignore_index=True)
+            pivot = all_effects.pivot(
+                index="feature",
+                columns="experiment",
+                values="cohens_d_correct_minus_wrong",
+            )
+            pivot = pivot.reindex(top_features)
+            pivot.to_csv(
+                self.metrics_dir / "feature_correct_wrong_effectsize_matrix.csv"
+            )
+            self._plot_feature_effectsize_heatmap(pivot)
+
+    def _class_separation_score(self, values: np.ndarray, y_true: np.ndarray) -> float:
+        overall_mean = float(np.mean(values))
+        between = 0.0
+        within = 0.0
+        for cls in self.cfg.class_labels:
+            cls_vals = values[y_true == int(cls)]
+            if len(cls_vals) == 0:
+                continue
+            cls_mean = float(np.mean(cls_vals))
+            between += len(cls_vals) * (cls_mean - overall_mean) ** 2
+            within += float(np.sum((cls_vals - cls_mean) ** 2))
+        return float(between / (within + 1e-8))
+
+    def _sample_for_plot(self, df: pd.DataFrame) -> pd.DataFrame:
+        max_points = self.cfg.feature_dist_plot_max_points
+        if max_points is None or len(df) <= int(max_points):
+            return df
+        return df.sample(int(max_points), random_state=self.cfg.random_state)
+
+    def _save_top_feature_class_summary(
+        self, df: pd.DataFrame, top_features: list[str]
+    ) -> None:
+        rows: list[dict] = []
+        for feat in top_features:
+            for cls in self.cfg.class_labels:
+                cls_df = df[df["y_true"] == int(cls)]
+                if cls_df.empty:
+                    continue
+                vals = cls_df[feat].to_numpy(dtype=np.float32)
+                vals = vals[np.isfinite(vals)]
+                if len(vals) == 0:
+                    continue
+                rows.append(
+                    {
+                        "feature": feat,
+                        "class_label": int(cls),
+                        "class_name": self._class_name(int(cls)),
+                        "count": int(len(vals)),
+                        "mean": float(np.mean(vals)),
+                        "std": float(np.std(vals)),
+                        "q25": float(np.quantile(vals, 0.25)),
+                        "q50": float(np.quantile(vals, 0.50)),
+                        "q75": float(np.quantile(vals, 0.75)),
+                    }
+                )
+        if rows:
+            pd.DataFrame(rows).to_csv(
+                self.metrics_dir / "feature_topk_class_distribution_summary.csv",
+                index=False,
+            )
+
+    def _plot_feature_distribution_by_true_class(
+        self, df: pd.DataFrame, top_features: list[str]
+    ) -> None:
+        if not top_features:
+            return
+        ncols = 3
+        nrows = int(np.ceil(len(top_features) / ncols))
+        fig, axes = plt.subplots(nrows, ncols, figsize=(5.2 * ncols, 3.8 * nrows))
+        axes = np.atleast_1d(axes).ravel()
+
+        for i, feat in enumerate(top_features):
+            ax = axes[i]
+            sub = df[["y_true", feat]].dropna()
+            if sub.empty:
+                ax.set_visible(False)
+                continue
+            sub = sub.copy()
+            sub["true_class"] = sub["y_true"].map(self._class_name)
+            sns.boxplot(
+                data=sub,
+                x="true_class",
+                y=feat,
+                ax=ax,
+                showfliers=False,
+                color="#4C72B0",
+            )
+            ax.set_title(f"{feat} by True Class")
+            ax.set_xlabel("True Class")
+            ax.set_ylabel(feat)
+            ax.tick_params(axis="x", rotation=20)
+
+        for j in range(len(top_features), len(axes)):
+            axes[j].set_visible(False)
+
+        fig.suptitle("Top Feature Distributions by True Class", fontsize=12)
+        fig.tight_layout()
+        fig.savefig(
+            self.feature_dist_dir / "top_features_by_true_class.png",
+            dpi=220,
+        )
+        plt.close(fig)
+
+    def _save_feature_history_bin_summary(
+        self, df: pd.DataFrame, top_features: list[str]
+    ) -> None:
+        if not top_features:
+            return
+
+        ordered_bins = self._history_bin_labels()
+        x = df.copy()
+        x["history_bin"] = x["history_bin"].astype(str)
+        x = x[x["history_bin"].isin(ordered_bins)]
+        if x.empty:
+            return
+
+        rows_overall: list[dict] = []
+        rows_by_class: list[dict] = []
+        for feat in top_features:
+            for hist_bin in ordered_bins:
+                bin_df = x[x["history_bin"] == hist_bin]
+                vals = bin_df[feat].to_numpy(dtype=np.float32)
+                vals = vals[np.isfinite(vals)]
+                if len(vals) == 0:
+                    continue
+                rows_overall.append(
+                    {
+                        "feature": feat,
+                        "history_bin": hist_bin,
+                        "count": int(len(vals)),
+                        "mean": float(np.mean(vals)),
+                        "std": float(np.std(vals)),
+                        "q25": float(np.quantile(vals, 0.25)),
+                        "q50": float(np.quantile(vals, 0.50)),
+                        "q75": float(np.quantile(vals, 0.75)),
+                    }
+                )
+                for cls in self.cfg.class_labels:
+                    cls_df = bin_df[bin_df["y_true"] == int(cls)]
+                    cls_vals = cls_df[feat].to_numpy(dtype=np.float32)
+                    cls_vals = cls_vals[np.isfinite(cls_vals)]
+                    if len(cls_vals) == 0:
+                        continue
+                    rows_by_class.append(
+                        {
+                            "feature": feat,
+                            "history_bin": hist_bin,
+                            "class_label": int(cls),
+                            "class_name": self._class_name(int(cls)),
+                            "count": int(len(cls_vals)),
+                            "mean": float(np.mean(cls_vals)),
+                            "std": float(np.std(cls_vals)),
+                            "q25": float(np.quantile(cls_vals, 0.25)),
+                            "q50": float(np.quantile(cls_vals, 0.50)),
+                            "q75": float(np.quantile(cls_vals, 0.75)),
+                        }
+                    )
+
+        if rows_overall:
+            pd.DataFrame(rows_overall).to_csv(
+                self.metrics_dir / "feature_history_bin_summary.csv",
+                index=False,
+            )
+        if rows_by_class:
+            pd.DataFrame(rows_by_class).to_csv(
+                self.metrics_dir / "feature_history_bin_class_summary.csv",
+                index=False,
+            )
+
+    def _plot_feature_distribution_by_history_bin(
+        self, df: pd.DataFrame, top_features: list[str]
+    ) -> None:
+        if not top_features:
+            return
+
+        ordered_bins = self._history_bin_labels()
+        ncols = 3
+        nrows = int(np.ceil(len(top_features) / ncols))
+        fig, axes = plt.subplots(nrows, ncols, figsize=(5.2 * ncols, 3.8 * nrows))
+        axes = np.atleast_1d(axes).ravel()
+
+        for i, feat in enumerate(top_features):
+            ax = axes[i]
+            sub = df[["history_bin", feat]].dropna()
+            if sub.empty:
+                ax.set_visible(False)
+                continue
+            sub = sub.copy()
+            sub["history_bin"] = sub["history_bin"].astype(str)
+            sub = sub[sub["history_bin"].isin(ordered_bins)]
+            if sub.empty:
+                ax.set_visible(False)
+                continue
+            sns.boxplot(
+                data=sub,
+                x="history_bin",
+                y=feat,
+                order=ordered_bins,
+                ax=ax,
+                showfliers=False,
+                color="#55A868",
+            )
+            ax.set_title(f"{feat} by History Bin")
+            ax.set_xlabel("History Length Bin")
+            ax.set_ylabel(feat)
+            ax.tick_params(axis="x", rotation=20)
+
+        for j in range(len(top_features), len(axes)):
+            axes[j].set_visible(False)
+
+        fig.suptitle("Top Feature Distributions by History Length Bin", fontsize=12)
+        fig.tight_layout()
+        fig.savefig(
+            self.feature_dist_dir / "top_features_by_history_bin.png",
+            dpi=220,
+        )
+        plt.close(fig)
+
+    def _plot_feature_history_bin_zscore_heatmap(
+        self, df: pd.DataFrame, top_features: list[str]
+    ) -> None:
+        if not top_features:
+            return
+
+        ordered_bins = self._history_bin_labels()
+        x = df.copy()
+        x["history_bin"] = x["history_bin"].astype(str)
+        x = x[x["history_bin"].isin(ordered_bins)]
+        if x.empty:
+            return
+
+        long_df = x.melt(
+            id_vars=["history_bin"],
+            value_vars=top_features,
+            var_name="feature",
+            value_name="value",
+        )
+        long_df = long_df.replace([np.inf, -np.inf], np.nan).dropna(subset=["value"])
+        if long_df.empty:
+            return
+
+        mean_df = (
+            long_df.groupby(["feature", "history_bin"], observed=False)["value"]
+            .mean()
+            .reset_index()
+            .pivot(index="feature", columns="history_bin", values="value")
+        )
+        mean_df = mean_df.reindex(index=top_features, columns=ordered_bins)
+        mean_df.to_csv(self.metrics_dir / "feature_history_bin_mean_raw.csv")
+
+        row_mean = mean_df.mean(axis=1)
+        row_std = mean_df.std(axis=1).replace(0, np.nan)
+        z_df = mean_df.sub(row_mean, axis=0).div(row_std, axis=0).fillna(0.0)
+        z_df.to_csv(self.metrics_dir / "feature_history_bin_mean_zscore.csv")
+
+        fig, ax = plt.subplots(figsize=(8.6, max(4.4, 0.45 * len(z_df))))
+        sns.heatmap(
+            z_df,
+            annot=True,
+            fmt=".2f",
+            cmap="RdBu_r",
+            center=0.0,
+            cbar=True,
+            ax=ax,
+        )
+        ax.set_title("Feature Drift Across History Bins (Row-wise z-score of mean)")
+        ax.set_xlabel("History Length Bin")
+        ax.set_ylabel("Feature")
+        fig.tight_layout()
+        fig.savefig(
+            self.feature_dist_dir / "top_features_history_bin_drift_heatmap.png",
+            dpi=220,
+        )
+        plt.close(fig)
+
+    def _build_feature_shift_table(
+        self, df: pd.DataFrame, exp: str, top_features: list[str]
+    ) -> pd.DataFrame:
+        correct_col = f"{exp}__correct"
+        if correct_col not in df.columns:
+            return pd.DataFrame()
+
+        rows: list[dict] = []
+        correct_mask = df[correct_col] == 1
+        wrong_mask = df[correct_col] == 0
+
+        for feat in top_features:
+            corr_vals = df.loc[correct_mask, feat].to_numpy(dtype=np.float32)
+            wrong_vals = df.loc[wrong_mask, feat].to_numpy(dtype=np.float32)
+            corr_vals = corr_vals[np.isfinite(corr_vals)]
+            wrong_vals = wrong_vals[np.isfinite(wrong_vals)]
+            if len(corr_vals) == 0 or len(wrong_vals) == 0:
+                continue
+
+            d = self._cohens_d(corr_vals, wrong_vals)
+            rows.append(
+                {
+                    "experiment": exp,
+                    "feature": feat,
+                    "n_correct": int(len(corr_vals)),
+                    "n_wrong": int(len(wrong_vals)),
+                    "mean_correct": float(np.mean(corr_vals)),
+                    "mean_wrong": float(np.mean(wrong_vals)),
+                    "delta_mean": float(np.mean(corr_vals) - np.mean(wrong_vals)),
+                    "cohens_d_correct_minus_wrong": d,
+                    "abs_cohens_d": abs(d),
+                }
+            )
+
+        if not rows:
+            return pd.DataFrame()
+
+        return pd.DataFrame(rows).sort_values("abs_cohens_d", ascending=False)
+
+    @staticmethod
+    def _cohens_d(a: np.ndarray, b: np.ndarray) -> float:
+        if len(a) < 2 or len(b) < 2:
+            return 0.0
+        var_a = float(np.var(a, ddof=1))
+        var_b = float(np.var(b, ddof=1))
+        pooled = ((len(a) - 1) * var_a + (len(b) - 1) * var_b) / max(len(a) + len(b) - 2, 1)
+        pooled = float(np.sqrt(max(pooled, 1e-12)))
+        return float((np.mean(a) - np.mean(b)) / pooled)
+
+    def _plot_feature_distribution_by_correctness(
+        self, df: pd.DataFrame, exp: str, effect_df: pd.DataFrame
+    ) -> None:
+        top_plot_features = effect_df["feature"].head(min(6, len(effect_df))).tolist()
+        if not top_plot_features:
+            return
+
+        correct_col = f"{exp}__correct"
+        sub = df[[correct_col] + top_plot_features].copy()
+        sub["correctness"] = sub[correct_col].map({1: "correct", 0: "wrong"})
+
+        ncols = 3
+        nrows = int(np.ceil(len(top_plot_features) / ncols))
+        fig, axes = plt.subplots(nrows, ncols, figsize=(5.2 * ncols, 3.8 * nrows))
+        axes = np.atleast_1d(axes).ravel()
+
+        for i, feat in enumerate(top_plot_features):
+            ax = axes[i]
+            plot_data = sub[[feat, "correctness"]].dropna()
+            if plot_data.empty:
+                ax.set_visible(False)
+                continue
+            try:
+                sns.kdeplot(
+                    data=plot_data,
+                    x=feat,
+                    hue="correctness",
+                    common_norm=False,
+                    fill=True,
+                    alpha=0.25,
+                    ax=ax,
+                )
+            except Exception:
+                sns.histplot(
+                    data=plot_data,
+                    x=feat,
+                    hue="correctness",
+                    element="step",
+                    stat="density",
+                    common_norm=False,
+                    bins=35,
+                    ax=ax,
+                )
+            ax.set_title(f"{feat} (correct vs wrong)")
+            ax.set_xlabel(feat)
+            ax.set_ylabel("Density")
+
+        for j in range(len(top_plot_features), len(axes)):
+            axes[j].set_visible(False)
+
+        fig.suptitle(f"Feature Distribution by Correctness - {exp}", fontsize=12)
+        fig.tight_layout()
+        fig.savefig(
+            self.feature_dist_dir / f"{exp}_feature_correct_wrong_distribution.png",
+            dpi=220,
+        )
+        plt.close(fig)
+
+    def _plot_feature_effectsize_heatmap(self, pivot: pd.DataFrame) -> None:
+        if pivot.empty:
+            return
+        fig, ax = plt.subplots(figsize=(7.2, max(4.2, 0.45 * len(pivot))))
+        sns.heatmap(
+            pivot,
+            annot=True,
+            fmt=".2f",
+            cmap="coolwarm",
+            center=0.0,
+            cbar=True,
+            ax=ax,
+        )
+        ax.set_title("Feature Shift Effect Size (Correct - Wrong)")
+        ax.set_xlabel("Experiment")
+        ax.set_ylabel("Feature")
+        fig.tight_layout()
+        fig.savefig(
+            self.feature_dist_dir / "feature_effectsize_correct_vs_wrong_heatmap.png",
+            dpi=220,
+        )
+        plt.close(fig)
+
     def _plot_pca_true_class(self, df: pd.DataFrame, n_total: int) -> None:
         fig, ax = plt.subplots(figsize=(7.8, 6.2))
         sns.scatterplot(
@@ -572,8 +1055,12 @@ class SequenceAnalysisPipeline:
 
     def _history_bins(self, series: Iterable[int]) -> pd.Categorical:
         bins = [0, 1, 2, 3, 5, 8, 13, 21]
-        labels = ["1", "2", "3", "4-5", "6-8", "9-13", "14-20"]
+        labels = self._history_bin_labels()
         return pd.cut(series, bins=bins, labels=labels, include_lowest=True, right=True)
+
+    @staticmethod
+    def _history_bin_labels() -> list[str]:
+        return ["1", "2", "3", "4-5", "6-8", "9-13", "14-20"]
 
     def _class_name(self, cls: int) -> str:
         idx = int(cls)
