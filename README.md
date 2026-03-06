@@ -133,3 +133,15 @@ results_fusion/
     ├── logs/                   # Log file & History CSV
     ├── models/                 # Best checkpoints (.pth)
     └── evaluation/             # final_summary.csv
+```
+
+### Phân tích kết quả
+
+``` bash
+python run_sequence_analysis.py \
+  --results-root results_sequence \
+  --experiments exp01_lstm exp02_ode_gat exp03_ethos_supervised_cv exp04_ethos_corelike_cv \
+  --output-dir results_sequence/analysis \
+  --sequence-npz data/sequence/sequence_data.npz \
+  --class-names non_stroke ischemic hemorrhagic
+```
