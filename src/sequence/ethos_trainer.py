@@ -57,11 +57,21 @@ class EthosSequenceTrainer:
         self.epochs = int(train_cfg["epochs"])
         self.patience = int(train_cfg["early_stopping_patience"])
         self.grad_clip = float(train_cfg.get("grad_clip", 0.0))
+        self.pretrain_epochs = int(train_cfg.get("pretrain_epochs", 0))
+        self.pretrain_patience = int(train_cfg.get("pretrain_patience", 0))
 
         self.optimizer = AdamW(
             self.model.parameters(),
             lr=float(train_cfg["learning_rate"]),
             weight_decay=float(train_cfg.get("weight_decay", 1e-5)),
+            betas=tuple(train_cfg.get("betas", [0.9, 0.95])),
+        )
+        self.pretrain_optimizer = AdamW(
+            self.model.parameters(),
+            lr=float(train_cfg.get("pretrain_learning_rate", train_cfg["learning_rate"])),
+            weight_decay=float(
+                train_cfg.get("pretrain_weight_decay", train_cfg.get("weight_decay", 1e-5))
+            ),
             betas=tuple(train_cfg.get("betas", [0.9, 0.95])),
         )
 
@@ -85,6 +95,12 @@ class EthosSequenceTrainer:
         loss, _ = self.model.compute_lm_loss(input_ids, attention_mask)
         return loss
 
+    def _forward_pretrain_batch(self, batch):
+        prefix_ids = batch["prefix_ids"].to(self.device)
+        prefix_mask = batch["prefix_mask"].to(self.device)
+        loss, _ = self.model.compute_lm_loss(prefix_ids, prefix_mask)
+        return loss
+
     def _forward_eval_batch(self, batch):
         input_ids = batch["input_ids"].to(self.device)
         attention_mask = batch["attention_mask"].to(self.device)
@@ -106,6 +122,9 @@ class EthosSequenceTrainer:
         self.logger.info(
             f"Fold {self.fold_id} | Train: {len(self.train_ds)} | Val: {len(self.val_ds)}"
         )
+
+        if self.pretrain_epochs > 0:
+            self._pretrain(train_loader, val_loader)
 
         patience_counter = 0
         for epoch in range(self.epochs):
@@ -164,6 +183,64 @@ class EthosSequenceTrainer:
 
         self._save_history()
         return self.best_auc
+
+    def _evaluate_lm_only(self, loader, use_prefix=False):
+        self.model.eval()
+        total_loss = 0.0
+        with torch.no_grad():
+            for batch in loader:
+                if use_prefix:
+                    loss = self._forward_pretrain_batch(batch)
+                else:
+                    input_ids = batch["input_ids"].to(self.device)
+                    attention_mask = batch["attention_mask"].to(self.device)
+                    loss, _ = self.model.compute_lm_loss(input_ids, attention_mask)
+                total_loss += loss.item()
+        return total_loss / max(len(loader), 1)
+
+    def _pretrain(self, train_loader, val_loader):
+        self.logger.info(
+            f"Fold {self.fold_id} | Stage-1 pretrain (LM on prefix timelines) for {self.pretrain_epochs} epochs"
+        )
+        best_val = float("inf")
+        best_state = None
+        patience_counter = 0
+
+        for epoch in range(self.pretrain_epochs):
+            self.model.train()
+            total_loss = 0.0
+            for batch in train_loader:
+                self.pretrain_optimizer.zero_grad()
+                loss = self._forward_pretrain_batch(batch)
+                loss.backward()
+                if self.grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+                self.pretrain_optimizer.step()
+                total_loss += loss.item()
+
+            train_loss = total_loss / max(len(train_loader), 1)
+            val_loss = self._evaluate_lm_only(val_loader, use_prefix=True)
+            self.logger.info(
+                f"[Fold {self.fold_id}][Pretrain Ep {epoch:02d}] "
+                f"Train Prefix-LM Loss: {train_loss:.4f} | Val Prefix-LM Loss: {val_loss:.4f}"
+            )
+
+            if val_loss < best_val:
+                best_val = val_loss
+                best_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
+                patience_counter = 0
+            else:
+                patience_counter += 1
+                if self.pretrain_patience > 0 and patience_counter >= self.pretrain_patience:
+                    self.logger.info(
+                        f"Stage-1 early stopping at epoch {epoch + 1} "
+                        f"(patience={self.pretrain_patience})"
+                    )
+                    break
+
+        if best_state is not None:
+            self.model.load_state_dict(best_state)
+        self.logger.info(f"Fold {self.fold_id} | Stage-1 pretrain completed.")
 
     def evaluate(self, loader):
         self.model.eval()

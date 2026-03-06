@@ -145,6 +145,11 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
         config = yaml.safe_load(f)
 
     exp_name = experiment or config.get("run_experiment")
+    exp_alias = {
+        "exp03_ethos_transformer": "exp03_ethos_supervised_cv",
+    }
+    if exp_name in exp_alias and exp_alias[exp_name] in config.get("experiments", {}):
+        exp_name = exp_alias[exp_name]
     if not exp_name:
         raise ValueError("run_experiment is not set in config and --experiment not provided.")
     if exp_name not in config.get("experiments", {}):

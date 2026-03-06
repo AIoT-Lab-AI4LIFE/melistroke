@@ -62,7 +62,7 @@ experiments:
       lambda_2: 0.01
       ce_mode: "last"
 
-  exp03_ethos_transformer:
+  exp03_ethos_supervised_cv:
     model:
       type: "ethos_transformer"
       num_classes: 3
@@ -86,6 +86,41 @@ experiments:
       epochs: 40
       batch_size: 64
       learning_rate: 0.0005
+      early_stopping_patience: 6
+      weight_decay: 0.01
+      grad_clip: 1.0
+
+  exp04_ethos_corelike_cv:
+    model:
+      type: "ethos_transformer"
+      num_classes: 3
+      time_mode: "feature"  # feature | uniform
+      time_feature_name: "delta_days"
+      time_scale: 365.0
+      tokenizer:
+        n_quantiles: 10
+        max_seq_len: 512
+        dynamic_top_k: 16
+        static_top_k: 12
+        include_time_tokens: true
+      transformer:
+        d_model: 256
+        num_heads: 8
+        num_layers: 4
+        ff_mult: 4
+        dropout: 0.1
+        tie_weights: true
+    training:
+      # Stage-1: self-supervised LM pretrain on train-fold prefixes (no label token).
+      pretrain_epochs: 12
+      pretrain_patience: 3
+      pretrain_learning_rate: 0.0008
+      pretrain_weight_decay: 0.01
+
+      # Stage-2: supervised calibration for LABEL_0/1/2 prediction.
+      epochs: 24
+      batch_size: 64
+      learning_rate: 0.0003
       early_stopping_patience: 6
       weight_decay: 0.01
       grad_clip: 1.0
