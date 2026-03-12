@@ -1,0 +1,12 @@
+data/mimic3_raw/
+data/output/
+data/primekg/
+checkpoints/
+__pycache__/
+*.pyc
+.env
+.venv/
+.idea/
+.vscode/
+.DS_Store
+*.egg-info/

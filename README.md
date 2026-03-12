@@ -1,143 +1,170 @@
-# 🧠 Multimodal Stroke Classification (MIMIC-IV)
+# Stroke Prediction Benchmarks (MIMIC-IV + Sequence + Fusion)
 
-Dự án phân loại đột quỵ (Stroke Triage Binary Classification) sử dụng kỹ thuật **Multimodal Fusion** trên bộ dữ liệu MIMIC-IV. Hệ thống kết hợp dữ liệu bảng (Tabular) và dữ liệu văn bản (Clinical Notes) để tối ưu hóa hiệu suất dự đoán.
+Repository này chứa nhiều pipeline học máy cho bài toán dự đoán đột quỵ, gồm:
+1. Tabular benchmark (ML + DL, multiclass 3 lớp).
+2. Text-note benchmark (hiện tại logic train/eval đang theo binary).
+3. Multimodal fusion (tabular + text, multiclass).
+4. Sequence time-series benchmark (4 experiments).
+5. Sequence error analysis (OOF diagnostics, plots, casebook).
+6. Ensemble cho tabular.
+7. Clinical risk-score baseline.
+8. CARER pipeline (MIMIC-III, tách riêng trong `src/sequence/carer-pipeline`).
 
-## 🔬 Modalities & Architecture
+## 1) Setup môi trường
 
-Dự án xử lý hai luồng dữ liệu riêng biệt trước khi kết hợp:
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
 
-1.  **📊 Tabular Data (Structured):**
-    *   **Dữ liệu:** Thông tin nhân khẩu học, chỉ số sinh tồn, kết quả xét nghiệm.
-    *   **Mô hình:** Hỗ trợ các model SOTA Deep Learning (**StrokeFormer**, TabTransformer) và Machine Learning (XGBoost, CatBoost).
-    *   **Xử lý:** Pipeline xử lý Numerical/Categorical features chuyên biệt.
+Gợi ý:
+1. Dùng Python 3.10+.
+2. Cần GPU cho text/fusion/sequence để train nhanh.
+3. Một số script có đường dẫn hard-coded, cần chỉnh trong file trước khi chạy.
 
-2.  **📝 Text Data (Unstructured):**
-    *   **Dữ liệu:** Ghi chú lâm sàng (Clinical History) và báo cáo chẩn đoán hình ảnh (Radiology Reports).
-    *   **Mô hình:** Fine-tuning các mô hình ngôn ngữ y tế như **ClinicalBERT**.
-    *   **Xử lý:** Preprocessing, làm sạch và nối chuỗi văn bản tự động.
-
-3.  **🔗 Multimodal Fusion:**
-    *   Kết hợp (Fusion) các đặc trưng (Embedding) từ hai model chuyên gia đã train ở trên.
-    *   Chiến lược: Concatenation, Gated Fusion.
-
-## 📂 Cấu trúc thư mục chính
+## 2) Cấu trúc chính
 
 ```text
 .
-├── configs/               # Chứa file cấu hình YAML (quan trọng)
-│   ├── config.yaml        # Cấu hình Tabular
-│   ├── note_config.yaml   # Cấu hình Text
-│   └── fusion_config.yaml # Cấu hình Fusion
-├── src/                   # Source code (Model core, Loader, Trainer...)
-├── main.py                # Chạy luồng Tabular
-├── run_note_experiments.py # Chạy luồng Text
-└── run_fusion.py          # Chạy luồng Fusion
+├── configs/
+│   ├── config.yaml              # Tabular benchmark
+│   ├── note_config.yaml         # Text-note benchmark
+│   ├── fusion_config.yaml       # Fusion benchmark
+│   ├── sequence_config.yaml     # Sequence benchmark
+│   └── config_ensemble.yaml     # Ensemble config
+├── tools/                       # Scripts chuẩn bị dữ liệu/snapshot folds
+├── src/                         # Core modules
+├── main.py                      # Tabular benchmark
+├── run_tabular_filter_data.py   # Tabular benchmark theo text fold snapshot
+├── run_note_experiments.py      # Text-note benchmark
+├── run_fusion.py                # Fusion benchmark
+├── run_sequence_experiment.py   # Sequence benchmark
+├── run_sequence_analysis.py     # Sequence analysis
+├── run_ensemble.py              # Ensemble benchmark
+└── main_risk_scoring.py         # Clinical risk calculators baseline
 ```
 
-## ⚙️ Cài đặt (Installation)
+## 3) Chuẩn bị dữ liệu
 
-Dự án yêu cầu **Python 3.10+** và **PyTorch** (khuyến nghị sử dụng GPU để train Text/Fusion models).
+### 3.1 Tạo multiclass tabular + multimodal
 
-1.  **Clone repository:**
-    ```bash
-    git clone https://github.com/your-username/stroke-multimodal.git
-    cd stroke-multimodal
-    ```
+Lưu ý: 2 script dưới đang dùng path hard-coded trong file.
 
-2.  **Tạo môi trường ảo (Khuyến nghị):**
-    ```bash
-    conda create -n stroke_env python=3.10
-    conda activate stroke_env
-    ```
-
-3.  **Cài đặt thư viện:**
-    ```bash
-    pip install -r requirements.txt
-    ```
-
-## 📂 Chuẩn bị dữ liệu (Data Preparation)
-
-Trước khi chạy, hãy đảm bảo bạn đã có các file dữ liệu MIMIC-IV và cập nhật đường dẫn trong thư mục `configs/`.
-
-*   **Tabular Data:** File CSV chứa thông tin bệnh nhân, sinh hiệu, lab (vd: `stroke_triage_binary_golden.csv`).
-*   **Text Data:** File CSV chứa ghi chú lâm sàng (vd: `stroke_clinical_notes.csv`).
-
-> **Lưu ý:** Cập nhật đường dẫn `path` trong các file `configs/*.yaml` tương ứng với vị trí lưu dữ liệu trên máy của bạn.
-
----
-
-## 🚀 Hướng dẫn chạy (Execution Pipeline)
-
-Quy trình training gồm 3 giai đoạn tuần tự. **Lưu ý:** Giai đoạn 3 (Fusion) yêu cầu checkpoint model từ Giai đoạn 1 và 2.
-
-### 1️⃣ Giai đoạn 1: Train Tabular Models
-Huấn luyện các mô hình trên dữ liệu bảng (StrokeFormer, CatBoost, XGBoost...).
-
-*   **Cấu hình:** `configs/config.yaml`
-*   **Lệnh chạy:**
-    ```bash
-    python main.py
-    ```
-*   **Output:** Model được lưu tại `results_v3/models/`.
-
-Huấn luyện với dữ liệu bảng filter theo số bản ghi và chiến lược text note (do dữ liệu text note ít hơn bảng, nên cần so sánh công bằng hơn)
-*   **Cấu hình:** `configs/config.yaml`
-*   **Lệnh chạy tạo ra text fold đã train của text note:**
-    ```bash
-    python tools/extract_text_folds.py
-    ```
-*   **Output:** File text_folds_snapshot.csv được lưu tại `configs/text_folds_snapshot.csv`.
-
-*   **Lệnh train data:**
-    ```bash
-    python run_tabular_filter_data.py
-    ```
-*   **Output:** Model tốt nhất được lưu tại `run_tabular_filter_data/models/`.
-
-### 2️⃣ Giai đoạn 2: Train Text Models
-Fine-tune mô hình ngôn ngữ (như ClinicalBERT) trên dữ liệu văn bản.
-
-*   **Cấu hình:** `configs/note_config.yaml`
-*   **Lệnh chạy:**
-    ```bash
-    python run_note_experiments.py
-    ```
-*   **Output:** Model tốt nhất được lưu tại `results_text/<exp_name>/models/`.
-
-### 3️⃣ Giai đoạn 3: Multimodal Fusion
-Kết hợp (Fusion) hai mô hình đã train ở trên. Backbone sẽ được đóng băng (freeze) và chỉ train lớp Fusion head.
-
-*   **Cấu hình:** `configs/fusion_config.yaml`
-    *   *Quan trọng:* Kiểm tra mục `backbones` trong config này để trỏ đúng đường dẫn tới model đã train ở B1 và B2.
-*   **Lệnh chạy:**
-    ```bash
-    python run_fusion.py
-    ```
-*   **Output:** Kết quả chi tiết tại `results_fusion/<tên_thí_nghiệm>/`.
-
----
-
-## 📊 Kết quả & Logs (Results)
-
-Hệ thống cung cấp logging chi tiết để theo dõi và so sánh:
-
-*   **Logs:** Theo dõi quá trình train realtime tại `results_fusion/<exp_name>/logs/`.
-*   **Loss History:** File CSV chứa loss/metric theo từng epoch để vẽ biểu đồ (`history_fold_X.csv`).
-*   **Final Summary:** File `final_summary.csv` tổng hợp kết quả trung bình của 5-Fold CV (AUC, F1, Accuracy, Sensitivity, Specificity).
-
-```text
-Example Folder Structure:
-results_fusion/
-└── exp01_strokeformer_clinicalbert_concat/
-    ├── configs/                # Snapshot config lúc chạy
-    ├── logs/                   # Log file & History CSV
-    ├── models/                 # Best checkpoints (.pth)
-    └── evaluation/             # final_summary.csv
+```bash
+python tools/create_multiclass_dataset.py
+python tools/create_multimodal_dataset.py
 ```
 
-### Phân tích kết quả
+### 3.2 Tạo snapshot fold giống text pipeline
 
-``` bash
+```bash
+python tools/extract_text_folds.py
+```
+
+Output: `configs/text_folds_snapshot.csv`.
+
+### 3.3 Tạo dataset cho sequence
+
+Nếu chưa có `data/stroke_sequential_full_features.csv`, chạy script trích xuất (script này cũng đang hard-coded path):
+
+```bash
+python tools/extract_full_sequence_data.py
+```
+
+Sau đó build tensor sequence:
+
+```bash
+python tools/build_sequence_dataset.py \
+  --input_csv data/stroke_sequential_full_features.csv \
+  --mimic_root <MIMIC_IV_ROOT> \
+  --output_dir data/sequence \
+  --max_len 20 \
+  --top_k_icd 200
+```
+
+Output chính:
+1. `data/sequence/sequence_data.npz`
+2. `data/sequence/sequence_meta.csv`
+3. `data/sequence/sequence_feature_names.json`
+
+## 4) Cách chạy từng bài toán
+
+### 4.1 Tabular benchmark (multiclass)
+
+Config: `configs/config.yaml`
+
+```bash
+python main.py
+```
+
+Output: `results_tabular_multiclass/`
+
+### 4.2 Tabular benchmark theo text folds (fair comparison)
+
+```bash
+python tools/extract_text_folds.py
+python run_tabular_filter_data.py
+```
+
+Output: `results_tabular_filter_data/`
+
+### 4.3 Text-note benchmark
+
+Config: `configs/note_config.yaml`
+
+```bash
+python run_note_experiments.py
+```
+
+Output: `results_text/<current_experiment>/`
+
+Lưu ý quan trọng:
+1. `note_config.yaml` mặc định trỏ tới path tuyệt đối, cần sửa theo máy chạy.
+2. Logic metric trong `src/text/trainer.py` hiện đang dùng nhị phân (dùng xác suất lớp 1 + threshold 0.5).
+
+### 4.4 Multimodal fusion
+
+Config: `configs/fusion_config.yaml`, chọn `run_experiment` tương ứng.
+
+```bash
+python run_fusion.py
+```
+
+Output: `results_fusion_multiclass/<run_experiment>/`
+
+Lưu ý:
+1. Fusion phụ thuộc backbone/tabular và text checkpoints theo từng mode.
+2. Kiểm tra kỹ các `checkpoint_dir` trong config trước khi chạy.
+
+### 4.5 Sequence benchmark (4 experiments)
+
+Config: `configs/sequence_config.yaml`
+
+Chạy 1 experiment cụ thể:
+
+```bash
+python run_sequence_experiment.py --config configs/sequence_config.yaml --experiment exp01_lstm
+python run_sequence_experiment.py --config configs/sequence_config.yaml --experiment exp02_ode_gat
+python run_sequence_experiment.py --config configs/sequence_config.yaml --experiment exp03_ethos_supervised_cv
+python run_sequence_experiment.py --config configs/sequence_config.yaml --experiment exp04_ethos_corelike_cv
+```
+
+Hoặc dùng `run_experiment` trong config:
+
+```bash
+python run_sequence_experiment.py
+```
+
+Lưu ý:
+1. Alias tương thích cũ: `exp03_ethos_transformer` sẽ map sang `exp03_ethos_supervised_cv`.
+2. `exp04_ethos_corelike_cv` có 2 stage: prefix LM pretrain + supervised calibration.
+
+Output mỗi experiment: `results_sequence/<experiment_name>/`
+
+### 4.6 Sequence error analysis
+
+```bash
 python run_sequence_analysis.py \
   --results-root results_sequence \
   --experiments exp01_lstm exp02_ode_gat exp03_ethos_supervised_cv exp04_ethos_corelike_cv \
@@ -145,3 +172,68 @@ python run_sequence_analysis.py \
   --sequence-npz data/sequence/sequence_data.npz \
   --class-names non_stroke ischemic hemorrhagic
 ```
+
+Output: `results_sequence/analysis/{metrics,tables,plots}/`
+
+### 4.7 Ensemble cho tabular
+
+```bash
+python run_ensemble.py
+```
+
+Output: `results_tabular_multiclass/ensemble/`
+
+### 4.8 Clinical risk calculators baseline
+
+```bash
+python main_risk_scoring.py
+```
+
+Output: `results_calculator/`
+
+## 5) Mapping input/output nhanh
+
+1. `main.py`  
+Input: dataset trong `configs/config.yaml`  
+Output: `results_tabular_multiclass/final_5fold_summary.csv` + `models/`
+
+2. `run_note_experiments.py`  
+Input: `note_config.yaml` (`note_path`, `tabular_path`)  
+Output: `results_text/<exp>/fold_results.csv` + `models/`
+
+3. `run_fusion.py`  
+Input: `fusion_config.yaml` + backbone checkpoints  
+Output: `results_fusion_multiclass/<exp>/evaluation/final_summary.csv`
+
+4. `run_sequence_experiment.py`  
+Input: `data/sequence/sequence_data.npz` + `sequence_meta.csv`  
+Output: `results_sequence/<exp>/final_summary.csv`, `predictions/preds_fold_*.csv`
+
+5. `run_sequence_analysis.py`  
+Input: `results_sequence/<exp>/predictions/preds_fold_*.csv`  
+Output: `results_sequence/analysis/*`
+
+## 6) Luồng chạy khuyến nghị end-to-end
+
+1. Chuẩn hóa dữ liệu tabular/multimodal (`tools/create_*`).
+2. Train tabular (`main.py`).
+3. Train text (`run_note_experiments.py`).
+4. Train fusion (`run_fusion.py`).
+5. Build sequence dataset (`tools/build_sequence_dataset.py`).
+6. Train 4 sequence experiments (`run_sequence_experiment.py`).
+7. Chạy phân tích sequence (`run_sequence_analysis.py`).
+
+## 7) CARER pipeline (MIMIC-III, tùy chọn)
+
+Pipeline này nằm ở `src/sequence/carer-pipeline`, độc lập với các script MIMIC-IV phía trên.
+
+```bash
+cd src/sequence/carer-pipeline
+pip install -r requirements.txt
+bash run_all.sh preprocess
+bash run_all.sh retrieval
+bash run_all.sh rationales
+bash run_all.sh train
+```
+
+Tài liệu chi tiết: `src/sequence/carer-pipeline/README.md`.
