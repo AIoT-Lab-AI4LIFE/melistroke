@@ -66,27 +66,77 @@ Output: `configs/text_folds_snapshot.csv`.
 
 ### 3.3 Tạo dataset cho sequence
 
-Nếu chưa có `data/stroke_sequential_full_features.csv`, chạy script trích xuất (script này cũng đang hard-coded path):
+Từ bây giờ dùng **1 tool duy nhất**:
+`tools/build_sequence_data.py` (gồm cả extract visit-level + build tensor sequence).
 
+Tool này hỗ trợ đúng 4 biến thể:
+1. `early24` (24h đầu).
+2. `early24 + drop_no_history`.
+3. `full_admission` (không cắt 24h).
+4. `full_admission + drop_no_history`.
+
+### Chạy 1 biến thể cụ thể
+
+1) Biến thể 1: `early24`
 ```bash
-python tools/extract_full_sequence_data.py
+python tools/build_sequence_data.py \
+  --time_window_mode early24 \
+  --drop_no_history 0 \
+  --mimic_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/mimic-iv \
+  --note_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimic-iv-note/2.2 \
+  --golden_file data/stroke_multimodal_golden.csv
 ```
 
-Sau đó build tensor sequence:
-
+2) Biến thể 2: `early24 + drop_no_history`
 ```bash
-python tools/build_sequence_dataset.py \
-  --input_csv data/stroke_sequential_full_features.csv \
-  --mimic_root <MIMIC_IV_ROOT> \
-  --output_dir data/sequence \
-  --max_len 20 \
-  --top_k_icd 200
+python tools/build_sequence_data.py \
+  --time_window_mode early24 \
+  --drop_no_history 1 \
+  --mimic_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/mimic-iv \
+  --note_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimic-iv-note/2.2 \
+  --golden_file data/stroke_multimodal_golden.csv
 ```
 
-Output chính:
-1. `data/sequence/sequence_data.npz`
-2. `data/sequence/sequence_meta.csv`
-3. `data/sequence/sequence_feature_names.json`
+3) Biến thể 3: `full_admission`
+```bash
+python tools/build_sequence_data.py \
+  --time_window_mode full_admission \
+  --drop_no_history 0 \
+  --mimic_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/mimic-iv \
+  --note_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimic-iv-note/2.2 \
+  --golden_file data/stroke_multimodal_golden.csv
+```
+
+4) Biến thể 4: `full_admission + drop_no_history`
+```bash
+python tools/build_sequence_data.py \
+  --time_window_mode full_admission \
+  --drop_no_history 1 \
+  --mimic_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/mimic-iv \
+  --note_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimic-iv-note/2.2 \
+  --golden_file data/stroke_multimodal_golden.csv
+```
+
+### Chạy 1 lệnh sinh đủ 4 biến thể
+
+```bash
+python tools/build_sequence_data.py \
+  --build_all_variants 1 \
+  --mimic_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/mimic-iv \
+  --note_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimic-iv-note/2.2 \
+  --golden_file data/stroke_multimodal_golden.csv
+```
+
+Output mặc định theo từng biến thể:
+1. `early24`: `data/stroke_sequential_full_features.csv` + `data/sequence/`
+2. `early24_drop_no_history`: `data/stroke_sequential_full_features_drop_no_history.csv` + `data/sequence_drop_no_history/`
+3. `full_admission`: `data/stroke_sequential_full_features_full_admission.csv` + `data/sequence_full_admission/`
+4. `full_admission_drop_no_history`: `data/stroke_sequential_full_features_full_admission_drop_no_history.csv` + `data/sequence_full_admission_drop_no_history/`
+
+Bạn có thể override output ở chế độ chạy 1 biến thể với:
+1. `--output_visit_csv`
+2. `--output_sequence_dir`
+3. `--output_filtered_visit_csv`
 
 ## 4) Cách chạy từng bài toán
 
@@ -141,6 +191,16 @@ Lưu ý:
 
 Config: `configs/sequence_config.yaml`
 
+Với tool unified, chọn đúng biến thể bằng cách trỏ `paths` tới thư mục sequence tương ứng:
+
+```yaml
+paths:
+  root_output_dir: "./results_sequence"
+  sequence_npz: "data/sequence/sequence_data.npz"
+  meta_csv: "data/sequence/sequence_meta.csv"
+  feature_meta_json: "data/sequence/sequence_feature_names.json"
+```
+
 Chạy 1 experiment cụ thể:
 
 ```bash
@@ -163,6 +223,8 @@ Lưu ý:
 Output mỗi experiment: `results_sequence/<experiment_name>/`
 
 ### 4.6 Sequence error analysis
+
+Nếu chạy biến thể khác, đổi `--sequence-npz` theo thư mục bạn đã build (`data/sequence*`):
 
 ```bash
 python run_sequence_analysis.py \
@@ -206,7 +268,7 @@ Input: `fusion_config.yaml` + backbone checkpoints
 Output: `results_fusion_multiclass/<exp>/evaluation/final_summary.csv`
 
 4. `run_sequence_experiment.py`  
-Input: `data/sequence/sequence_data.npz` + `sequence_meta.csv`  
+Input: `sequence_npz` + `meta_csv` trong `configs/sequence_config.yaml`  
 Output: `results_sequence/<exp>/final_summary.csv`, `predictions/preds_fold_*.csv`
 
 5. `run_sequence_analysis.py`  
@@ -219,7 +281,7 @@ Output: `results_sequence/analysis/*`
 2. Train tabular (`main.py`).
 3. Train text (`run_note_experiments.py`).
 4. Train fusion (`run_fusion.py`).
-5. Build sequence dataset (`tools/build_sequence_dataset.py`).
+5. Build sequence dataset bằng tool unified (`tools/build_sequence_data.py`).
 6. Train 4 sequence experiments (`run_sequence_experiment.py`).
 7. Chạy phân tích sequence (`run_sequence_analysis.py`).
 

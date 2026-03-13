@@ -114,3 +114,4 @@ mimic-iv/
 *.7z
 tests/
 docs/
+tmp/
