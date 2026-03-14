@@ -64,6 +64,7 @@ class EthosSequenceTokenizer:
         static_top_k: int = 8,
         time_feature_index: Optional[int] = None,
         include_time_tokens: bool = True,
+        num_classes: int = 3,
     ):
         self.n_quantiles = int(n_quantiles)
         self.max_seq_len = int(max_seq_len)
@@ -71,6 +72,7 @@ class EthosSequenceTokenizer:
         self.static_top_k = int(static_top_k)
         self.time_feature_index = time_feature_index
         self.include_time_tokens = bool(include_time_tokens)
+        self.num_classes = int(num_classes)
 
         self.dynamic_indices: list[int] = []
         self.static_indices: list[int] = []
@@ -171,6 +173,7 @@ class EthosSequenceTokenizer:
             "dynamic_top_k": self.dynamic_top_k,
             "static_top_k": self.static_top_k,
             "time_feature_index": self.time_feature_index,
+            "num_classes": self.num_classes,
             "dynamic_indices": self.dynamic_indices,
             "static_indices": self.static_indices,
             "vocab_size": self.vocab_size,
@@ -248,11 +251,11 @@ class EthosSequenceTokenizer:
         tokens.extend(self.SEP_NAMES)
         tokens.extend([f"DYN_{idx}" for idx in self.dynamic_indices])
         tokens.extend([f"STA_{idx}" for idx in self.static_indices])
-        tokens.extend([f"LABEL_{i}" for i in range(3)])
+        tokens.extend([f"LABEL_{i}" for i in range(self.num_classes)])
 
         self.stoi = {t: i for i, t in enumerate(tokens)}
         self.itos = {i: t for t, i in self.stoi.items()}
-        self.label_token_ids = [self.stoi[f"LABEL_{i}"] for i in range(3)]
+        self.label_token_ids = [self.stoi[f"LABEL_{i}"] for i in range(self.num_classes)]
 
     def _value_to_qtoken(self, value: float, bins: np.ndarray) -> str:
         value = float(np.clip(value, bins[0], bins[-1]))

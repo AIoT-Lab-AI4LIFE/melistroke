@@ -13,9 +13,6 @@ class PredictionRepository:
         "idx",
         "y_true",
         "y_pred",
-        "prob_0",
-        "prob_1",
-        "prob_2",
     ]
     META_COLUMNS = [
         "subject_id",
@@ -64,6 +61,9 @@ class PredictionRepository:
         missing = [c for c in cls.REQUIRED_COLUMNS if c not in df.columns]
         if missing:
             raise ValueError(f"Missing required columns {missing} in file: {path}")
+        prob_cols = cls._probability_columns(df)
+        if not prob_cols:
+            raise ValueError(f"Missing probability columns prob_* in file: {path}")
 
     @staticmethod
     def _normalize_types(df: pd.DataFrame) -> pd.DataFrame:
@@ -71,7 +71,7 @@ class PredictionRepository:
         out["idx"] = out["idx"].astype(np.int64)
         out["y_true"] = out["y_true"].astype(np.int64)
         out["y_pred"] = out["y_pred"].astype(np.int64)
-        for c in ("prob_0", "prob_1", "prob_2"):
+        for c in PredictionRepository._probability_columns(out):
             out[c] = out[c].astype(np.float32)
         if "admittime" in out.columns:
             out["admittime"] = pd.to_datetime(out["admittime"], errors="coerce")
@@ -80,7 +80,8 @@ class PredictionRepository:
     @staticmethod
     def _derive_common_fields(df: pd.DataFrame, exp_name: str) -> pd.DataFrame:
         out = df.copy()
-        probs = out[["prob_0", "prob_1", "prob_2"]].to_numpy(dtype=np.float32)
+        prob_cols = PredictionRepository._probability_columns(out)
+        probs = out[prob_cols].to_numpy(dtype=np.float32)
         probs_sorted = np.sort(probs, axis=1)
 
         out["experiment"] = exp_name
@@ -95,6 +96,16 @@ class PredictionRepository:
             np.where(out["is_high_conf"] == 1, "wrong_high_conf", "wrong_low_conf"),
         )
         return out
+
+    @staticmethod
+    def _probability_columns(df: pd.DataFrame) -> list[str]:
+        cols = []
+        for col in df.columns:
+            match = re.fullmatch(r"prob_(\d+)", str(col))
+            if match:
+                cols.append((int(match.group(1)), col))
+        cols.sort(key=lambda item: item[0])
+        return [col for _, col in cols]
 
     @classmethod
     def _parse_fold_id(cls, path: Path) -> int:

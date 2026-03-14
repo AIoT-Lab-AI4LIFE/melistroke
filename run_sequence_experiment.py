@@ -8,6 +8,12 @@ import torch
 from sklearn.model_selection import GroupKFold, GroupShuffleSplit
 import matplotlib.pyplot as plt
 
+from src.sequence.classification_utils import (
+    class_labels,
+    remap_stroke_labels,
+    resolve_positive_labels,
+    resolve_task_num_classes,
+)
 from src.sequence.dataset import SequenceDataset
 from src.sequence.model import LSTMClassifier
 from src.sequence.ode_gat import ODEGATClassifier
@@ -140,6 +146,25 @@ def build_model(model_cfg, input_dim, static_dim, vocab_size=None):
     raise ValueError(f"Unknown model type: {model_type}")
 
 
+def align_meta_with_task_labels(meta_df, y_raw, y_task):
+    meta = meta_df.copy()
+    meta.sort_values("idx", inplace=True)
+    meta.reset_index(drop=True, inplace=True)
+
+    if len(meta) != len(y_task):
+        raise ValueError(
+            f"meta_csv length ({len(meta)}) does not match sequence labels length ({len(y_task)})."
+        )
+
+    idx_array = meta["idx"].to_numpy(dtype=np.int64)
+    if idx_array.min() < 0 or idx_array.max() >= len(y_task):
+        raise ValueError("meta_csv idx values are out of range for the loaded sequence labels.")
+
+    meta["stroke_label_raw"] = np.asarray(y_raw, dtype=np.int64)[idx_array]
+    meta["stroke_label"] = np.asarray(y_task, dtype=np.int64)[idx_array]
+    return meta
+
+
 def main(config_path: str = "configs/sequence_config.yaml", experiment: str | None = None):
     with open(config_path, "r") as f:
         config = yaml.safe_load(f)
@@ -159,6 +184,12 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
     config["model"] = exp_cfg["model"]
     config["training"] = exp_cfg["training"]
     config["loss"] = exp_cfg.get("loss", {})
+    task_num_classes = resolve_task_num_classes(
+        config, fallback=int(config["model"].get("num_classes", 3))
+    )
+    config.setdefault("task", {})
+    config["task"]["num_classes"] = task_num_classes
+    config["model"]["num_classes"] = task_num_classes
 
     set_seed(config["cv"]["random_state"])
 
@@ -180,16 +211,21 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
     X_seq = npz["X_seq"]
     X_static = npz["X_static"] if "X_static" in npz.files else None
     lengths = npz["lengths"]
-    y = npz["y"]
+    y_raw = np.asarray(npz["y"]).astype(np.int64)
     subject_ids = npz["subject_id"]
 
     meta_df = pd.read_csv(data_cfg["meta_csv"])
     if "idx" not in meta_df.columns:
         meta_df["idx"] = np.arange(len(meta_df))
+    positive_labels = resolve_positive_labels(config)
+    y = remap_stroke_labels(y_raw, task_num_classes, positive_labels=positive_labels)
+    meta_df = align_meta_with_task_labels(meta_df, y_raw=y_raw, y_task=y)
 
     static_shape = X_static.shape if X_static is not None else None
     logger.info(f"Loaded sequences: {X_seq.shape}, static: {static_shape}")
-    logger.info(f"Classes: {np.unique(y)}")
+    logger.info(
+        f"Task num_classes={task_num_classes} | raw labels={np.unique(y_raw)} | train labels={np.unique(y)}"
+    )
 
     feature_meta = load_feature_meta(data_cfg.get("feature_meta_json"))
     model_cfg = config["model"]
@@ -267,6 +303,7 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
                 static_top_k=int(tok_cfg.get("static_top_k", 8)),
                 time_feature_index=time_index,
                 include_time_tokens=bool(tok_cfg.get("include_time_tokens", True)),
+                num_classes=task_num_classes,
             )
             tokenizer.fit(
                 X_seq=X_seq_train_raw,
@@ -427,15 +464,16 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
 
         cm = test_metrics.get("ConfusionMatrix")
         if cm is not None:
+            cm_labels = class_labels(task_num_classes)
             cm_csv = os.path.join(fold_res_dir, f"confusion_matrix_test_fold_{fold_id}.csv")
-            pd.DataFrame(cm, index=[0, 1, 2], columns=[0, 1, 2]).to_csv(cm_csv)
+            pd.DataFrame(cm, index=cm_labels, columns=cm_labels).to_csv(cm_csv)
             plt.figure(figsize=(4, 4))
             plt.imshow(cm, interpolation="nearest", cmap="Blues")
             plt.title(f"Confusion Matrix Test Fold {fold_id}")
             plt.colorbar()
-            tick_marks = np.arange(3)
-            plt.xticks(tick_marks, [0, 1, 2])
-            plt.yticks(tick_marks, [0, 1, 2])
+            tick_marks = np.arange(task_num_classes)
+            plt.xticks(tick_marks, cm_labels)
+            plt.yticks(tick_marks, cm_labels)
             plt.xlabel("Predicted")
             plt.ylabel("True")
             plt.tight_layout()

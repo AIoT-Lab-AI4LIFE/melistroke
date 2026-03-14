@@ -20,6 +20,7 @@ from sklearn.metrics import (
 )
 from sklearn.preprocessing import StandardScaler
 
+from src.sequence.classification_utils import default_class_names
 from .loader import PredictionRepository, SequenceFeatureStore
 
 
@@ -68,6 +69,7 @@ class SequenceAnalysisPipeline:
     def run(self) -> None:
         self._ensure_dirs()
         exp_frames = self.repo.load_all()
+        self._maybe_align_class_config(exp_frames)
         exp_frames = self._rebuild_error_types(exp_frames)
         exp_frames = self._attach_history_lengths(exp_frames)
 
@@ -94,6 +96,25 @@ class SequenceAnalysisPipeline:
         if self.feature_store.available:
             self._run_feature_distribution(comparison_df)
             self._run_pca(comparison_df)
+
+    def _maybe_align_class_config(self, exp_frames: dict[str, pd.DataFrame]) -> None:
+        inferred_classes = 0
+        for df in exp_frames.values():
+            prob_cols = self._probability_columns(df)
+            inferred_classes = max(inferred_classes, len(prob_cols))
+            if not df.empty:
+                inferred_classes = max(
+                    inferred_classes,
+                    int(max(df["y_true"].max(), df["y_pred"].max())) + 1,
+                )
+
+        if inferred_classes <= 0:
+            return
+
+        if tuple(range(inferred_classes)) != tuple(self.cfg.class_labels):
+            self.cfg.class_labels = tuple(range(inferred_classes))
+        if len(self.cfg.class_names) != inferred_classes:
+            self.cfg.class_names = tuple(default_class_names(inferred_classes)[:inferred_classes])
 
     def _ensure_dirs(self) -> None:
         for d in [
@@ -182,7 +203,7 @@ class SequenceAnalysisPipeline:
     def _compute_metric_bundle(self, df: pd.DataFrame) -> dict:
         y_true = df["y_true"].to_numpy(dtype=np.int64)
         y_pred = df["y_pred"].to_numpy(dtype=np.int64)
-        y_prob = df[["prob_0", "prob_1", "prob_2"]].to_numpy(dtype=np.float32)
+        y_prob = df[self._probability_columns(df)].to_numpy(dtype=np.float32)
 
         auc = self._safe_auc(y_true, y_prob)
         overall = {
@@ -213,9 +234,12 @@ class SequenceAnalysisPipeline:
         }
         return {"overall": overall, "per_class": per_class}
 
-    @staticmethod
-    def _safe_auc(y_true: np.ndarray, y_prob: np.ndarray) -> float:
+    def _safe_auc(self, y_true: np.ndarray, y_prob: np.ndarray) -> float:
         try:
+            if len(self.cfg.class_labels) == 2:
+                if y_prob.shape[1] < 2 or np.unique(y_true).size < 2:
+                    return 0.0
+                return float(roc_auc_score(y_true, y_prob[:, 1]))
             return float(roc_auc_score(y_true, y_prob, multi_class="ovr", average="macro"))
         except Exception:
             return 0.0
@@ -287,7 +311,7 @@ class SequenceAnalysisPipeline:
         )
         ax.axvline(self.cfg.high_conf_threshold, color="black", linestyle="--", linewidth=1)
         ax.set_title(f"Confidence Distribution (Correct vs Wrong) - {exp_name}")
-        ax.set_xlabel("Confidence = max(prob_0, prob_1, prob_2)")
+        ax.set_xlabel("Confidence = max(prob_i)")
         ax.set_ylabel("Density")
         fig.tight_layout()
         fig.savefig(self.confidence_dir / f"{exp_name}_confidence_hist.png", dpi=220)
@@ -425,18 +449,8 @@ class SequenceAnalysisPipeline:
         base = base[base["idx"].isin(common_idx)].drop_duplicates(subset=["idx"])
 
         for exp_name in experiments:
-            cols = [
-                "idx",
-                "y_pred",
-                "prob_0",
-                "prob_1",
-                "prob_2",
-                "confidence",
-                "margin",
-                "correct",
-                "fold",
-                "error_type",
-            ]
+            prob_cols = self._probability_columns(exp_frames[exp_name])
+            cols = ["idx", "y_pred", *prob_cols, "confidence", "margin", "correct", "fold", "error_type"]
             sub = exp_frames[exp_name][cols].copy()
             sub = sub[sub["idx"].isin(common_idx)].drop_duplicates(subset=["idx"])
             sub = sub.rename(columns={c: f"{exp_name}__{c}" for c in cols if c != "idx"})
@@ -1061,6 +1075,19 @@ class SequenceAnalysisPipeline:
     @staticmethod
     def _history_bin_labels() -> list[str]:
         return ["1", "2", "3", "4-5", "6-8", "9-13", "14-20"]
+
+    @staticmethod
+    def _probability_columns(df: pd.DataFrame) -> list[str]:
+        cols = []
+        for col in df.columns:
+            if not str(col).startswith("prob_"):
+                continue
+            try:
+                cols.append((int(str(col).split("_", 1)[1]), str(col)))
+            except Exception:
+                continue
+        cols.sort(key=lambda item: item[0])
+        return [col for _, col in cols]
 
     def _class_name(self, cls: int) -> str:
         idx = int(cls)

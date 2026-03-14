@@ -191,6 +191,16 @@ Lưu ý:
 
 Config: `configs/sequence_config.yaml`
 
+Đổi số lớp ở block `task`:
+
+```yaml
+task:
+  num_classes: 3          # hoặc 2
+  positive_labels: [1, 2] # khi num_classes=2, gộp ischemic + hemorrhagic -> stroke
+```
+
+`task.num_classes` là nguồn điều khiển chính; các `model.num_classes` trong từng experiment sẽ bị override khi chạy.
+
 Với tool unified, chọn đúng biến thể bằng cách trỏ `paths` tới thư mục sequence tương ứng:
 
 ```yaml

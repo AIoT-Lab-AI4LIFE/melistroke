@@ -5,17 +5,15 @@ import torch
 import torch.nn as nn
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
-from sklearn.metrics import (
-    roc_auc_score,
-    f1_score,
-    accuracy_score,
-    precision_score,
-    recall_score,
-    confusion_matrix,
-)
 import pandas as pd
 import matplotlib.pyplot as plt
 
+from src.sequence.classification_utils import (
+    class_labels,
+    compute_classification_metrics,
+    probability_columns,
+    resolve_task_num_classes,
+)
 from src.sequence.dataset import sequence_collate
 
 
@@ -55,6 +53,10 @@ class SequenceTrainer:
         self.batch_size = int(train_cfg["batch_size"])
         self.epochs = int(train_cfg["epochs"])
         self.patience = int(train_cfg["early_stopping_patience"])
+        self.num_classes = resolve_task_num_classes(
+            config, fallback=int(config["model"].get("num_classes", 3))
+        )
+        self.class_labels = class_labels(self.num_classes)
 
         self.optimizer = AdamW(
             self.model.parameters(),
@@ -201,29 +203,11 @@ class SequenceTrainer:
 
         y_true = np.array(all_labels)
         y_pred = np.array(all_preds)
-        y_prob = np.vstack(all_probs) if all_probs else np.zeros((0, 3))
+        y_prob = np.vstack(all_probs) if all_probs else np.zeros((0, self.num_classes))
+        metrics = compute_classification_metrics(y_true, y_pred, y_prob, self.num_classes)
 
-        if len(y_true) > 0:
-            try:
-                auc = roc_auc_score(y_true, y_prob, multi_class="ovr", average="macro")
-            except Exception:
-                auc = 0.0
-        else:
-            auc = 0.0
-
-        metrics = {
-            "AUC": auc,
-            "F1": f1_score(y_true, y_pred, average="macro", zero_division=0),
-            "Accuracy": accuracy_score(y_true, y_pred),
-            "Precision": precision_score(
-                y_true, y_pred, average="macro", zero_division=0
-            ),
-            "Recall": recall_score(y_true, y_pred, average="macro", zero_division=0),
-        }
-
-        cm = confusion_matrix(y_true, y_pred, labels=[0, 1, 2])
+        cm = metrics["ConfusionMatrix"]
         self.logger.info(f"Confusion Matrix:\n{cm}")
-        metrics["ConfusionMatrix"] = cm
 
         return metrics, total_loss / max(len(loader), 1)
 
@@ -252,16 +236,14 @@ class SequenceTrainer:
             return
 
         y_prob = np.vstack(all_probs)
-        df = pd.DataFrame(
-            {
-                "idx": all_idxs,
-                "y_true": all_labels,
-                "y_pred": all_preds,
-                "prob_0": y_prob[:, 0],
-                "prob_1": y_prob[:, 1],
-                "prob_2": y_prob[:, 2],
-            }
-        )
+        data = {
+            "idx": all_idxs,
+            "y_true": all_labels,
+            "y_pred": all_preds,
+        }
+        for col_idx, col_name in enumerate(probability_columns(self.num_classes)):
+            data[col_name] = y_prob[:, col_idx]
+        df = pd.DataFrame(data)
         df = df.merge(meta_df, on="idx", how="left")
         out_path = os.path.join(self.pred_dir, f"preds_fold_{self.fold_id}.csv")
         df.to_csv(out_path, index=False)
@@ -289,15 +271,15 @@ class SequenceTrainer:
 
     def _save_confusion_matrix(self, cm):
         cm_path = os.path.join(self.res_dir, f"confusion_matrix_fold_{self.fold_id}.csv")
-        pd.DataFrame(cm, index=[0, 1, 2], columns=[0, 1, 2]).to_csv(cm_path)
+        pd.DataFrame(cm, index=self.class_labels, columns=self.class_labels).to_csv(cm_path)
 
         plt.figure(figsize=(4, 4))
         plt.imshow(cm, interpolation="nearest", cmap="Blues")
         plt.title(f"Confusion Matrix Fold {self.fold_id}")
         plt.colorbar()
-        tick_marks = np.arange(3)
-        plt.xticks(tick_marks, [0, 1, 2])
-        plt.yticks(tick_marks, [0, 1, 2])
+        tick_marks = np.arange(self.num_classes)
+        plt.xticks(tick_marks, self.class_labels)
+        plt.yticks(tick_marks, self.class_labels)
         plt.xlabel("Predicted")
         plt.ylabel("True")
         plt.tight_layout()

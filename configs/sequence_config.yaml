@@ -1,13 +1,17 @@
 project_name: "Stroke_Sequence_Benchmark"
 
+task:
+  num_classes: 2  # 2 = non_stroke vs any_stroke, 3 = non_stroke / ischemic / hemorrhagic
+  positive_labels: [1, 2]  # used only when num_classes = 2
+
 # Thí nghiệm sẽ chạy
-run_experiment: "exp03_ethos_transformer"
+run_experiment: "exp04_ethos_corelike_cv"
 
 paths:
-  root_output_dir: "./results_sequence"
-  sequence_npz: "data/sequence/sequence_data.npz"
-  meta_csv: "data/sequence/sequence_meta.csv"
-  feature_meta_json: "data/sequence/sequence_feature_names.json"
+  root_output_dir: "./results_sequence_full_admission_binary"
+  sequence_npz: "data/sequence_full_admission/sequence_data.npz"
+  meta_csv: "data/sequence_full_admission/sequence_meta.csv"
+  feature_meta_json: "data/sequence_full_admission/sequence_feature_names.json"
 
 cv:
   n_folds: 5
@@ -22,7 +26,7 @@ experiments:
       num_layers: 1
       dropout: 0.2
       bidirectional: false
-      num_classes: 3
+      num_classes: 3  # overridden by task.num_classes
     training:
       epochs: 30
       batch_size: 256
@@ -33,7 +37,7 @@ experiments:
   exp02_ode_gat:
     model:
       type: "ode_gat"
-      num_classes: 3
+      num_classes: 3  # overridden by task.num_classes
       time_mode: "feature"  # feature | uniform
       time_feature_name: "delta_days"
       time_scale: 365.0
@@ -53,7 +57,7 @@ experiments:
         dropout: 0.3
     training:
       epochs: 100
-      batch_size: 128
+      batch_size: 8
       learning_rate: 0.001
       early_stopping_patience: 5
       weight_decay: 0.00001
@@ -65,7 +69,7 @@ experiments:
   exp03_ethos_supervised_cv:
     model:
       type: "ethos_transformer"
-      num_classes: 3
+      num_classes: 3  # overridden by task.num_classes
       time_mode: "feature"  # feature | uniform
       time_feature_name: "delta_days"
       time_scale: 365.0
@@ -93,7 +97,7 @@ experiments:
   exp04_ethos_corelike_cv:
     model:
       type: "ethos_transformer"
-      num_classes: 3
+      num_classes: 3  # overridden by task.num_classes
       time_mode: "feature"  # feature | uniform
       time_feature_name: "delta_days"
       time_scale: 365.0

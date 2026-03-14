@@ -99,6 +99,7 @@ def main() -> None:
         experiments=args.experiments,
         output_dir=args.output_dir,
         sequence_npz=npz_path,
+        class_labels=tuple(range(len(args.class_names))),
         class_names=tuple(args.class_names),
         high_conf_threshold=float(args.high_conf_threshold),
         hardest_top_k=int(args.hardest_top_k),
