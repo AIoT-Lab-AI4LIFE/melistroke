@@ -8,7 +8,7 @@ Dự án xử lý hai luồng dữ liệu riêng biệt trước khi kết hợp
 
 1.  **📊 Tabular Data (Structured):**
     *   **Dữ liệu:** Thông tin nhân khẩu học, chỉ số sinh tồn, kết quả xét nghiệm.
-    *   **Mô hình:** Hỗ trợ các model SOTA Deep Learning (**StrokeFormer**, TabTransformer) và Machine Learning (XGBoost, CatBoost).
+    *   **Mô hình:** Hỗ trợ các model Deep Learning (**StrokeFormer**, TabTransformer, FTTransformer, MLP) và Machine Learning (XGBoost, CatBoost).
     *   **Xử lý:** Pipeline xử lý Numerical/Categorical features chuyên biệt.
 
 2.  **📝 Text Data (Unstructured):**
@@ -71,7 +71,7 @@ Trước khi chạy, hãy đảm bảo bạn đã có các file dữ liệu MIMI
 Quy trình training gồm 3 giai đoạn tuần tự. **Lưu ý:** Giai đoạn 3 (Fusion) yêu cầu checkpoint model từ Giai đoạn 1 và 2.
 
 ### 1️⃣ Giai đoạn 1: Train Tabular Models
-Huấn luyện các mô hình trên dữ liệu bảng (StrokeFormer, CatBoost, XGBoost...).
+Huấn luyện các mô hình trên dữ liệu bảng (StrokeFormer, TabTransformer, FTTransformer, MLP, CatBoost, XGBoost...).
 
 *   **Cấu hình:** `configs/config.yaml`
 *   **Lệnh chạy:**
@@ -92,7 +92,8 @@ Huấn luyện với dữ liệu bảng filter theo số bản ghi và chiến l
     ```bash
     python run_tabular_filter_data.py
     ```
-*   **Output:** Model tốt nhất được lưu tại `run_tabular_filter_data/models/`.
+*   **Output:** Model tốt nhất được lưu tại `results_tabular_filter_data/models/`.
+*   **Ghi chú:** `configs/config.yaml` hiện đã bật thêm baseline `MLP` để so sánh cùng setting với các deep tabular models khác. Nếu chỉ muốn chạy riêng MLP, hãy giữ lại duy nhất `- "MLP"` trong `models_to_run`.
 
 ### 2️⃣ Giai đoạn 2: Train Text Models
 Fine-tune mô hình ngôn ngữ (như ClinicalBERT) trên dữ liệu văn bản.

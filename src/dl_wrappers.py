@@ -66,6 +66,45 @@ class SimpleTabTransformer(nn.Module):
             
         return self.mlp(x)
 
+class SimpleTabMLP(nn.Module):
+    def __init__(self, categories, num_continuous, emb_dim, hidden_dims, dim_out, dropout):
+        super().__init__()
+        self.num_categories = len(categories)
+        self.num_continuous = num_continuous
+
+        self.cat_embeds = nn.ModuleList([
+            nn.Embedding(c, emb_dim) for c in categories
+        ])
+
+        input_dim = len(categories) * emb_dim + num_continuous
+        layers = []
+        prev_dim = input_dim
+
+        for hidden_dim in hidden_dims:
+            layers.extend([
+                nn.Linear(prev_dim, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.ReLU(),
+                nn.Dropout(dropout)
+            ])
+            prev_dim = hidden_dim
+
+        layers.append(nn.Linear(prev_dim, dim_out))
+        self.mlp = nn.Sequential(*layers)
+
+    def forward(self, x_cat, x_cont):
+        features = []
+
+        if self.num_categories > 0:
+            cat_embeddings = [layer(x_cat[:, i]) for i, layer in enumerate(self.cat_embeds)]
+            features.append(torch.cat(cat_embeddings, dim=1))
+
+        if self.num_continuous > 0:
+            features.append(x_cont)
+
+        x = torch.cat(features, dim=1)
+        return self.mlp(x)
+
 # --- MAIN WRAPPER ---
 class PyTorchTabularWrapper(BaseEstimator, ClassifierMixin):
     _estimator_type = "classifier"
@@ -77,6 +116,7 @@ class PyTorchTabularWrapper(BaseEstimator, ClassifierMixin):
                  dim=32,
                  depth=3,
                  heads=4,
+                 hidden_dims=None,
                  attn_dropout=0.1,
                  ff_dropout=0.1,
                  learning_rate=1e-3,
@@ -97,6 +137,7 @@ class PyTorchTabularWrapper(BaseEstimator, ClassifierMixin):
         self.dim = dim
         self.depth = depth
         self.heads = heads
+        self.hidden_dims = list(hidden_dims) if hidden_dims is not None else [256, 128]
         self.attn_dropout = attn_dropout
         self.ff_dropout = ff_dropout
         self.learning_rate = learning_rate
@@ -157,6 +198,15 @@ class PyTorchTabularWrapper(BaseEstimator, ClassifierMixin):
                 dim_out=self.n_classes_,
                 attn_dropout=self.attn_dropout,
                 ff_dropout=self.ff_dropout
+            )
+        elif self.model_name == "MLP":
+            return SimpleTabMLP(
+                categories=self.categories_,
+                num_continuous=self.num_cont,
+                emb_dim=self.dim,
+                hidden_dims=self.hidden_dims,
+                dim_out=self.n_classes_,
+                dropout=self.ff_dropout
             )
         else:
             raise ValueError(f"Unknown model: {self.model_name}")

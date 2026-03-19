@@ -113,3 +113,4 @@ mimic-iv/
 *.tar.gz
 *.7z
 tests/
+docs/

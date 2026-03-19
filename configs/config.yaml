@@ -46,9 +46,10 @@ models_to_run:
   # - "SVM"
   
   # DL
-  - "StrokeFormer"
-  - "TabTransformer"
-  - "FTTransformer"
+  # - "StrokeFormer"
+  # - "TabTransformer"
+  # - "FTTransformer"
+  - "MLP"
 
 # 6. Tham số cố định cho DL (Fixed Params & Training Settings)
 dl_params:
@@ -84,6 +85,12 @@ dl_params:
     learning_rate: 0.0001
     attn_dropout: 0.2
     ff_dropout: 0.1
+
+  MLP:
+    dim: 32
+    hidden_dims: [256, 128]
+    learning_rate: 0.0005
+    ff_dropout: 0.2
 
 # 7. Cấu hình đầu ra
 output:

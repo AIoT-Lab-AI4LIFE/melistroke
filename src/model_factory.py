@@ -16,10 +16,23 @@ class ModelFactory:
         - Với ML: Trả về 'Configured Class' (đã gắn sẵn tham số cố định).
         """
         # --- DEEP LEARNING MODELS ---
-        if model_name in ["StrokeFormer", "TabTransformer", "FTTransformer"]:
-            # (Giữ nguyên code cũ của phần DL)
+        if model_name in ["StrokeFormer", "TabTransformer", "FTTransformer", "MLP"]:
             common = dl_config['train_settings']
             spec = dl_config[model_name]
+
+            if model_name == "MLP":
+                return PyTorchTabularWrapper(
+                    model_name=model_name,
+                    batch_size=common['batch_size'],
+                    epochs=common['epochs'],
+                    early_stopping_patience=common['early_stopping_patience'],
+                    val_split_ratio=common['val_split_ratio'],
+                    dim=spec.get('dim', 32),
+                    hidden_dims=spec.get('hidden_dims', [256, 128]),
+                    learning_rate=spec['learning_rate'],
+                    ff_dropout=spec.get('ff_dropout', 0.1)
+                )
+
             return PyTorchTabularWrapper(
                 model_name=model_name,
                 batch_size=common['batch_size'],

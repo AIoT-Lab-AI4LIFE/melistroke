@@ -67,7 +67,7 @@ class Trainer:
         return model, "dl"
 
     def train_and_eval(self, model_name, fold_id):
-        if model_name in ["StrokeFormer", "TabTransformer", "FTTransformer"]:
+        if model_name in ["StrokeFormer", "TabTransformer", "FTTransformer", "MLP"]:
             model, proc_type = self._run_dl(model_name)
         else:
             model, proc_type = self._run_ml(model_name)
