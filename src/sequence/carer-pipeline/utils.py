@@ -121,8 +121,9 @@ class CARERDataset(Dataset):
 
         # Labels
         labels = p.get("labels", {})
-        if self.task == "heart_failure":
-            tgt = np.array([labels.get("heart_failure", 0)], dtype=np.float32)
+        if self.task in {"heart_failure", "stroke"}:
+            key = "heart_failure" if self.task == "heart_failure" else "stroke"
+            tgt = np.array([labels.get(key, 0)], dtype=np.float32)
         else:
             tgt = np.zeros(self.num_codes, dtype=np.float32)
             for ci in labels.get("diagnosis_indices", []):
@@ -258,7 +259,7 @@ def recall_at_k(y_true, y_score, k):
 
 
 def compute_metrics(y_true, y_score, task="diagnosis"):
-    if task == "heart_failure":
+    if task in {"heart_failure", "stroke"}:
         yt, ys = y_true.ravel(), y_score.ravel()
         yp = (ys >= 0.5).astype(int)
         try:

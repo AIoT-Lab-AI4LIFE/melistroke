@@ -22,20 +22,57 @@ import os
 import json
 import time
 import argparse
+from pathlib import Path
 
 import yaml
 from tqdm import tqdm
 
-# Load .env file if present (pip install python-dotenv)
-# Searches: (1) current working directory, (2) same directory as this script.
-# This means the key works whether you run from the repo root or elsewhere.
-try:
-    from dotenv import load_dotenv
-    from pathlib import Path
-    load_dotenv()                                          # try cwd first
-    load_dotenv(Path(__file__).parent / ".env")           # then script dir
-except ImportError:
-    pass  # python-dotenv not installed — fall back to environment variables
+def _load_env_file(path: Path) -> bool:
+    """Minimal .env loader so step03 does not depend on python-dotenv."""
+    if not path.exists():
+        return False
+
+    loaded = False
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("'").strip('"')
+        if key and key not in os.environ:
+            os.environ[key] = value
+            loaded = True
+    return loaded
+
+
+def load_env_vars() -> None:
+    """Load env vars from common .env locations, preferring existing env."""
+    script_dir = Path(__file__).resolve().parent
+    repo_root = script_dir.parents[2]
+    search_paths = [
+        Path.cwd() / ".env",
+        repo_root / ".env",
+        script_dir / ".env",
+    ]
+
+    try:
+        from dotenv import load_dotenv
+        for path in search_paths:
+            if path.exists():
+                load_dotenv(dotenv_path=path, override=False)
+    except ImportError:
+        pass
+
+    if "OPENAI_API_KEY" in os.environ:
+        return
+
+    for path in search_paths:
+        if _load_env_file(path) and "OPENAI_API_KEY" in os.environ:
+            return
+
+
+load_env_vars()
 
 
 # ======================================================================

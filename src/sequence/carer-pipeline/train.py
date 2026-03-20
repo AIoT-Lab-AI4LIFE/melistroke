@@ -103,7 +103,7 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(mc["clinical_longformer"])
     loaders, icd_vocab, race_vocab, demo_dim = build_loaders(cfg, tokenizer, task=task)
 
-    num_classes = 1 if task == "heart_failure" else len(icd_vocab)
+    num_classes = 1 if task in {"heart_failure", "stroke"} else len(icd_vocab)
 
     # Model
     model = CARERModel(
@@ -123,7 +123,7 @@ def main():
     print(f"Params: {n_total:,} total, {n_train:,} trainable")
 
     # Task-specific LR (Paper Appendix F)
-    lr = tc.get("lr_diagnosis", tc["lr"]) if task == "diagnosis" else tc["lr"]
+    lr = tc.get("lr_diagnosis", tc["lr"]) if task == "diagnosis" else tc.get("lr_stroke", tc["lr"]) if task == "stroke" else tc["lr"]
 
     criterion = CARERLoss(gamma=tc["gamma"])
     optimiser = torch.optim.AdamW(model.parameters(),
@@ -159,7 +159,7 @@ def main():
         vm = {}
         if "val" in loaders:
             vm = evaluate(model, loaders["val"], criterion, device, task)
-            metric_key = "F1" if task == "heart_failure" else "R@20"
+            metric_key = "F1" if task in {"heart_failure", "stroke"} else "R@20"
             cur = vm.get(metric_key, 0)
             print(f"  Val  loss={vm['loss']:.4f}  " +
                   "  ".join(f"{k}={v}" for k, v in vm.items() if k != "loss"))

@@ -1,9 +1,8 @@
 """
-Step 01 — Preprocess MIMIC-III
+Step 01 — Preprocess MIMIC-III / MIMIC-IV
 
 Single script that does everything sequentially:
-  1. Read raw CSVs (ADMISSIONS, PATIENTS, DIAGNOSES_ICD, LABEVENTS,
-     D_LABITEMS, D_ICD_DIAGNOSES, NOTEEVENTS)
+  1. Read raw CSVs from either MIMIC-III or MIMIC-IV + MIMIC-IV-Note
   2. Group by patient → visit sequences, filter to >= min_visits
   3. Process labs: clip outliers, compute z-scores, flag low/normal/high
   4. Verbalize every modality per CARER paper rules
@@ -62,13 +61,13 @@ from tqdm import tqdm
 # Helpers
 # ======================================================================
 
-def read_csv(raw_dir: str, filename: str) -> pd.DataFrame:
+def read_csv(raw_dir: str, filename: str, usecols=None) -> pd.DataFrame:
     path = os.path.join(raw_dir, filename)
     if os.path.exists(path):
-        return pd.read_csv(path, low_memory=False)
+        return pd.read_csv(path, low_memory=False, usecols=usecols)
     gz = path + ".gz"
     if os.path.exists(gz):
-        return pd.read_csv(gz, compression="gzip", low_memory=False)
+        return pd.read_csv(gz, compression="gzip", low_memory=False, usecols=usecols)
     raise FileNotFoundError(f"Cannot find {filename} (or .gz) in {raw_dir}")
 
 
@@ -77,6 +76,22 @@ def compute_age(dob, admit_time) -> int:
     if (admit_time.month, admit_time.day) < (dob.month, dob.day):
         age -= 1
     return min(max(age, 0), 90)  # MIMIC-III caps at 89; we use 90 sentinel
+
+
+def make_icd_key(code, version=None) -> str:
+    code = str(code).strip()
+    if version is None or pd.isna(version):
+        return code
+    return f"{int(version)}:{code}"
+
+
+def is_heart_failure_code(code: str) -> bool:
+    code = str(code).strip().upper()
+    if code.startswith("9:"):
+        return code[2:].startswith("428")
+    if code.startswith("10:"):
+        return code[3:].startswith("I50")
+    return code.startswith("428") or code.startswith("I50")
 
 
 def flag_value(val: float, low: float, high: float) -> str:
@@ -187,14 +202,18 @@ def verbalize_visit(visit: dict) -> str:
 # ======================================================================
 
 def main():
-    parser = argparse.ArgumentParser(description="Preprocess MIMIC-III for CARER")
+    parser = argparse.ArgumentParser(description="Preprocess MIMIC-III / MIMIC-IV for CARER")
     parser.add_argument("--config", default="config.yaml")
     args = parser.parse_args()
 
     with open(args.config) as f:
         cfg = yaml.safe_load(f)
 
-    raw_dir = cfg["paths"]["mimic3_raw"]
+    paths_cfg = cfg["paths"]
+    dataset_source = paths_cfg.get("dataset_source", "mimic3").lower()
+    raw_dir = paths_cfg.get("mimic3_raw")
+    hosp_dir = paths_cfg.get("mimiciv_hosp_root")
+    note_dir = paths_cfg.get("mimiciv_note_root")
     out_dir = cfg["paths"]["output"]
     os.makedirs(out_dir, exist_ok=True)
 
@@ -210,19 +229,132 @@ def main():
     # ------------------------------------------------------------------
     # 1. Read raw tables
     # ------------------------------------------------------------------
-    print("Reading MIMIC-III CSVs...")
-    admissions = read_csv(raw_dir, "ADMISSIONS.csv")
-    patients   = read_csv(raw_dir, "PATIENTS.csv")
-    diagnoses  = read_csv(raw_dir, "DIAGNOSES_ICD.csv")
-    d_icd      = read_csv(raw_dir, "D_ICD_DIAGNOSES.csv")
-    labs_raw   = read_csv(raw_dir, "LABEVENTS.csv")
-    notes_raw  = read_csv(raw_dir, "NOTEEVENTS.csv")
+    if dataset_source == "mimiciv":
+        print("Reading MIMIC-IV CSVs...")
+        admissions = read_csv(
+            hosp_dir,
+            "admissions.csv",
+            usecols=["subject_id", "hadm_id", "admittime", "dischtime", "race"],
+        ).rename(columns={
+            "subject_id": "SUBJECT_ID",
+            "hadm_id": "HADM_ID",
+            "admittime": "ADMITTIME",
+            "dischtime": "DISCHTIME",
+            "race": "ETHNICITY",
+        })
+        patients = read_csv(
+            hosp_dir,
+            "patients.csv",
+            usecols=["subject_id", "gender", "anchor_age", "anchor_year"],
+        ).rename(columns={
+            "subject_id": "SUBJECT_ID",
+            "gender": "GENDER",
+            "anchor_age": "ANCHOR_AGE",
+            "anchor_year": "ANCHOR_YEAR",
+        })
+        diagnoses = read_csv(
+            hosp_dir,
+            "diagnoses_icd.csv",
+            usecols=["subject_id", "hadm_id", "icd_code", "icd_version"],
+        ).rename(columns={
+            "subject_id": "SUBJECT_ID",
+            "hadm_id": "HADM_ID",
+            "icd_code": "ICD_CODE",
+            "icd_version": "ICD_VERSION",
+        })
+        d_icd = read_csv(
+            hosp_dir,
+            "d_icd_diagnoses.csv",
+            usecols=["icd_code", "icd_version", "long_title"],
+        ).rename(columns={
+            "icd_code": "ICD_CODE",
+            "icd_version": "ICD_VERSION",
+            "long_title": "LONG_TITLE",
+        })
+        labs_raw = read_csv(
+            hosp_dir,
+            "labevents.csv",
+            usecols=["subject_id", "hadm_id", "itemid", "charttime", "valuenum", "valueuom"],
+        ).rename(columns={
+            "subject_id": "SUBJECT_ID",
+            "hadm_id": "HADM_ID",
+            "itemid": "ITEMID",
+            "charttime": "CHARTTIME",
+            "valuenum": "VALUENUM",
+            "valueuom": "VALUEUOM",
+        })
 
-    # ICD-9 lookup
+        note_frames = []
+        for fname, note_prefix in [("discharge.csv", "discharge"), ("radiology.csv", "radiology")]:
+            note_df = read_csv(
+                note_dir,
+                fname,
+                usecols=["subject_id", "hadm_id", "text"],
+            ).rename(columns={
+                "subject_id": "SUBJECT_ID",
+                "hadm_id": "HADM_ID",
+                "text": "TEXT",
+            })
+            note_df = note_df.dropna(subset=["HADM_ID", "TEXT"]).copy()
+            note_df["HADM_ID"] = note_df["HADM_ID"].astype(int)
+            note_df["TEXT"] = "[" + note_prefix + "] " + note_df["TEXT"].astype(str).str.strip()
+            note_frames.append(note_df)
+        notes_raw = pd.concat(note_frames, ignore_index=True) if note_frames else pd.DataFrame(
+            columns=["SUBJECT_ID", "HADM_ID", "TEXT"]
+        )
+    else:
+        print("Reading MIMIC-III CSVs...")
+        admissions = read_csv(
+            raw_dir,
+            "ADMISSIONS.csv",
+            usecols=["SUBJECT_ID", "HADM_ID", "ADMITTIME", "DISCHTIME", "ETHNICITY"],
+        )
+        patients = read_csv(
+            raw_dir,
+            "PATIENTS.csv",
+            usecols=["SUBJECT_ID", "GENDER", "DOB"],
+        )
+        diagnoses = read_csv(
+            raw_dir,
+            "DIAGNOSES_ICD.csv",
+            usecols=["SUBJECT_ID", "HADM_ID", "ICD9_CODE"],
+        )
+        d_icd = read_csv(
+            raw_dir,
+            "D_ICD_DIAGNOSES.csv",
+            usecols=["ICD9_CODE", "LONG_TITLE"],
+        )
+        labs_raw = read_csv(
+            raw_dir,
+            "LABEVENTS.csv",
+            usecols=["SUBJECT_ID", "HADM_ID", "ITEMID", "CHARTTIME", "VALUENUM", "VALUEUOM"],
+        )
+        notes_raw = read_csv(
+            raw_dir,
+            "NOTEEVENTS.csv",
+            usecols=["SUBJECT_ID", "HADM_ID", "CATEGORY", "TEXT"],
+        )
+
+        # Keep relevant note categories.
+        # P2 FIX: strip whitespace from CATEGORY before filtering — MIMIC-III
+        # stores "Physician " with a trailing space which is fragile across versions.
+        notes_raw["CATEGORY"] = notes_raw["CATEGORY"].str.strip()
+        keep_cats = ["Discharge summary", "Nursing", "Nursing/other",
+                     "Physician", "Radiology", "ECG"]
+        notes_raw = notes_raw[notes_raw["CATEGORY"].isin(keep_cats)].copy()
+        notes_raw = notes_raw[["SUBJECT_ID", "HADM_ID", "TEXT"]].dropna(subset=["HADM_ID", "TEXT"])
+        notes_raw["HADM_ID"] = notes_raw["HADM_ID"].astype(int)
+
+    # ICD lookup
     icd_lookup = {}
-    for _, r in d_icd.iterrows():
-        icd_lookup[str(r["ICD9_CODE"]).strip()] = str(
-            r.get("LONG_TITLE", r.get("SHORT_TITLE", r["ICD9_CODE"])))
+    if dataset_source == "mimiciv":
+        for _, r in d_icd.iterrows():
+            key = make_icd_key(r["ICD_CODE"], r["ICD_VERSION"])
+            icd_lookup[key] = str(r.get("LONG_TITLE", key))
+    else:
+        for _, r in d_icd.iterrows():
+            icd_lookup[str(r["ICD9_CODE"]).strip()] = str(
+                r.get("LONG_TITLE", r.get("SHORT_TITLE", r["ICD9_CODE"])))
 
     # Clean admissions
     admissions = admissions[["SUBJECT_ID", "HADM_ID", "ADMITTIME",
@@ -230,15 +362,28 @@ def main():
     admissions["ADMITTIME"] = pd.to_datetime(admissions["ADMITTIME"])
     admissions["DISCHTIME"] = pd.to_datetime(admissions["DISCHTIME"], errors="coerce")
 
-    patients = patients[["SUBJECT_ID", "GENDER", "DOB"]].copy()
-    patients["DOB"] = pd.to_datetime(patients["DOB"])
+    if dataset_source == "mimiciv":
+        patients = patients[["SUBJECT_ID", "GENDER", "ANCHOR_AGE", "ANCHOR_YEAR"]].copy()
+    else:
+        patients = patients[["SUBJECT_ID", "GENDER", "DOB"]].copy()
+        patients["DOB"] = pd.to_datetime(patients["DOB"])
 
     # Merge demographics
     merged = admissions.merge(patients, on="SUBJECT_ID", how="left")
 
     # Clean diagnoses
-    diagnoses = diagnoses[["SUBJECT_ID", "HADM_ID", "ICD9_CODE"]].dropna(subset=["ICD9_CODE"])
-    diagnoses["ICD9_CODE"] = diagnoses["ICD9_CODE"].astype(str).str.strip()
+    if dataset_source == "mimiciv":
+        diagnoses = diagnoses[["SUBJECT_ID", "HADM_ID", "ICD_CODE", "ICD_VERSION"]].dropna(
+            subset=["ICD_CODE"]
+        )
+        diagnoses["ICD9_CODE"] = (
+            diagnoses["ICD_VERSION"].fillna(0).astype(int).astype(str)
+            + ":"
+            + diagnoses["ICD_CODE"].astype(str).str.strip()
+        )
+    else:
+        diagnoses = diagnoses[["SUBJECT_ID", "HADM_ID", "ICD9_CODE"]].dropna(subset=["ICD9_CODE"])
+        diagnoses["ICD9_CODE"] = diagnoses["ICD9_CODE"].astype(str).str.strip()
 
     # Filter labs to our item set — keep CHARTTIME for intra-visit ordering
     lab_cols = ["SUBJECT_ID", "HADM_ID", "ITEMID", "CHARTTIME", "VALUENUM", "VALUEUOM"]
@@ -248,16 +393,6 @@ def main():
     labs_raw["HADM_ID"] = labs_raw["HADM_ID"].astype(int)
     if "CHARTTIME" in labs_raw.columns:
         labs_raw["CHARTTIME"] = pd.to_datetime(labs_raw["CHARTTIME"], errors="coerce")
-
-    # Keep relevant note categories.
-    # P2 FIX: strip whitespace from CATEGORY before filtering — MIMIC-III
-    # stores "Physician " with a trailing space which is fragile across versions.
-    notes_raw["CATEGORY"] = notes_raw["CATEGORY"].str.strip()
-    keep_cats = ["Discharge summary", "Nursing", "Nursing/other",
-                 "Physician", "Radiology", "ECG"]
-    notes_raw = notes_raw[notes_raw["CATEGORY"].isin(keep_cats)].copy()
-    notes_raw = notes_raw[["SUBJECT_ID", "HADM_ID", "TEXT"]].dropna(subset=["HADM_ID", "TEXT"])
-    notes_raw["HADM_ID"] = notes_raw["HADM_ID"].astype(int)
 
     # ------------------------------------------------------------------
     # 2. Group by patient → visits
@@ -271,13 +406,19 @@ def main():
     # P3-LOW FIX: sort by (admit_time, hadm_id) for determinism.
     print("Grouping by patient...")
 
-    # Vectorized age: years between DOB and ADMITTIME, capped at [0, 90].
-    # Rows with NaT DOB (some neonate / edge-case records) get age=0.
-    valid_dob = merged["DOB"].notna() & merged["ADMITTIME"].notna()
-    raw_age = (
-        (merged["ADMITTIME"] - merged["DOB"]).dt.days / 365.25
-    ).where(valid_dob, other=0).clip(0, 90).astype(int)
-    merged["AGE"] = raw_age
+    if dataset_source == "mimiciv":
+        admit_year = merged["ADMITTIME"].dt.year.fillna(0).astype(int)
+        anchor_age = merged["ANCHOR_AGE"].fillna(0)
+        anchor_year = merged["ANCHOR_YEAR"].fillna(admit_year)
+        merged["AGE"] = (anchor_age + (admit_year - anchor_year)).clip(0, 90).astype(int)
+    else:
+        # Vectorized age: years between DOB and ADMITTIME, capped at [0, 90].
+        # Rows with NaT DOB (some neonate / edge-case records) get age=0.
+        valid_dob = merged["DOB"].notna() & merged["ADMITTIME"].notna()
+        raw_age = (
+            (merged["ADMITTIME"] - merged["DOB"]).dt.days / 365.25
+        ).where(valid_dob, other=0).clip(0, 90).astype(int)
+        merged["AGE"] = raw_age
 
     merged["ETHNICITY_NORM"] = (
         merged["ETHNICITY"]
@@ -489,7 +630,6 @@ def main():
         json.dump(icd_vocab, f, indent=2)
     print(f"  ICD vocab: {len(icd_vocab)} codes (built from input_visits only)")
 
-    HEART_FAILURE_PREFIX = "428"
     final_records = []
     hf_pos = 0
 
@@ -500,8 +640,7 @@ def main():
         label_visit = visits[-1]
         input_visits = visits[:-1]
 
-        hf = int(any(c.startswith(HEART_FAILURE_PREFIX)
-                      for c in label_visit["icd9_codes"]))
+        hf = int(any(is_heart_failure_code(c) for c in label_visit["icd9_codes"]))
         hf_pos += hf
 
         final_records.append({
