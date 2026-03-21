@@ -86,11 +86,16 @@ retrieval:
 
 # ---- Rationale Generation ----
 rationale:
-  model: "gpt-3.5-turbo"
+  backend: "openai_compatible"      # "openai" or "openai_compatible"
+  model: "qwen3:latest"
+  base_url: "https://ollama-cig04.fdn.li/v1"
+  api_key_env: "OLLAMA_API_KEY"     # ignored when require_api_key=false and env var is absent
+  api_key: null                      # optional literal token; prefer env var when needed
+  require_api_key: false             # set true if your Ollama gateway enforces auth
   temperature: 0.3
   max_tokens: 2048
-  max_context: 16385            # GPT-3.5-turbo context window
-  rate_limit_rpm: 3500
+  max_context: 16385                 # keep conservative until the chosen model is benchmarked
+  rate_limit_rpm: 0                  # 0 disables artificial sleep; useful for local/Ollama backends
   # Explicit per-segment token limits — must fit within max_context - max_tokens
   # Rough breakdown: 600 (instruction) + 20 (demo) + ~300 (ICD/labs) + below = ~3920
   # Well within 16385 - 2048 = 14337 available input tokens

@@ -64,7 +64,6 @@ def infer_stroke_label(record: dict):
             elif is_isch_icd9(raw):
                 has_isch = True
         else:
-            # Fallback for unversioned codes
             if raw.startswith("I"):
                 if is_i64(raw):
                     has_i64 = True
@@ -98,6 +97,12 @@ def load_jsonl(path: Path):
     return records
 
 
+def split_by_label(records):
+    pos = [r for r in records if r.get("labels", {}).get("stroke", 0) == 1]
+    neg = [r for r in records if r.get("labels", {}).get("stroke", 0) == 0]
+    return pos, neg
+
+
 def stratified_sample(records, n, rng):
     if n <= 0 or not records:
         return []
@@ -106,9 +111,7 @@ def stratified_sample(records, n, rng):
         rng.shuffle(out)
         return out
 
-    pos = [r for r in records if r.get("labels", {}).get("stroke", 0) == 1]
-    neg = [r for r in records if r.get("labels", {}).get("stroke", 0) == 0]
-
+    pos, neg = split_by_label(records)
     if not pos or not neg:
         out = list(records)
         rng.shuffle(out)
@@ -133,6 +136,32 @@ def stratified_sample(records, n, rng):
     return sample
 
 
+def balanced_binary_sample(records, rng, negative_ratio=1.0):
+    pos, neg = split_by_label(records)
+    if not pos:
+        return []
+
+    n_neg = min(len(neg), int(round(len(pos) * negative_ratio)))
+    sampled = list(pos)
+    if n_neg > 0:
+        sampled.extend(rng.sample(neg, n_neg))
+    rng.shuffle(sampled)
+    return sampled
+
+
+def sample_records(records, split, args, rng):
+    if args.sampling_mode == "balanced_binary":
+        sampled = balanced_binary_sample(records, rng, negative_ratio=args.negative_ratio)
+    else:
+        size = {
+            "train": args.train_size,
+            "val": args.val_size,
+            "test": args.test_size,
+        }[split]
+        sampled = stratified_sample(records, size, rng)
+    return sampled
+
+
 def write_jsonl(path: Path, records):
     with path.open("w") as f:
         for rec in records:
@@ -142,13 +171,27 @@ def write_jsonl(path: Path, records):
 def summarize(records):
     n = len(records)
     pos = sum(r.get("labels", {}).get("stroke", 0) for r in records)
-    return {"n": n, "positives": pos, "positive_rate": round(pos / n, 4) if n else 0.0}
+    neg = n - pos
+    return {
+        "n": n,
+        "positives": pos,
+        "negatives": neg,
+        "positive_rate": round(pos / n, 4) if n else 0.0,
+    }
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Create a small CARER subset for binary stroke pilot")
+    ap = argparse.ArgumentParser(description="Create a CARER subset for binary stroke experiments")
     ap.add_argument("--config", default="config.yaml")
     ap.add_argument("--subset_output", default="data/carer_mimiciv_stroke_subset")
+    ap.add_argument(
+        "--sampling_mode",
+        choices=["stratified_size", "balanced_binary"],
+        default="stratified_size",
+        help="stratified_size: sample the requested split sizes; balanced_binary: keep all positives and sample negatives by ratio",
+    )
+    ap.add_argument("--negative_ratio", type=float, default=1.0,
+                    help="Only used when sampling_mode=balanced_binary. negative_count = round(positive_count * negative_ratio)")
     ap.add_argument("--train_size", type=int, default=512)
     ap.add_argument("--val_size", type=int, default=128)
     ap.add_argument("--test_size", type=int, default=128)
@@ -163,21 +206,19 @@ def main():
     subset_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(args.seed)
 
-    split_specs = {
-        "train": args.train_size,
-        "val": args.val_size,
-        "test": args.test_size,
-    }
-
     combined_plain = []
     combined_docs = []
     split_ids = {}
-    summary = {}
+    summary = {
+        "sampling_mode": args.sampling_mode,
+        "negative_ratio": args.negative_ratio if args.sampling_mode == "balanced_binary" else None,
+    }
 
-    for split, size in split_specs.items():
+    for split in ["train", "val", "test"]:
         src = source_dir / f"{split}_with_docs.jsonl"
         records = load_jsonl(src)
-        sampled = stratified_sample(records, size, rng)
+        source_summary = summarize(records)
+        sampled = sample_records(records, split, args, rng)
         for rec in sampled:
             rec["subset_split"] = split
         write_jsonl(subset_dir / f"{split}.jsonl", sampled)
@@ -185,7 +226,10 @@ def main():
         combined_plain.extend(sampled)
         combined_docs.extend(sampled)
         split_ids[split] = [rec["patient_id"] for rec in sampled]
-        summary[split] = summarize(sampled)
+        summary[split] = {
+            "source": source_summary,
+            "sampled": summarize(sampled),
+        }
 
     write_jsonl(subset_dir / "patients.jsonl", combined_plain)
     write_jsonl(subset_dir / "patients_with_docs.jsonl", combined_docs)
@@ -201,15 +245,23 @@ def main():
 
     subset_cfg = json.loads(json.dumps(cfg))
     subset_cfg["paths"]["output"] = str(subset_dir)
-    subset_cfg["paths"]["checkpoints"] = "checkpoints/carer_mimiciv_stroke_subset"
+    subset_cfg["paths"]["checkpoints"] = f"checkpoints/{subset_dir.name}"
     subset_cfg["training"]["task"] = "stroke"
     with (subset_dir / "config_stroke_subset.yaml").open("w") as f:
         yaml.safe_dump(subset_cfg, f, sort_keys=False)
 
     print(f"Subset written to {subset_dir}")
+    print(f"Sampling mode: {args.sampling_mode}")
+    if args.sampling_mode == "balanced_binary":
+        print(f"Negative ratio: {args.negative_ratio}")
     for split in ["train", "val", "test"]:
-        s = summary[split]
-        print(f"  {split}: n={s['n']} positives={s['positives']} pos_rate={s['positive_rate']}")
+        src_s = summary[split]["source"]
+        out_s = summary[split]["sampled"]
+        print(
+            f"  {split}: source_n={src_s['n']} source_pos={src_s['positives']} source_neg={src_s['negatives']}"
+            f" -> sampled_n={out_s['n']} sampled_pos={out_s['positives']} sampled_neg={out_s['negatives']}"
+            f" pos_rate={out_s['positive_rate']}"
+        )
     print(f"Config: {subset_dir / 'config_stroke_subset.yaml'}")
 
 

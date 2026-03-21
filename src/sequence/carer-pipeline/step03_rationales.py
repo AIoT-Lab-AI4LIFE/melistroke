@@ -1,8 +1,9 @@
 """
-Step 03 — Generate Clinical Rationales with GPT-3.5
+Step 03 — Generate Clinical Rationales with an OpenAI-compatible chat model
 
 Builds Chain-of-Thought prompts from patient data + retrieved docs,
-then calls GPT-3.5-turbo to generate clinical reasoning per patient.
+then calls a configurable OpenAI-compatible backend to generate
+clinical reasoning per patient.
 
 Input:  <o>/patients_with_docs.jsonl  (from step02)
 Output: <o>/rationales.jsonl          (patient_id → rationale text)
@@ -13,7 +14,7 @@ Prompt structure (from CARER paper Figure 8, Section 3.3):
   RETRIEVED DOCS = appended AFTER all visits (Figure 9)
   R = GPT(INSTRUCTION, PATIENT_INPUT, RETRIEVED_DOCS)
 
-Context management for GPT-3.5-turbo (16,385 token context):
+Context management for the selected model:
   - max_tokens (output) = 2048 -> leaves ~14K for input
   - Truncation priority: notes first, then docs, then lab values
 """
@@ -64,12 +65,8 @@ def load_env_vars() -> None:
     except ImportError:
         pass
 
-    if "OPENAI_API_KEY" in os.environ:
-        return
-
     for path in search_paths:
-        if _load_env_file(path) and "OPENAI_API_KEY" in os.environ:
-            return
+        _load_env_file(path)
 
 
 load_env_vars()
@@ -282,7 +279,9 @@ def format_breakdown(breakdown: dict) -> str:
 # ======================================================================
 
 def main():
-    parser = argparse.ArgumentParser(description="Generate rationales with GPT-3.5")
+    parser = argparse.ArgumentParser(
+        description="Generate rationales with an OpenAI-compatible chat model"
+    )
     parser.add_argument("--config",    default="config.yaml")
     parser.add_argument("--resume",    action="store_true",
                         help="Resume from existing rationales file")
@@ -350,33 +349,65 @@ def main():
         print(f"\n  Patients     : {len(patients)}")
         print(f"  Avg tokens   : {avg}")
         print(f"  Truncated    : {truncated_count}")
-        est_cost_input  = total_tokens_all * 0.50 / 1_000_000
-        est_cost_output = len(patients) * max_output * 1.50 / 1_000_000
-        print(f"  Est. cost    : ${est_cost_input + est_cost_output:.2f} "
-              f"(input ${est_cost_input:.2f} + output ${est_cost_output:.2f})")
+        backend = rat_cfg.get("backend", "openai")
+        if backend == "openai":
+            est_cost_input  = total_tokens_all * 0.50 / 1_000_000
+            est_cost_output = len(patients) * max_output * 1.50 / 1_000_000
+            print(f"  Est. cost    : ${est_cost_input + est_cost_output:.2f} "
+                  f"(input ${est_cost_input:.2f} + output ${est_cost_output:.2f})")
+        else:
+            print("  Est. cost    : local/OpenAI-compatible backend configured; "
+                  "token billing estimate skipped")
         print(f"\n  Prompts saved → {prompts_path}")
         return
 
     # ── Live run ───────────────────────────────────────────────────────────────
-    api_key = os.environ.get("OPENAI_API_KEY")
-    if not api_key:
-        print("ERROR: Set OPENAI_API_KEY in environment or .env file")
+    backend = rat_cfg.get("backend", "openai")
+    base_url = rat_cfg.get("base_url")
+    api_key_env = rat_cfg.get("api_key_env", "OPENAI_API_KEY")
+    api_key = rat_cfg.get("api_key") or os.environ.get(api_key_env)
+    require_api_key = rat_cfg.get("require_api_key", backend == "openai")
+
+    if require_api_key and not api_key:
+        print(f"ERROR: Set {api_key_env} in environment or .env file")
         return
 
     from openai import OpenAI
     import openai as _openai
-    client = OpenAI(api_key=api_key)
+    client_kwargs = {
+        "api_key": api_key or "ollama",
+    }
+    if base_url:
+        client_kwargs["base_url"] = base_url
+    client = OpenAI(**client_kwargs)
+    print(f"Backend: {backend} | model={model_name}"
+          + (f" | base_url={base_url}" if base_url else ""))
 
     output_path  = os.path.join(out_dir, "rationales.jsonl")
     prompts_path = os.path.join(out_dir, "prompts.jsonl")
     completed = set()
     if args.resume and os.path.exists(output_path):
+        skipped_bad_lines = 0
         with open(output_path) as f:
-            for line in f:
-                completed.add(json.loads(line)["patient_id"])
-        print(f"Resuming: {len(completed)} already done")
+            for line_no, line in enumerate(f, start=1):
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except json.JSONDecodeError:
+                    skipped_bad_lines += 1
+                    continue
+                pid = rec.get("patient_id")
+                if pid is not None:
+                    completed.add(pid)
+        msg = f"Resuming: {len(completed)} already done"
+        if skipped_bad_lines:
+            msg += f" | skipped {skipped_bad_lines} malformed line(s) in existing rationale file"
+        print(msg)
 
-    delay   = 60.0 / rat_cfg.get("rate_limit_rpm", 3500)
+    rpm = rat_cfg.get("rate_limit_rpm", 3500)
+    delay = 0.0 if not rpm or rpm <= 0 else 60.0 / rpm
     mode    = "a" if args.resume else "w"
     success = errors = 0
 
@@ -411,9 +442,13 @@ def main():
                     max_tokens=max_output,
                 )
                 rationale = resp.choices[0].message.content
-                actual_in  = resp.usage.prompt_tokens
-                actual_out = resp.usage.completion_tokens
-                tqdm.write(f"         actual tokens: in={actual_in} out={actual_out}")
+                usage = getattr(resp, "usage", None)
+                actual_in  = getattr(usage, "prompt_tokens", None)
+                actual_out = getattr(usage, "completion_tokens", None)
+                if actual_in is not None and actual_out is not None:
+                    tqdm.write(f"         actual tokens: in={actual_in} out={actual_out}")
+                else:
+                    tqdm.write("         actual tokens: unavailable from backend")
 
                 fout.write(json.dumps({
                     "patient_id":    pid,
@@ -451,8 +486,8 @@ def main():
                     fout.write(json.dumps({
                         "patient_id": pid,
                         "rationale":  resp.choices[0].message.content,
-                        "tokens_in":  resp.usage.prompt_tokens,
-                        "tokens_out": resp.usage.completion_tokens,
+                        "tokens_in":  getattr(getattr(resp, "usage", None), "prompt_tokens", None),
+                        "tokens_out": getattr(getattr(resp, "usage", None), "completion_tokens", None),
                         "retried":    True,
                     }) + "\n")
                     fout.flush()
@@ -465,7 +500,8 @@ def main():
                 errors += 1
                 tqdm.write(f"  ✗ Error pid={pid}: {str(e)[:120]}")
 
-            time.sleep(delay)
+            if delay > 0:
+                time.sleep(delay)
 
     print(f"\nDone — success={success}  errors={errors}")
     print(f"Rationales → {output_path}")
