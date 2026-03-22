@@ -75,6 +75,15 @@ Tool này hỗ trợ đúng 4 biến thể:
 3. `full_admission` (không cắt 24h).
 4. `full_admission + drop_no_history`.
 
+Mặc định mới của tool được chỉnh theo đúng bài toán stroke sequence:
+1. Target label lấy trực tiếp từ `data/stroke_multimodal_golden.csv` (`stroke_label` curated), không còn mặc định suy từ toàn bộ admissions.
+2. History vẫn lấy toàn bộ admissions trước đó của cùng subject làm context chuỗi.
+3. Cohort mặc định là `all_golden_subjects` (`--target_stroke_only 0`).
+4. Lab panel mặc định là `stroke_core` (`--lab_profile stroke_core`).
+5. Numeric sparse features có thêm cờ missingness (`--add_missing_indicators 1`).
+
+Nếu muốn bám cấu hình stroke-oriented khuyến nghị, chỉ cần giữ nguyên các default trên khi chạy lệnh bên dưới.
+
 ### Chạy 1 biến thể cụ thể
 
 1) Biến thể 1: `early24`
@@ -82,7 +91,7 @@ Tool này hỗ trợ đúng 4 biến thể:
 python tools/build_sequence_data.py \
   --time_window_mode early24 \
   --drop_no_history 0 \
-  --mimic_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/mimic-iv \
+  --mimic_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimiciv/3.1 \
   --note_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimic-iv-note/2.2 \
   --golden_file data/stroke_multimodal_golden.csv
 ```
@@ -92,7 +101,7 @@ python tools/build_sequence_data.py \
 python tools/build_sequence_data.py \
   --time_window_mode early24 \
   --drop_no_history 1 \
-  --mimic_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/mimic-iv \
+  --mimic_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimiciv/3.1 \
   --note_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimic-iv-note/2.2 \
   --golden_file data/stroke_multimodal_golden.csv
 ```
@@ -102,7 +111,7 @@ python tools/build_sequence_data.py \
 python tools/build_sequence_data.py \
   --time_window_mode full_admission \
   --drop_no_history 0 \
-  --mimic_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/mimic-iv \
+  --mimic_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimiciv/3.1 \
   --note_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimic-iv-note/2.2 \
   --golden_file data/stroke_multimodal_golden.csv
 ```
@@ -112,7 +121,7 @@ python tools/build_sequence_data.py \
 python tools/build_sequence_data.py \
   --time_window_mode full_admission \
   --drop_no_history 1 \
-  --mimic_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/mimic-iv \
+  --mimic_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimiciv/3.1 \
   --note_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimic-iv-note/2.2 \
   --golden_file data/stroke_multimodal_golden.csv
 ```
@@ -122,7 +131,7 @@ python tools/build_sequence_data.py \
 ```bash
 python tools/build_sequence_data.py \
   --build_all_variants 1 \
-  --mimic_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/mimic-iv \
+  --mimic_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimiciv/3.1 \
   --note_root /mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimic-iv-note/2.2 \
   --golden_file data/stroke_multimodal_golden.csv
 ```

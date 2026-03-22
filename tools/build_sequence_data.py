@@ -19,7 +19,7 @@ except Exception:  # pragma: no cover - fallback for minimal envs
 # ==========================================
 # Defaults
 # ==========================================
-DEFAULT_MIMIC_ROOT = Path("/mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/mimic-iv")
+DEFAULT_MIMIC_ROOT = Path("/mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimiciv/3.1")
 DEFAULT_NOTE_ROOT = Path(
     "/mnt/disk1/aiotlab/hieupc/Stroke_prediction/dataset/physionet.org/files/mimic-iv-note/2.2"
 )
@@ -43,13 +43,37 @@ VITAL_ITEMIDS = {
     223901: "GCS_Motor",
 }
 
-LAB_ITEMS_SEARCH = {
-    "Glucose": ["glucose"],
-    "INR": ["inr"],
-    "PT": ["pt"],
-    "Hemoglobin": ["hemoglobin"],
-    "Platelet": ["platelet"],
-    "Troponin": ["troponin"],
+LAB_PROFILES = {
+    "legacy_basic": {
+        "Glucose": ["glucose", "glucose, whole blood"],
+        "INR": ["inr(pt)"],
+        "PT": ["pt"],
+        "Hemoglobin": ["hemoglobin"],
+        "Platelet": ["platelet count"],
+        "Troponin": ["troponin i", "troponin t"],
+    },
+    "stroke_core": {
+        "Glucose": ["glucose", "glucose, whole blood"],
+        "Hemoglobin": ["hemoglobin"],
+        "Hematocrit": ["hematocrit"],
+        "Platelet": ["platelet count"],
+        "WBC": ["wbc count", "white blood cells"],
+        "INR": ["inr(pt)"],
+        "PT": ["pt"],
+        "PTT": ["ptt"],
+        "Creatinine": ["creatinine", "creatinine, whole blood"],
+        "BUN": ["urea nitrogen"],
+        "Sodium": ["sodium", "sodium, whole blood"],
+        "Potassium": ["potassium", "potassium, whole blood"],
+        "Chloride": ["chloride", "chloride, whole blood"],
+        "Bicarbonate": ["bicarbonate", "calculated bicarbonate, whole blood", "total co2", "wb tco2"],
+        "Calcium": ["calcium, total", "total calcium", "free calcium"],
+        "Magnesium": ["magnesium"],
+        "Phosphate": ["phosphate"],
+        "AnionGap": ["anion gap"],
+        "Lactate": ["lactate"],
+        "Troponin": ["troponin i", "troponin t"],
+    },
 }
 
 
@@ -84,6 +108,14 @@ def normalize_note_text(text: str) -> str:
     if pd.isna(text):
         return ""
     out = str(text).replace("\x00", " ").strip()
+    out = re.sub(r"\s+", " ", out)
+    return out
+
+
+def normalize_lab_label(text: str) -> str:
+    if pd.isna(text):
+        return ""
+    out = str(text).strip().lower()
     out = re.sub(r"\s+", " ", out)
     return out
 
@@ -246,18 +278,30 @@ def build_icd_matrix(icd_series, vocab):
     return mat
 
 
-def get_lab_itemids(mimic_root: Path) -> dict[int, str]:
+def get_lab_itemids(mimic_root: Path, lab_profile: str) -> dict[int, str]:
+    if lab_profile not in LAB_PROFILES:
+        raise ValueError(
+            f"Unknown lab_profile='{lab_profile}'. Available: {sorted(LAB_PROFILES.keys())}"
+        )
+
     d_lab_path = get_db_path(mimic_root, "hosp", "d_labitems")
     print(f"   -> Reading lab dictionary from: {d_lab_path}")
-    d_lab = pd.read_csv(d_lab_path)
+    d_lab = pd.read_csv(d_lab_path, usecols=["itemid", "label", "fluid"])
+    d_lab = d_lab[d_lab["fluid"].str.contains("Blood", case=False, na=False)].copy()
+    d_lab["label_norm"] = d_lab["label"].map(normalize_lab_label)
 
     item_map = {}
-    for key, search_terms in LAB_ITEMS_SEARCH.items():
-        mask = d_lab["label"].str.contains("|".join(search_terms), case=False, na=False)
-        mask = mask & d_lab["fluid"].str.contains("Blood", case=False, na=False)
-        ids = d_lab[mask]["itemid"].unique().tolist()
+    matched_counts = {}
+    for key, exact_labels in LAB_PROFILES[lab_profile].items():
+        label_set = {normalize_lab_label(x) for x in exact_labels}
+        ids = d_lab.loc[d_lab["label_norm"].isin(label_set), "itemid"].unique().tolist()
+        matched_counts[key] = len(ids)
         for i in ids:
-            item_map[i] = key
+            item_map[int(i)] = key
+
+    print(f"   -> Lab profile: {lab_profile}")
+    for key, cnt in matched_counts.items():
+        print(f"      {key}: {cnt} itemids")
     return item_map
 
 
@@ -282,29 +326,65 @@ def load_legacy_notes(legacy_note_file: Path, target_hadm_ids: set[int]) -> pd.D
 # Visit-level extraction
 # ==========================================
 def load_target_admission_history(
-    mimic_root: Path, golden_file: Path, target_stroke_only: bool
-) -> tuple[pd.DataFrame, set[int]]:
+    mimic_root: Path,
+    golden_file: Path,
+    target_stroke_only: bool,
+) -> tuple[pd.DataFrame, set[int], pd.DataFrame]:
     print("🔹 Loading Golden Data...")
-    df_golden = pd.read_csv(golden_file)
+    df_golden = pd.read_csv(golden_file, usecols=["subject_id", "hadm_id", "stroke_label"])
+    df_golden["subject_id"] = pd.to_numeric(df_golden["subject_id"], errors="coerce")
+    df_golden["hadm_id"] = pd.to_numeric(df_golden["hadm_id"], errors="coerce")
+    df_golden["stroke_label"] = pd.to_numeric(df_golden["stroke_label"], errors="coerce")
+    df_golden = df_golden.dropna(subset=["subject_id", "hadm_id", "stroke_label"]).copy()
+    df_golden["subject_id"] = df_golden["subject_id"].astype(np.int64)
+    df_golden["hadm_id"] = df_golden["hadm_id"].astype(np.int64)
+    df_golden["stroke_label"] = df_golden["stroke_label"].astype(np.int64)
+
     if target_stroke_only:
         target_subjects = df_golden[df_golden["stroke_label"].isin([1, 2])]["subject_id"].unique()
-        print(f"   Target mode: stroke_only | subjects={len(target_subjects)}")
+        print(f"   Cohort mode: stroke_subjects_only | subjects={len(target_subjects)}")
     else:
         target_subjects = df_golden["subject_id"].unique()
-        print(f"   Target mode: all_subjects | subjects={len(target_subjects)}")
+        print(f"   Cohort mode: all_golden_subjects | subjects={len(target_subjects)}")
+
+    golden_targets = (
+        df_golden[df_golden["subject_id"].isin(target_subjects)][["hadm_id", "stroke_label"]]
+        .drop_duplicates(subset=["hadm_id"])
+        .copy()
+    )
+    print(
+        "   Golden target admissions: "
+        f"{len(golden_targets)} | label dist={golden_targets['stroke_label'].value_counts().sort_index().to_dict()}"
+    )
 
     print("\n🔹 Retrieving Full Admission History...")
     adm_path = get_db_path(mimic_root, "hosp", "admissions")
     print(f"   -> Reading: {adm_path}")
-    df_adm = pd.read_csv(adm_path, usecols=["subject_id", "hadm_id", "admittime", "dischtime", "race"])
-    df_adm["admittime"] = pd.to_datetime(df_adm["admittime"], errors="coerce")
-    df_adm["dischtime"] = pd.to_datetime(df_adm["dischtime"], errors="coerce")
+    adm_cols = [
+        "subject_id",
+        "hadm_id",
+        "admittime",
+        "dischtime",
+        "admission_type",
+        "admission_location",
+        "discharge_location",
+        "insurance",
+        "language",
+        "marital_status",
+        "race",
+        "edregtime",
+        "edouttime",
+        "hospital_expire_flag",
+    ]
+    df_adm = pd.read_csv(adm_path, usecols=adm_cols)
+    for col in ["admittime", "dischtime", "edregtime", "edouttime"]:
+        df_adm[col] = pd.to_datetime(df_adm[col], errors="coerce")
 
     df_history = df_adm[df_adm["subject_id"].isin(target_subjects)].copy()
-    df_history.sort_values(["subject_id", "admittime"], inplace=True)
+    df_history.sort_values(["subject_id", "admittime", "hadm_id"], inplace=True)
     target_hadm_ids = set(df_history["hadm_id"].astype(np.int64).tolist())
     print(f"   Total Admissions (History + Current): {len(df_history)}")
-    return df_history, target_hadm_ids
+    return df_history, target_hadm_ids, golden_targets
 
 
 def extract_vitals_early24(mimic_root: Path, target_hadm_ids: set[int]) -> pd.DataFrame:
@@ -428,10 +508,13 @@ def extract_vitals_full_admission(
 
 
 def extract_labs_early24(
-    mimic_root: Path, target_hadm_ids: set[int], adm_time_map: pd.DataFrame
+    mimic_root: Path,
+    target_hadm_ids: set[int],
+    adm_time_map: pd.DataFrame,
+    lab_profile: str,
 ) -> pd.DataFrame:
     print("\n🔹 Extracting Labs (window: [-6h, +24h])...")
-    lab_item_map = get_lab_itemids(mimic_root)
+    lab_item_map = get_lab_itemids(mimic_root, lab_profile=lab_profile)
     lab_path = get_db_path(mimic_root, "hosp", "labevents")
     print(f"   -> Reading: {lab_path}")
 
@@ -483,9 +566,10 @@ def extract_labs_full_admission(
     target_hadm_ids: set[int],
     hadm_window: pd.DataFrame,
     enforce_admission_window: bool,
+    lab_profile: str,
 ) -> pd.DataFrame:
     print("\n🔹 Extracting Labs (full admission)...")
-    lab_item_map = get_lab_itemids(mimic_root)
+    lab_item_map = get_lab_itemids(mimic_root, lab_profile=lab_profile)
     lab_path = get_db_path(mimic_root, "hosp", "labevents")
     print(f"   -> Reading: {lab_path}")
 
@@ -661,6 +745,7 @@ def merge_and_finalize_visit_dataset(
     df_vitals_agg: pd.DataFrame,
     df_labs_agg: pd.DataFrame,
     df_notes: pd.DataFrame,
+    golden_targets: pd.DataFrame,
     output_file: Path,
 ):
     print("\n🔹 Merging all features...")
@@ -675,6 +760,11 @@ def merge_and_finalize_visit_dataset(
     else:
         df_final["note_text"] = np.nan
 
+    if not golden_targets.empty:
+        df_final = df_final.merge(golden_targets[["hadm_id", "stroke_label"]], on="hadm_id", how="left")
+    else:
+        df_final["stroke_label"] = np.nan
+
     print("   Adding demographics...")
     pat_path = get_db_path(mimic_root, "hosp", "patients")
     df_pat = pd.read_csv(pat_path, usecols=["subject_id", "gender", "anchor_age", "anchor_year"])
@@ -683,6 +773,17 @@ def merge_and_finalize_visit_dataset(
         df_final["admittime"].dt.year - df_final["anchor_year"]
     )
     df_final.drop(columns=["anchor_age", "anchor_year"], inplace=True)
+
+    print("   Deriving admission-level features...")
+    df_final["los_days"] = (
+        (df_final["dischtime"] - df_final["admittime"]).dt.total_seconds().div(86400)
+    )
+    df_final["ed_los_hours"] = (
+        (df_final["edouttime"] - df_final["edregtime"]).dt.total_seconds().div(3600)
+    )
+    df_final["hospital_expire_flag"] = pd.to_numeric(
+        df_final.get("hospital_expire_flag"), errors="coerce"
+    )
 
     print("   Coalescing blood pressure...")
     for m in ["min", "max", "mean"]:
@@ -702,26 +803,35 @@ def merge_and_finalize_visit_dataset(
 
     print(f"\n💾 Saving visit-level dataset to: {output_file}")
     output_file.parent.mkdir(parents=True, exist_ok=True)
-    df_final.sort_values(["subject_id", "admittime"], inplace=True)
+    df_final.sort_values(["subject_id", "admittime", "hadm_id"], inplace=True)
 
     cols = [
         "subject_id",
         "hadm_id",
         "admittime",
+        "stroke_label",
         "icd_codes",
         "age",
         "gender",
         "race",
         "note_text",
     ]
-    feature_cols = [c for c in df_final.columns if c not in cols and c not in ["dischtime"]]
+    feature_cols = [
+        c
+        for c in df_final.columns
+        if c not in cols and c not in ["dischtime", "edregtime", "edouttime"]
+    ]
     feature_cols = [c for c in feature_cols if not c.startswith(("ABP_", "NIBP_"))]
     final_cols = cols + sorted(feature_cols)
     final_cols = [c for c in final_cols if c in df_final.columns]
 
     df_final = df_final[final_cols]
     df_final.to_csv(output_file, index=False)
-    print(f"✅ Visit dataset saved: {len(df_final)} visits | {df_final['subject_id'].nunique()} patients")
+    label_counts = df_final["stroke_label"].value_counts(dropna=False).sort_index().to_dict()
+    print(
+        f"✅ Visit dataset saved: {len(df_final)} visits | {df_final['subject_id'].nunique()} patients | "
+        f"golden-labeled targets={df_final['stroke_label'].notna().sum()} | label dist={label_counts}"
+    )
 
 
 def build_visit_level_dataset(
@@ -733,6 +843,7 @@ def build_visit_level_dataset(
     output_file: Path,
     time_window_mode: str,
     target_stroke_only: bool,
+    lab_profile: str,
     note_hours: int,
     cap_note_by_dischtime: bool,
     include_radiology_notes: bool,
@@ -743,7 +854,7 @@ def build_visit_level_dataset(
     note_chunksize: int,
     disable_note_extraction: bool,
 ):
-    df_history, target_hadm_ids = load_target_admission_history(
+    df_history, target_hadm_ids, golden_targets = load_target_admission_history(
         mimic_root=mimic_root,
         golden_file=golden_file,
         target_stroke_only=target_stroke_only,
@@ -753,7 +864,10 @@ def build_visit_level_dataset(
         df_vitals_agg = extract_vitals_early24(mimic_root=mimic_root, target_hadm_ids=target_hadm_ids)
         adm_time_map = df_history[["hadm_id", "admittime"]]
         df_labs_agg = extract_labs_early24(
-            mimic_root=mimic_root, target_hadm_ids=target_hadm_ids, adm_time_map=adm_time_map
+            mimic_root=mimic_root,
+            target_hadm_ids=target_hadm_ids,
+            adm_time_map=adm_time_map,
+            lab_profile=lab_profile,
         )
 
         print("\n🔹 Extracting notes (early window)...")
@@ -775,6 +889,7 @@ def build_visit_level_dataset(
             target_hadm_ids=target_hadm_ids,
             hadm_window=df_history[["hadm_id", "admittime", "dischtime"]],
             enforce_admission_window=enforce_admission_window,
+            lab_profile=lab_profile,
         )
 
         print("\n🔹 Extracting notes (full-admission)...")
@@ -814,6 +929,7 @@ def build_visit_level_dataset(
         df_vitals_agg=df_vitals_agg,
         df_labs_agg=df_labs_agg,
         df_notes=df_notes,
+        golden_targets=golden_targets,
         output_file=output_file,
     )
     gc.collect()
@@ -831,6 +947,7 @@ def build_sequence_dataset(
     top_k_icd: int,
     min_total_visits: int,
     drop_no_history: int,
+    add_missing_indicators: int,
     filtered_csv_out: Path | None,
     variant_name: str,
     time_window_mode: str,
@@ -841,18 +958,26 @@ def build_sequence_dataset(
     df = pd.read_csv(input_csv)
     df["admittime"] = pd.to_datetime(df["admittime"], errors="coerce")
     df = canonicalize_note_column(df)
+
+    label_source = "golden"
     if "stroke_label" in df.columns:
-        df = df.drop(columns=["stroke_label"])
+        df["stroke_label"] = pd.to_numeric(df["stroke_label"], errors="coerce")
+        df["is_target"] = df["stroke_label"].notna().astype(int)
+    else:
+        df["is_target"] = 0
 
-    diag_path = get_db_path(mimic_root, "hosp", "diagnoses_icd")
-    print(f"🔹 Reading diagnoses from: {diag_path}")
-    labels_df = build_labels_from_diagnoses(diag_path, df["hadm_id"].unique())
-    df = df.merge(labels_df, on="hadm_id", how="left")
-
-    before_drop = len(df)
-    df = df[~df["stroke_label"].isna()].copy()
-    df["stroke_label"] = df["stroke_label"].astype(int)
-    print(f"   Dropped {before_drop - len(df)} visits with I64-only labels.")
+    if int(df["is_target"].sum()) == 0:
+        label_source = "icd_derived"
+        diag_path = get_db_path(mimic_root, "hosp", "diagnoses_icd")
+        print(f"🔹 Reading diagnoses from: {diag_path}")
+        labels_df = build_labels_from_diagnoses(diag_path, df["hadm_id"].unique())
+        df = df.drop(columns=["stroke_label"], errors="ignore")
+        df = df.merge(labels_df, on="hadm_id", how="left")
+        df["stroke_label"] = pd.to_numeric(df["stroke_label"], errors="coerce")
+        df["is_target"] = df["stroke_label"].notna().astype(int)
+        print(f"   ICD-derived labeled visits: {int(df['is_target'].sum())}")
+    else:
+        print(f"🔹 Using golden targets from visit CSV: {int(df['is_target'].sum())} labeled target visits")
 
     if int(min_total_visits) > 1:
         visit_counts = df.groupby("subject_id").size()
@@ -866,19 +991,19 @@ def build_sequence_dataset(
             f"visits {before_filter} -> {len(df)}"
         )
 
-    # Prepare preview target mask with temporal ordering.
     df.sort_values(["subject_id", "admittime", "hadm_id"], inplace=True)
     df["_prev_tmp"] = df.groupby("subject_id").cumcount()
     drop_no_history_flag = int(drop_no_history) == 1
+    target_mask_preview = df["is_target"].to_numpy().astype(bool)
     if drop_no_history_flag:
-        keep_target_mask_preview = df["_prev_tmp"] > 0
+        keep_target_mask_preview = target_mask_preview & (df["_prev_tmp"].to_numpy() > 0)
         print(
             "🔹 Enabled trajectory-only targets (prev_visits > 0): "
-            f"target visits {len(df)} -> {int(keep_target_mask_preview.sum())} "
+            f"target visits {int(target_mask_preview.sum())} -> {int(keep_target_mask_preview.sum())} "
             "(history context still built from full visits)"
         )
     else:
-        keep_target_mask_preview = np.ones(len(df), dtype=bool)
+        keep_target_mask_preview = target_mask_preview
     df.drop(columns=["_prev_tmp"], inplace=True)
 
     if filtered_csv_out is not None:
@@ -889,8 +1014,7 @@ def build_sequence_dataset(
         )
         print(f"✅ Saved target-level filtered CSV: {filtered_csv_out}")
 
-    # Build sequence tensors.
-    df.sort_values(["subject_id", "admittime"], inplace=True)
+    df.sort_values(["subject_id", "admittime", "hadm_id"], inplace=True)
     df.reset_index(drop=True, inplace=True)
     df["idx"] = np.arange(len(df))
     df["delta_days"] = (
@@ -915,6 +1039,7 @@ def build_sequence_dataset(
         "clinical_text",
         "rad_text",
         "stroke_label",
+        "is_target",
         "idx",
         "gender",
         "race",
@@ -925,12 +1050,47 @@ def build_sequence_dataset(
     num_cols = [
         c for c in df.columns if c not in exclude_cols and pd.api.types.is_numeric_dtype(df[c])
     ]
-    df_num = df[num_cols].fillna(0)
+    dyn_cat_cols = [
+        c
+        for c in df.columns
+        if c not in exclude_cols and not pd.api.types.is_numeric_dtype(df[c])
+    ]
+
+    df_num_raw = df[num_cols].copy()
+    missing_feature_names = []
+    if int(add_missing_indicators) == 1 and num_cols:
+        miss_cols = [c for c in num_cols if df_num_raw[c].isna().any()]
+        if miss_cols:
+            df_missing = df_num_raw[miss_cols].isna().astype(np.float32)
+            df_missing.columns = [f"{c}__missing" for c in miss_cols]
+            missing_feature_names = list(df_missing.columns)
+        else:
+            df_missing = pd.DataFrame(index=df.index)
+    else:
+        df_missing = pd.DataFrame(index=df.index)
+    df_num = df_num_raw.fillna(0)
+
+    if dyn_cat_cols:
+        df_dyn_cat = pd.get_dummies(df[dyn_cat_cols].fillna("UNKNOWN").astype(str), prefix=dyn_cat_cols)
+        dyn_cat_feature_names = list(df_dyn_cat.columns)
+    else:
+        df_dyn_cat = pd.DataFrame(index=df.index)
+        dyn_cat_feature_names = []
 
     icd_vocab = build_icd_vocab(df["icd_codes"], int(top_k_icd))
     X_icd = build_icd_matrix(df["icd_codes"], icd_vocab)
-    X_dyn = np.concatenate([df_num.to_numpy(np.float32), X_icd], axis=1)
-    dyn_feature_names = num_cols + [f"ICD_{k}" for k in icd_vocab.keys()]
+
+    x_dyn_parts = [df_num.to_numpy(np.float32)]
+    dyn_feature_names = list(num_cols)
+    if dyn_cat_feature_names:
+        x_dyn_parts.append(df_dyn_cat.to_numpy(np.float32))
+        dyn_feature_names.extend(dyn_cat_feature_names)
+    if missing_feature_names:
+        x_dyn_parts.append(df_missing.to_numpy(np.float32))
+        dyn_feature_names.extend(missing_feature_names)
+    x_dyn_parts.append(X_icd)
+    dyn_feature_names.extend([f"ICD_{k}" for k in icd_vocab.keys()])
+    X_dyn = np.concatenate(x_dyn_parts, axis=1)
 
     max_len = int(max_len)
     X_seq = np.zeros((len(df), max_len, X_dyn.shape[1]), dtype=np.float32)
@@ -951,20 +1111,22 @@ def build_sequence_dataset(
             X_seq[cur_idx, :L, :] = seq
             lengths[cur_idx] = L
 
-    y = df["stroke_label"].to_numpy(np.int64)
+    y_full = df["stroke_label"].fillna(-1).astype(np.int64).to_numpy()
     subject_ids = df["subject_id"].to_numpy(np.int64)
     hadm_ids = df["hadm_id"].to_numpy(np.int64)
-
-    keep_target_mask = (
-        (df["prev_visits"].to_numpy() > 0) if drop_no_history_flag else np.ones(len(df), dtype=bool)
-    )
+    keep_target_mask = df["is_target"].to_numpy().astype(bool)
     if drop_no_history_flag:
-        X_seq = X_seq[keep_target_mask]
-        X_static = X_static[keep_target_mask]
-        lengths = lengths[keep_target_mask]
-        y = y[keep_target_mask]
-        subject_ids = subject_ids[keep_target_mask]
-        hadm_ids = hadm_ids[keep_target_mask]
+        keep_target_mask = keep_target_mask & (df["prev_visits"].to_numpy() > 0)
+
+    if int(keep_target_mask.sum()) == 0:
+        raise ValueError("No target visits remain after applying target mask and drop_no_history filters.")
+
+    X_seq = X_seq[keep_target_mask]
+    X_static = X_static[keep_target_mask]
+    lengths = lengths[keep_target_mask]
+    y = y_full[keep_target_mask]
+    subject_ids = subject_ids[keep_target_mask]
+    hadm_ids = hadm_ids[keep_target_mask]
 
     npz_path = output_dir / "sequence_data.npz"
     np.savez_compressed(
@@ -985,13 +1147,13 @@ def build_sequence_dataset(
         "time_window_mode": time_window_mode,
         "drop_no_history": int(drop_no_history),
         "min_total_visits": int(min_total_visits),
+        "add_missing_indicators": int(add_missing_indicators),
+        "label_source": label_source,
     }
     with open(output_dir / "sequence_feature_names.json", "w") as f:
         json.dump(feature_meta, f, indent=2)
 
-    meta_df = df[["subject_id", "hadm_id", "admittime", "stroke_label"]].copy()
-    if drop_no_history_flag:
-        meta_df = meta_df.loc[keep_target_mask].copy()
+    meta_df = df.loc[keep_target_mask, ["subject_id", "hadm_id", "admittime", "stroke_label", "prev_visits", "delta_days"]].copy()
     meta_df.reset_index(drop=True, inplace=True)
     meta_df.insert(0, "idx", np.arange(len(meta_df), dtype=np.int64))
     meta_df.to_csv(output_dir / "sequence_meta.csv", index=False)
@@ -1005,6 +1167,8 @@ def build_sequence_dataset(
         "time_window_mode": time_window_mode,
         "drop_no_history": int(drop_no_history),
         "min_total_visits": int(min_total_visits),
+        "add_missing_indicators": int(add_missing_indicators),
+        "label_source": label_source,
         "input_csv": str(input_csv),
         "mimic_root": str(mimic_root),
     }
@@ -1014,8 +1178,11 @@ def build_sequence_dataset(
     dist = meta_df["stroke_label"].value_counts().sort_index()
     print("📊 Label distribution after filters:")
     for cls, cnt in dist.items():
-        print(f"   Class {cls}: {cnt}")
-    print(f"✅ Saved sequence dataset to: {output_dir}")
+        print(f"   Class {int(cls)}: {cnt}")
+    print(
+        f"✅ Saved sequence dataset to: {output_dir} | targets={len(meta_df)} | "
+        f"history-backed targets={(meta_df['prev_visits'] > 0).sum()}"
+    )
 
 
 # ==========================================
@@ -1106,7 +1273,20 @@ def parse_args():
     parser.add_argument("--note_root", type=str, default=str(DEFAULT_NOTE_ROOT))
     parser.add_argument("--golden_file", type=str, default=str(DEFAULT_GOLDEN_FILE))
     parser.add_argument("--legacy_note_file", type=str, default=str(DEFAULT_LEGACY_NOTE_FILE))
-    parser.add_argument("--target_stroke_only", type=int, choices=[0, 1], default=1)
+    parser.add_argument(
+        "--target_stroke_only",
+        type=int,
+        choices=[0, 1],
+        default=0,
+        help="0 = use all subjects in stroke_multimodal_golden.csv (recommended). 1 = only subjects with stroke labels in golden.",
+    )
+    parser.add_argument(
+        "--lab_profile",
+        type=str,
+        choices=sorted(LAB_PROFILES.keys()),
+        default="stroke_core",
+        help="Stroke-oriented lab panel for visit-level extraction.",
+    )
 
     # Extraction options.
     parser.add_argument("--note_hours", type=int, default=24)
@@ -1131,6 +1311,13 @@ def parse_args():
     # Sequence build options.
     parser.add_argument("--max_len", type=int, default=20)
     parser.add_argument("--top_k_icd", type=int, default=200)
+    parser.add_argument(
+        "--add_missing_indicators",
+        type=int,
+        choices=[0, 1],
+        default=1,
+        help="Add per-feature missingness flags for sparse numeric visit features.",
+    )
 
     # Optional output override for single variant mode.
     parser.add_argument("--output_visit_csv", type=str, default="")
@@ -1203,6 +1390,7 @@ def main():
                 output_file=visit_csv,
                 time_window_mode=spec.time_window_mode,
                 target_stroke_only=bool(int(args.target_stroke_only)),
+                lab_profile=str(args.lab_profile),
                 note_hours=int(args.note_hours),
                 cap_note_by_dischtime=bool(int(args.cap_note_by_dischtime)),
                 include_radiology_notes=bool(int(args.include_radiology_notes)),
@@ -1229,6 +1417,7 @@ def main():
             top_k_icd=int(args.top_k_icd),
             min_total_visits=int(args.min_total_visits),
             drop_no_history=int(spec.drop_no_history),
+            add_missing_indicators=int(args.add_missing_indicators),
             filtered_csv_out=filtered_csv,
             variant_name=variant_name_from_spec(spec),
             time_window_mode=spec.time_window_mode,

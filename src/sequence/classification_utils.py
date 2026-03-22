@@ -84,5 +84,14 @@ def compute_classification_metrics(
         "Precision": precision_score(y_true, y_pred, average="macro", zero_division=0),
         "Recall": recall_score(y_true, y_pred, average="macro", zero_division=0),
     }
-    metrics["ConfusionMatrix"] = confusion_matrix(y_true, y_pred, labels=labels)
+    cm = confusion_matrix(y_true, y_pred, labels=labels)
+    metrics["ConfusionMatrix"] = cm
+    if int(num_classes) == 2 and cm.shape == (2, 2):
+        tn, fp, fn, tp = cm.ravel()
+        metrics.update({
+            "TP": int(tp),
+            "FP": int(fp),
+            "TN": int(tn),
+            "FN": int(fn),
+        })
     return metrics

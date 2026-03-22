@@ -152,6 +152,11 @@ class EthosSequenceTrainer:
                 f"Acc: {metrics['Accuracy']:.4f} | "
                 f"Precision: {metrics['Precision']:.4f} | Recall: {metrics['Recall']:.4f}"
             )
+            if self.num_classes == 2 and all(k in metrics for k in ("TP", "FP", "TN", "FN")):
+                log_msg += (
+                    f" | TP: {metrics['TP']} | FP: {metrics['FP']}"
+                    f" | TN: {metrics['TN']} | FN: {metrics['FN']}"
+                )
             self.logger.info(log_msg)
 
             self.history.append(

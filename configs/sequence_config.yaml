@@ -8,10 +8,11 @@ task:
 run_experiment: "exp04_ethos_corelike_cv"
 
 paths:
-  root_output_dir: "./results_sequence_full_admission_binary"
-  sequence_npz: "data/sequence_full_admission/sequence_data.npz"
-  meta_csv: "data/sequence_full_admission/sequence_meta.csv"
-  feature_meta_json: "data/sequence_full_admission/sequence_feature_names.json"
+  # Stroke-oriented track: golden-labeled targets + full-admission history + drop_no_history
+  root_output_dir: "./results_sequence_stroke_oriented_full_admission_drop_no_history_binary_class"
+  sequence_npz: "data/sequence_stroke_oriented_full_admission_drop_no_history/sequence_data.npz"
+  meta_csv: "data/sequence_stroke_oriented_full_admission_drop_no_history/sequence_meta.csv"
+  feature_meta_json: "data/sequence_stroke_oriented_full_admission_drop_no_history/sequence_feature_names.json"
 
 cv:
   n_folds: 5

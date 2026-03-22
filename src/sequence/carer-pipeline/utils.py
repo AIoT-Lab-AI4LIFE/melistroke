@@ -260,17 +260,28 @@ def recall_at_k(y_true, y_score, k):
 
 def compute_metrics(y_true, y_score, task="diagnosis"):
     if task in {"heart_failure", "stroke"}:
-        yt, ys = y_true.ravel(), y_score.ravel()
+        yt = y_true.ravel().astype(int)
+        ys = y_score.ravel()
         yp = (ys >= 0.5).astype(int)
         try:
             auc = roc_auc_score(yt, ys) * 100
         except ValueError:
             auc = 0.0
+
+        tn = int(((yt == 0) & (yp == 0)).sum())
+        fp = int(((yt == 0) & (yp == 1)).sum())
+        fn = int(((yt == 1) & (yp == 0)).sum())
+        tp = int(((yt == 1) & (yp == 1)).sum())
+
         return {
             "AUC": round(auc, 2),
             "F1":  round(f1_score(yt, yp, average="weighted", zero_division=0) * 100, 2),
             "P":   round(precision_score(yt, yp, average="weighted", zero_division=0) * 100, 2),
             "R":   round(recall_score(yt, yp, average="weighted", zero_division=0) * 100, 2),
+            "TP": tp,
+            "FP": fp,
+            "TN": tn,
+            "FN": fn,
         }
     else:
         yp = (y_score >= 0.5).astype(int)
