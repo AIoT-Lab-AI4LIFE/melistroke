@@ -34,6 +34,9 @@ experiments:
       learning_rate: 0.001
       early_stopping_patience: 5
       weight_decay: 0.00001
+    loss:
+      classification_loss: "focal"
+      focal_gamma: 2.0
 
   exp02_ode_gat:
     model:
@@ -66,6 +69,8 @@ experiments:
       lambda_1: 0.1
       lambda_2: 0.01
       ce_mode: "last"
+      classification_loss: "focal"
+      focal_gamma: 2.0
 
   exp03_ethos_supervised_cv:
     model:
@@ -88,12 +93,22 @@ experiments:
         dropout: 0.1
         tie_weights: true
     training:
+      pretrain_epochs: 8
+      pretrain_patience: 2
+      pretrain_learning_rate: 0.0008
+      pretrain_weight_decay: 0.01
       epochs: 40
       batch_size: 64
       learning_rate: 0.0005
       early_stopping_patience: 6
       weight_decay: 0.01
       grad_clip: 1.0
+    loss:
+      classification_loss: "focal"
+      focal_gamma: 2.0
+      stage2_loss_mode: "combined"
+      stage2_cls_weight: 1.0
+      stage2_lm_weight: 0.1
 
   exp04_ethos_corelike_cv:
     model:
@@ -129,3 +144,9 @@ experiments:
       early_stopping_patience: 6
       weight_decay: 0.01
       grad_clip: 1.0
+    loss:
+      classification_loss: "focal"
+      focal_gamma: 2.0
+      stage2_loss_mode: "combined"
+      stage2_cls_weight: 1.0
+      stage2_lm_weight: 0.1

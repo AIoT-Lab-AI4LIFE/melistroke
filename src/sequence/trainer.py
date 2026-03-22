@@ -15,6 +15,7 @@ from src.sequence.classification_utils import (
     resolve_task_num_classes,
 )
 from src.sequence.dataset import sequence_collate
+from src.sequence.losses import build_classification_criterion
 
 
 class SequenceTrainer:
@@ -63,6 +64,11 @@ class SequenceTrainer:
             lr=float(train_cfg["learning_rate"]),
             weight_decay=float(train_cfg.get("weight_decay", 1e-5)),
         )
+        loss_cfg = config.get("loss", {})
+        self.classification_loss_name = str(
+            loss_cfg.get("classification_loss", train_cfg.get("classification_loss", "cross_entropy"))
+        ).lower()
+        self.focal_gamma = float(loss_cfg.get("focal_gamma", train_cfg.get("focal_gamma", 2.0)))
         self.criterion = criterion
         if self.criterion is None:
             class_weights = train_cfg.get("class_weights")
@@ -70,7 +76,11 @@ class SequenceTrainer:
                 class_weights = torch.tensor(class_weights, dtype=torch.float32)
             if class_weights is not None:
                 class_weights = class_weights.to(self.device)
-            self.criterion = nn.CrossEntropyLoss(weight=class_weights)
+            self.criterion = build_classification_criterion(
+                loss_name=self.classification_loss_name,
+                class_weights=class_weights,
+                focal_gamma=self.focal_gamma,
+            )
         if isinstance(self.criterion, nn.Module):
             self.criterion = self.criterion.to(self.device)
 
@@ -120,6 +130,9 @@ class SequenceTrainer:
 
         self.logger.info(
             f"Fold {self.fold_id} | Train: {len(self.train_ds)} | Val: {len(self.val_ds)}"
+        )
+        self.logger.info(
+            f"Classification loss={self.classification_loss_name} | focal_gamma={self.focal_gamma}"
         )
 
         patience_counter = 0

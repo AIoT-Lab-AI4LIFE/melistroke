@@ -61,6 +61,15 @@ def normalize_static(X_static, mean, std):
     return (X_static - mean[None, :]) / std[None, :]
 
 
+def compute_balanced_class_weights(y_train, num_classes):
+    counts = np.bincount(y_train, minlength=int(num_classes))
+    total = counts.sum()
+    weights = np.zeros_like(counts, dtype=np.float32)
+    for i, c in enumerate(counts):
+        weights[i] = (total / (len(counts) * c)) if c > 0 else 0.0
+    return counts, weights
+
+
 def load_feature_meta(meta_path):
     if not meta_path:
         return None
@@ -283,6 +292,11 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
         logger.info(
             f"Split sizes | train: {len(train_idx)} | val: {len(val_idx)} | test: {len(test_idx)}"
         )
+        counts, weights = compute_balanced_class_weights(y_train, task_num_classes)
+        config["training"]["class_weights"] = weights.tolist()
+        logger.info(
+            f"Train label counts={counts.tolist()} | class_weights={weights.round(4).tolist()}"
+        )
 
         times_train = build_times_from_raw(
             X_seq_train_raw, lengths_train, time_index, time_scale
@@ -377,14 +391,6 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
             X_static_val = normalize_static(X_static_val, static_mean, static_std)
             X_static_test = normalize_static(X_static_test, static_mean, static_std)
 
-            # Class weights (robust to missing classes in a fold)
-            counts = np.bincount(y_train, minlength=int(model_cfg["num_classes"]))
-            total = counts.sum()
-            weights = np.zeros_like(counts, dtype=np.float32)
-            for i, c in enumerate(counts):
-                weights[i] = (total / (len(counts) * c)) if c > 0 else 0.0
-            config["training"]["class_weights"] = weights.tolist()
-
             criterion = None
             if model_type == "ode_gat":
                 loss_cfg = config.get("loss", {})
@@ -392,6 +398,8 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
                     lambda_1=float(loss_cfg.get("lambda_1", 0.1)),
                     lambda_2=float(loss_cfg.get("lambda_2", 0.01)),
                     ce_mode=str(loss_cfg.get("ce_mode", "last")),
+                    classification_loss=str(loss_cfg.get("classification_loss", "cross_entropy")),
+                    focal_gamma=float(loss_cfg.get("focal_gamma", 2.0)),
                     class_weights=weights.tolist(),
                 )
 
@@ -446,7 +454,11 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
 
         # Evaluate on TEST (untouched)
         test_loader = trainer._get_loader(test_ds, shuffle=False)
-        test_metrics, _ = trainer.evaluate(test_loader)
+        test_eval = trainer.evaluate(test_loader)
+        if isinstance(test_eval, tuple) and len(test_eval) == 4:
+            test_metrics, _, _, _ = test_eval
+        else:
+            test_metrics, _ = test_eval
 
         # Save test predictions with meta
         trainer.save_predictions(test_loader, meta_df)

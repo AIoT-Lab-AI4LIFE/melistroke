@@ -5,6 +5,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
+import torch.nn as nn
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
 
@@ -15,6 +16,7 @@ from src.sequence.classification_utils import (
     resolve_task_num_classes,
 )
 from src.sequence.ethos_dataset import ethos_collate
+from src.sequence.losses import build_classification_criterion
 
 
 class EthosSequenceTrainer:
@@ -51,12 +53,25 @@ class EthosSequenceTrainer:
         os.makedirs(self.res_dir, exist_ok=True)
 
         train_cfg = config["training"]
+        loss_cfg = config.get("loss", {})
         self.batch_size = int(train_cfg["batch_size"])
         self.epochs = int(train_cfg["epochs"])
         self.patience = int(train_cfg["early_stopping_patience"])
         self.grad_clip = float(train_cfg.get("grad_clip", 0.0))
         self.pretrain_epochs = int(train_cfg.get("pretrain_epochs", 0))
         self.pretrain_patience = int(train_cfg.get("pretrain_patience", 0))
+        self.classification_loss_name = str(
+            loss_cfg.get("classification_loss", train_cfg.get("classification_loss", "cross_entropy"))
+        ).lower()
+        self.focal_gamma = float(loss_cfg.get("focal_gamma", train_cfg.get("focal_gamma", 2.0)))
+        self.stage2_loss_mode = str(loss_cfg.get("stage2_loss_mode", "lm_only")).lower()
+        if self.stage2_loss_mode not in {"lm_only", "cls_only", "combined"}:
+            raise ValueError(
+                f"Unsupported stage2_loss_mode: {self.stage2_loss_mode}. "
+                "Choose from {'lm_only', 'cls_only', 'combined'}."
+            )
+        self.stage2_cls_weight = float(loss_cfg.get("stage2_cls_weight", 1.0))
+        self.stage2_lm_weight = float(loss_cfg.get("stage2_lm_weight", 1.0))
         self.num_classes = resolve_task_num_classes(
             config, fallback=int(config["model"].get("num_classes", 3))
         )
@@ -77,6 +92,19 @@ class EthosSequenceTrainer:
             betas=tuple(train_cfg.get("betas", [0.9, 0.95])),
         )
 
+        class_weights = train_cfg.get("class_weights")
+        if class_weights is not None and not torch.is_tensor(class_weights):
+            class_weights = torch.tensor(class_weights, dtype=torch.float32)
+        if class_weights is not None:
+            class_weights = class_weights.to(self.device)
+        self.cls_criterion = build_classification_criterion(
+            loss_name=self.classification_loss_name,
+            class_weights=class_weights,
+            focal_gamma=self.focal_gamma,
+        )
+        if isinstance(self.cls_criterion, nn.Module):
+            self.cls_criterion = self.cls_criterion.to(self.device)
+
         self.best_auc = -1.0
         self.best_state = None
         self.history = []
@@ -91,11 +119,34 @@ class EthosSequenceTrainer:
             collate_fn=ethos_collate,
         )
 
+    def _combine_stage2_losses(self, lm_loss, cls_loss):
+        if self.stage2_loss_mode == "lm_only":
+            return lm_loss
+        if self.stage2_loss_mode == "cls_only":
+            return self.stage2_cls_weight * cls_loss
+        return self.stage2_cls_weight * cls_loss + self.stage2_lm_weight * lm_loss
+
     def _forward_train_batch(self, batch):
         input_ids = batch["input_ids"].to(self.device)
         attention_mask = batch["attention_mask"].to(self.device)
-        loss, _ = self.model.compute_lm_loss(input_ids, attention_mask)
-        return loss
+        prefix_ids = batch["prefix_ids"].to(self.device)
+        prefix_mask = batch["prefix_mask"].to(self.device)
+        labels = batch["label"].to(self.device)
+
+        lm_loss, _ = self.model.compute_lm_loss(input_ids, attention_mask)
+        cls_logits = self.model.classify_from_prefix(
+            prefix_ids=prefix_ids,
+            prefix_mask=prefix_mask,
+            label_token_ids=self.label_token_ids,
+        )
+        cls_loss = self.cls_criterion(cls_logits, labels)
+        total_loss = self._combine_stage2_losses(lm_loss, cls_loss)
+        stats = {
+            "lm_loss": float(lm_loss.detach().item()),
+            "cls_loss": float(cls_loss.detach().item()),
+            "total_loss": float(total_loss.detach().item()),
+        }
+        return total_loss, stats
 
     def _forward_pretrain_batch(self, batch):
         prefix_ids = batch["prefix_ids"].to(self.device)
@@ -108,14 +159,22 @@ class EthosSequenceTrainer:
         attention_mask = batch["attention_mask"].to(self.device)
         prefix_ids = batch["prefix_ids"].to(self.device)
         prefix_mask = batch["prefix_mask"].to(self.device)
+        labels = batch["label"].to(self.device)
 
-        loss, _ = self.model.compute_lm_loss(input_ids, attention_mask)
+        lm_loss, _ = self.model.compute_lm_loss(input_ids, attention_mask)
         cls_logits = self.model.classify_from_prefix(
             prefix_ids=prefix_ids,
             prefix_mask=prefix_mask,
             label_token_ids=self.label_token_ids,
         )
-        return cls_logits, loss
+        cls_loss = self.cls_criterion(cls_logits, labels)
+        total_loss = self._combine_stage2_losses(lm_loss, cls_loss)
+        stats = {
+            "lm_loss": float(lm_loss.detach().item()),
+            "cls_loss": float(cls_loss.detach().item()),
+            "total_loss": float(total_loss.detach().item()),
+        }
+        return cls_logits, total_loss, stats
 
     def train(self):
         train_loader = self._get_loader(self.train_ds, shuffle=True)
@@ -123,6 +182,11 @@ class EthosSequenceTrainer:
 
         self.logger.info(
             f"Fold {self.fold_id} | Train: {len(self.train_ds)} | Val: {len(self.val_ds)}"
+        )
+        self.logger.info(
+            f"ETHOS stage-2 loss mode={self.stage2_loss_mode} | "
+            f"classification_loss={self.classification_loss_name} | "
+            f"cls_weight={self.stage2_cls_weight} | lm_weight={self.stage2_lm_weight}"
         )
 
         if self.pretrain_epochs > 0:
@@ -132,22 +196,30 @@ class EthosSequenceTrainer:
         for epoch in range(self.epochs):
             self.model.train()
             total_loss = 0.0
+            total_lm_loss = 0.0
+            total_cls_loss = 0.0
 
             for batch in train_loader:
                 self.optimizer.zero_grad()
-                loss = self._forward_train_batch(batch)
+                loss, batch_stats = self._forward_train_batch(batch)
                 loss.backward()
                 if self.grad_clip > 0:
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
                 self.optimizer.step()
                 total_loss += loss.item()
+                total_lm_loss += batch_stats["lm_loss"]
+                total_cls_loss += batch_stats["cls_loss"]
 
             train_loss = total_loss / max(len(train_loader), 1)
-            metrics, val_loss = self.evaluate(val_loader)
+            train_lm_loss = total_lm_loss / max(len(train_loader), 1)
+            train_cls_loss = total_cls_loss / max(len(train_loader), 1)
+            metrics, val_total_loss, val_lm_loss, val_cls_loss = self.evaluate(val_loader)
 
             log_msg = (
                 f"[Fold {self.fold_id}][Ep {epoch:02d}] "
-                f"Train LM Loss: {train_loss:.4f} | Val LM Loss: {val_loss:.4f} | "
+                f"Train Loss: {train_loss:.4f} | Train Cls: {train_cls_loss:.4f} | "
+                f"Train LM: {train_lm_loss:.4f} | Val Loss: {val_total_loss:.4f} | "
+                f"Val Cls: {val_cls_loss:.4f} | Val LM: {val_lm_loss:.4f} | "
                 f"AUC: {metrics['AUC']:.4f} | F1: {metrics['F1']:.4f} | "
                 f"Acc: {metrics['Accuracy']:.4f} | "
                 f"Precision: {metrics['Precision']:.4f} | Recall: {metrics['Recall']:.4f}"
@@ -162,8 +234,12 @@ class EthosSequenceTrainer:
             self.history.append(
                 {
                     "epoch": epoch,
-                    "train_lm_loss": train_loss,
-                    "val_lm_loss": val_loss,
+                    "train_loss": train_loss,
+                    "train_lm_loss": train_lm_loss,
+                    "train_cls_loss": train_cls_loss,
+                    "val_loss": val_total_loss,
+                    "val_lm_loss": val_lm_loss,
+                    "val_cls_loss": val_cls_loss,
                     **metrics,
                 }
             )
@@ -252,14 +328,18 @@ class EthosSequenceTrainer:
     def evaluate(self, loader):
         self.model.eval()
         total_loss = 0.0
+        total_lm_loss = 0.0
+        total_cls_loss = 0.0
         all_probs = []
         all_preds = []
         all_labels = []
 
         with torch.no_grad():
             for batch in loader:
-                cls_logits, loss = self._forward_eval_batch(batch)
+                cls_logits, loss, batch_stats = self._forward_eval_batch(batch)
                 total_loss += loss.item()
+                total_lm_loss += batch_stats["lm_loss"]
+                total_cls_loss += batch_stats["cls_loss"]
 
                 probs = torch.softmax(cls_logits, dim=1)
                 preds = torch.argmax(probs, dim=1)
@@ -275,7 +355,13 @@ class EthosSequenceTrainer:
         cm = metrics["ConfusionMatrix"]
         self.logger.info(f"Confusion Matrix:\n{cm}")
 
-        return metrics, total_loss / max(len(loader), 1)
+        denom = max(len(loader), 1)
+        return (
+            metrics,
+            total_loss / denom,
+            total_lm_loss / denom,
+            total_cls_loss / denom,
+        )
 
     def save_predictions(self, loader, meta_df):
         self.model.eval()
@@ -286,7 +372,7 @@ class EthosSequenceTrainer:
 
         with torch.no_grad():
             for batch in loader:
-                cls_logits, _ = self._forward_eval_batch(batch)
+                cls_logits, _, _ = self._forward_eval_batch(batch)
                 probs = torch.softmax(cls_logits, dim=1)
                 preds = torch.argmax(probs, dim=1)
 
