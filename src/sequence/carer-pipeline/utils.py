@@ -216,11 +216,34 @@ def build_loaders(cfg, tokenizer, task: str = None):
     else:
         rat_path = os.path.join(out_dir, "rationales.jsonl")
         if os.path.exists(rat_path):
+            skipped_blank = 0
+            skipped_bad = 0
             with open(rat_path) as f:
-                for line in f:
-                    rec = json.loads(line)
-                    rat_map[str(rec["patient_id"])] = rec["rationale"]
-            print(f"  Loaded {len(rat_map)} rationales")
+                for line_no, line in enumerate(f, start=1):
+                    raw = line.strip()
+                    if not raw:
+                        skipped_blank += 1
+                        continue
+                    try:
+                        rec = json.loads(raw)
+                    except json.JSONDecodeError:
+                        skipped_bad += 1
+                        continue
+
+                    pid = rec.get("patient_id")
+                    rationale = rec.get("rationale")
+                    if pid is None or rationale is None:
+                        skipped_bad += 1
+                        continue
+                    rat_map[str(pid)] = rationale
+
+            msg = f"  Loaded {len(rat_map)} rationales"
+            skipped_total = skipped_blank + skipped_bad
+            if skipped_total:
+                msg += f" | skipped {skipped_total} invalid line(s)"
+                if skipped_bad:
+                    msg += f" ({skipped_bad} malformed/incomplete)"
+            print(msg)
         else:
             print(f"  No rationales found — dummy string used for all patients")
 

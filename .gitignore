@@ -30,6 +30,7 @@ logs/
 *.err
 *.tmp
 logs_*/
+cache/
 
 # =====================
 # Data & experiments

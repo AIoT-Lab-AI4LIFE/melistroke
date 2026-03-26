@@ -1,0 +1,234 @@
+project_name: "Stroke_Sequence_Note_Fusion"
+
+# Current note-fusion experiment to run
+run_experiment: "exp06_ode_gat_note_cross_attention"
+
+task:
+  num_classes: 2
+  positive_labels: [1, 2]
+
+paths:
+  root_output_dir: "./results/results_sequence_note_fusion"
+  sequence_npz: "data/sequence_stroke_oriented_full_admission_drop_no_history/sequence_data.npz"
+  meta_csv: "data/sequence_stroke_oriented_full_admission_drop_no_history/sequence_meta.csv"
+  feature_meta_json: "data/sequence_stroke_oriented_full_admission_drop_no_history/sequence_feature_names.json"
+  # IMPORTANT: full visit CSV is needed so history admissions can be mapped back to note_text by hadm_id
+  visit_csv: "data/stroke_sequential_stroke_oriented_full_admission.csv"
+  note_cache_dir: "./cache/sequence_note_embeddings"
+
+cv:
+  n_folds: 5
+  random_state: 42
+  val_ratio: 0.125
+
+note_encoder:
+  text_col: "note_text"
+  type: "BioClinicalModernBERT"
+  hf_checkpoint: "thomas-sounack/BioClinical-ModernBERT-base"
+  tokenizer_checkpoint: "thomas-sounack/BioClinical-ModernBERT-base"
+  input_dim: 768
+  max_length: 2048
+  chunk_overlap: 256
+  chunk_pooling: "mean"
+  normalize_embeddings: true
+  batch_size: 4
+  dropout: 0.1
+  freeze: true
+  device: "cuda"
+  cache_dir: "./cache/sequence_note_embeddings"
+
+experiments:
+  exp01_lstm_note_concat:
+    model:
+      base_type: "lstm"
+      hidden_dim: 128
+      num_layers: 1
+      dropout: 0.2
+      bidirectional: false
+      num_classes: 2
+      time_mode: "feature"
+      time_feature_name: "delta_days"
+      time_scale: 365.0
+      fusion:
+        strategy: "concat"
+        output_dim: 438
+        dropout: 0.1
+        num_attention_heads: 4
+    training:
+      epochs: 30
+      batch_size: 64
+      learning_rate: 0.001
+      early_stopping_patience: 5
+      weight_decay: 0.00001
+    loss:
+      classification_loss: "focal"
+      focal_gamma: 2.0
+
+  exp02_lstm_note_gated:
+    model:
+      base_type: "lstm"
+      hidden_dim: 128
+      num_layers: 1
+      dropout: 0.2
+      bidirectional: false
+      num_classes: 2
+      time_mode: "feature"
+      time_feature_name: "delta_days"
+      time_scale: 365.0
+      fusion:
+        strategy: "gated"
+        output_dim: 438
+        dropout: 0.1
+        num_attention_heads: 4
+    training:
+      epochs: 30
+      batch_size: 64
+      learning_rate: 0.001
+      early_stopping_patience: 5
+      weight_decay: 0.00001
+    loss:
+      classification_loss: "focal"
+      focal_gamma: 2.0
+
+  exp03_lstm_note_cross_attention:
+    model:
+      base_type: "lstm"
+      hidden_dim: 128
+      num_layers: 1
+      dropout: 0.2
+      bidirectional: false
+      num_classes: 2
+      time_mode: "feature"
+      time_feature_name: "delta_days"
+      time_scale: 365.0
+      fusion:
+        strategy: "cross_attention"
+        output_dim: 438
+        dropout: 0.1
+        num_attention_heads: 6
+    training:
+      epochs: 30
+      batch_size: 64
+      learning_rate: 0.001
+      early_stopping_patience: 5
+      weight_decay: 0.00001
+    loss:
+      classification_loss: "focal"
+      focal_gamma: 2.0
+
+  exp04_ode_gat_note_concat:
+    model:
+      base_type: "ode_gat"
+      num_classes: 2
+      time_mode: "feature"
+      time_feature_name: "delta_days"
+      time_scale: 365.0
+      adj_threshold: 0.3
+      fusion:
+        strategy: "concat"
+        output_dim: 438
+        dropout: 0.1
+        num_attention_heads: 4
+      ode:
+        hidden_dim: 64
+        solver: "dopri5"
+        atol: 1.0e-3
+        rtol: 1.0e-3
+        max_delta_t: 10.0
+      gat:
+        num_heads: 4
+        hidden_dim: 32
+        dropout: 0.3
+      fusion_head:
+        mlp_hidden: [64, 32]
+        dropout: 0.3
+    training:
+      epochs: 100
+      batch_size: 8
+      learning_rate: 0.001
+      early_stopping_patience: 5
+      weight_decay: 0.00001
+    loss:
+      lambda_1: 0.1
+      lambda_2: 0.01
+      ce_mode: "last"
+      classification_loss: "focal"
+      focal_gamma: 2.0
+
+  exp05_ode_gat_note_gated:
+    model:
+      base_type: "ode_gat"
+      num_classes: 2
+      time_mode: "feature"
+      time_feature_name: "delta_days"
+      time_scale: 365.0
+      adj_threshold: 0.3
+      fusion:
+        strategy: "gated"
+        output_dim: 438
+        dropout: 0.1
+        num_attention_heads: 4
+      ode:
+        hidden_dim: 64
+        solver: "dopri5"
+        atol: 1.0e-3
+        rtol: 1.0e-3
+        max_delta_t: 10.0
+      gat:
+        num_heads: 4
+        hidden_dim: 32
+        dropout: 0.3
+      fusion_head:
+        mlp_hidden: [64, 32]
+        dropout: 0.3
+    training:
+      epochs: 100
+      batch_size: 8
+      learning_rate: 0.001
+      early_stopping_patience: 5
+      weight_decay: 0.00001
+    loss:
+      lambda_1: 0.1
+      lambda_2: 0.01
+      ce_mode: "last"
+      classification_loss: "focal"
+      focal_gamma: 2.0
+
+  exp06_ode_gat_note_cross_attention:
+    model:
+      base_type: "ode_gat"
+      num_classes: 2
+      time_mode: "feature"
+      time_feature_name: "delta_days"
+      time_scale: 365.0
+      adj_threshold: 0.3
+      fusion:
+        strategy: "cross_attention"
+        output_dim: 438
+        dropout: 0.1
+        num_attention_heads: 6
+      ode:
+        hidden_dim: 64
+        solver: "dopri5"
+        atol: 1.0e-3
+        rtol: 1.0e-3
+        max_delta_t: 10.0
+      gat:
+        num_heads: 4
+        hidden_dim: 32
+        dropout: 0.3
+      fusion_head:
+        mlp_hidden: [64, 32]
+        dropout: 0.3
+    training:
+      epochs: 100
+      batch_size: 8
+      learning_rate: 0.001
+      early_stopping_patience: 5
+      weight_decay: 0.00001
+    loss:
+      lambda_1: 0.1
+      lambda_2: 0.01
+      ce_mode: "last"
+      classification_loss: "focal"
+      focal_gamma: 2.0

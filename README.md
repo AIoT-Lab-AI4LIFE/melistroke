@@ -5,10 +5,11 @@ Repository này chứa nhiều pipeline học máy cho bài toán dự đoán đ
 2. Text-note benchmark (hiện tại logic train/eval đang theo binary).
 3. Multimodal fusion (tabular + text, multiclass).
 4. Sequence time-series benchmark (4 experiments).
-5. Sequence error analysis (OOF diagnostics, plots, casebook).
-6. Ensemble cho tabular.
-7. Clinical risk-score baseline.
-8. CARER pipeline (MIMIC-III, tách riêng trong `src/sequence/carer-pipeline`).
+5. Sequence + visit-note fusion benchmark (LSTM / ODE-GAT).
+6. Sequence error analysis (OOF diagnostics, plots, casebook).
+7. Ensemble cho tabular.
+8. Clinical risk-score baseline.
+9. CARER pipeline (MIMIC-III/MIMIC-IV adaptation, tách riêng trong `src/sequence/carer-pipeline`).
 
 ## 1) Setup môi trường
 
@@ -40,6 +41,7 @@ Gợi ý:
 ├── run_note_experiments.py      # Text-note benchmark
 ├── run_fusion.py                # Fusion benchmark
 ├── run_sequence_experiment.py   # Sequence benchmark
+├── run_sequence_note_fusion.py  # Sequence benchmark + visit-note fusion
 ├── run_sequence_analysis.py     # Sequence analysis
 ├── run_ensemble.py              # Ensemble benchmark
 └── main_risk_scoring.py         # Clinical risk calculators baseline
@@ -146,6 +148,32 @@ Bạn có thể override output ở chế độ chạy 1 biến thể với:
 1. `--output_visit_csv`
 2. `--output_sequence_dir`
 3. `--output_filtered_visit_csv`
+
+### 3.4 Chạy track sequence + note fusion
+
+Track này dùng sequence tensor hiện có, sau đó reconstruct lại history `hadm_id` từ `meta_csv` + full visit CSV để lấy `note_text` cho từng visit quá khứ, encode note theo chunk, pool thành 1 vector/visit, rồi fusion với structured sequence.
+
+Config riêng:
+- `configs/sequence_note_fusion_config.yaml`
+
+Runbook chi tiết:
+- `docs/sequence_note_fusion_pipeline.md`
+
+Lệnh chạy ví dụ:
+
+```bash
+python run_sequence_note_fusion.py \
+  --config configs/sequence_note_fusion_config.yaml \
+  --experiment exp01_lstm_note_concat
+```
+
+Các experiment hiện có:
+1. `exp01_lstm_note_concat`
+2. `exp02_lstm_note_gated`
+3. `exp03_lstm_note_cross_attention`
+4. `exp04_ode_gat_note_concat`
+5. `exp05_ode_gat_note_gated`
+6. `exp06_ode_gat_note_cross_attention`
 
 ## 4) Cách chạy từng bài toán
 

@@ -108,7 +108,17 @@ class SequenceTrainer:
         times = batch.get("times")
         if times is not None:
             times = times.to(self.device)
-        outputs = self.model(x_seq, lengths, x_static, times=times)
+        note_seq = batch.get("note_seq")
+        if note_seq is not None:
+            note_seq = note_seq.to(self.device)
+        forward_kwargs = {"times": times}
+        if note_seq is not None:
+            forward_kwargs["note_seq"] = note_seq
+        try:
+            outputs = self.model(x_seq, lengths, x_static, **forward_kwargs)
+        except TypeError:
+            forward_kwargs.pop("note_seq", None)
+            outputs = self.model(x_seq, lengths, x_static, **forward_kwargs)
         if isinstance(outputs, tuple):
             logits = outputs[0]
             aux = outputs[1:]
