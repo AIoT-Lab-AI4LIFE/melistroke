@@ -18,6 +18,10 @@ from src.sequence.classification_utils import (
     resolve_task_num_classes,
 )
 from src.sequence.dataset import SequenceDataset
+from src.sequence.ethos_dataset import EthosSequenceDataset
+from src.sequence.ethos_note_fusion import EthosCorelikeNoteFusionModel
+from src.sequence.ethos_tokenizer import EthosSequenceTokenizer
+from src.sequence.ethos_trainer import EthosSequenceTrainer
 from src.sequence.graph_builder import build_adjacency_matrix_from_sequences
 from src.sequence.losses import ODEGATCompositeLoss
 from src.sequence.note_fusion import build_note_aware_model
@@ -171,7 +175,13 @@ def build_note_tensor_for_sequences(meta_df, visit_df, encoder_cfg, logger, max_
     note_map = {hadm: note_map_all.get(hadm, '') for hadm in unique_hadm}
 
     encoder = ChunkedNoteTextEncoder(encoder_cfg, logger=logger)
-    cache_path = build_note_embedding_cache_path({'paths': {'note_cache_dir': encoder_cfg.get('cache_dir', './cache/sequence_note_embeddings'), 'visit_csv': encoder_cfg['visit_csv']}}, encoder)
+    cache_cfg = {
+        'paths': {
+            'note_cache_dir': encoder_cfg.get('cache_dir', './cache/sequence_note_embeddings'),
+            'visit_csv': encoder_cfg['visit_csv'],
+        }
+    }
+    cache_path = build_note_embedding_cache_path(cache_cfg, encoder)
     hadm_to_emb = encoder.encode_note_map(note_map, cache_path=cache_path)
 
     note_dim = encoder.hidden_dim
@@ -182,6 +192,49 @@ def build_note_tensor_for_sequences(meta_df, visit_df, encoder_cfg, logger, max_
             if hadm_id >= 0 and hadm_id in hadm_to_emb:
                 X_note[i, t, :] = hadm_to_emb[hadm_id]
     return X_note, note_dim
+
+
+def build_ethos_note_model(model_cfg, vocab_size, note_dim, num_classes):
+    tok_cfg = model_cfg.get('tokenizer', {})
+    return EthosCorelikeNoteFusionModel(
+        vocab_size=int(vocab_size),
+        max_seq_len=int(tok_cfg.get('max_seq_len', 512)),
+        num_classes=int(num_classes),
+        note_input_dim=int(note_dim),
+        transformer_cfg=model_cfg.get('transformer', {}),
+        note_branch_cfg=model_cfg.get('note_sequence_encoder', {}),
+        late_fusion_cfg=model_cfg.get('late_fusion', {}),
+    )
+
+
+def save_test_metrics_and_cm(test_metrics, fold_id, fold_res_dir, task_num_classes):
+    os.makedirs(fold_res_dir, exist_ok=True)
+    metrics_path = os.path.join(fold_res_dir, f'test_metrics_fold_{fold_id}.json')
+    with open(metrics_path, 'w') as f:
+        json.dump(
+            {k: (v.tolist() if hasattr(v, 'tolist') else v) for k, v in test_metrics.items()},
+            f,
+            indent=2,
+        )
+
+    cm = test_metrics.get('ConfusionMatrix')
+    if cm is not None:
+        cm_labels = class_labels(task_num_classes)
+        cm_csv = os.path.join(fold_res_dir, f'confusion_matrix_test_fold_{fold_id}.csv')
+        pd.DataFrame(cm, index=cm_labels, columns=cm_labels).to_csv(cm_csv)
+        plt.figure(figsize=(4, 4))
+        plt.imshow(cm, interpolation='nearest', cmap='Blues')
+        plt.title(f'Confusion Matrix Test Fold {fold_id}')
+        plt.colorbar()
+        tick_marks = np.arange(task_num_classes)
+        plt.xticks(tick_marks, cm_labels)
+        plt.yticks(tick_marks, cm_labels)
+        plt.xlabel('Predicted')
+        plt.ylabel('True')
+        plt.tight_layout()
+        img_path = os.path.join(fold_res_dir, f'confusion_matrix_test_fold_{fold_id}.png')
+        plt.savefig(img_path, dpi=200)
+        plt.close()
 
 
 def main(config_path='configs/sequence_note_fusion_config.yaml', experiment=None):
@@ -234,6 +287,7 @@ def main(config_path='configs/sequence_note_fusion_config.yaml', experiment=None
 
     feature_meta = load_feature_meta(data_cfg.get('feature_meta_json'))
     model_cfg = config['model']
+    model_type = str(model_cfg.get('type', model_cfg.get('base_type', 'lstm'))).lower()
     time_index = resolve_time_index(model_cfg, feature_meta)
     time_scale = float(model_cfg.get('time_scale', 365.0))
 
@@ -247,6 +301,7 @@ def main(config_path='configs/sequence_note_fusion_config.yaml', experiment=None
         max_len=X_seq.shape[1],
     )
     logger.info(f"Built note tensor: {X_note.shape} | note_dim={note_dim}")
+    logger.info(f"Model type: {model_type} | task_num_classes={task_num_classes}")
 
     n_folds = int(config['cv']['n_folds'])
     gkf = GroupKFold(n_splits=n_folds)
@@ -297,114 +352,184 @@ def main(config_path='configs/sequence_note_fusion_config.yaml', experiment=None
         times_val = build_times_from_raw(X_seq_val_raw, lengths_val, time_index, time_scale)
         times_test = build_times_from_raw(X_seq_test_raw, lengths_test, time_index, time_scale)
 
-        seq_mean, seq_std = compute_seq_stats(X_seq_train_raw, lengths_train)
-        X_seq_train = normalize_seq(X_seq_train_raw, seq_mean, seq_std)
-        X_seq_val = normalize_seq(X_seq_val_raw, seq_mean, seq_std)
-        X_seq_test = normalize_seq(X_seq_test_raw, seq_mean, seq_std)
+        fold_res_dir = os.path.join(output_dir, 'results')
 
-        static_mean, static_std = compute_static_stats(X_static_train)
-        X_static_train = normalize_static(X_static_train, static_mean, static_std)
-        X_static_val = normalize_static(X_static_val, static_mean, static_std)
-        X_static_test = normalize_static(X_static_test, static_mean, static_std)
-
-        criterion = None
-        if str(model_cfg.get('base_type', 'lstm')).lower() == 'ode_gat':
-            loss_cfg = config.get('loss', {})
-            criterion = ODEGATCompositeLoss(
-                lambda_1=float(loss_cfg.get('lambda_1', 0.1)),
-                lambda_2=float(loss_cfg.get('lambda_2', 0.01)),
-                ce_mode=str(loss_cfg.get('ce_mode', 'last')),
-                classification_loss=str(loss_cfg.get('classification_loss', 'cross_entropy')),
-                focal_gamma=float(loss_cfg.get('focal_gamma', 2.0)),
-                class_weights=weights.tolist(),
+        if model_type == 'ethos_transformer':
+            tok_cfg = model_cfg.get('tokenizer', {})
+            tokenizer = EthosSequenceTokenizer(
+                n_quantiles=int(tok_cfg.get('n_quantiles', 10)),
+                max_seq_len=int(tok_cfg.get('max_seq_len', 512)),
+                dynamic_top_k=int(tok_cfg.get('dynamic_top_k', 12)),
+                static_top_k=int(tok_cfg.get('static_top_k', 8)),
+                time_feature_index=time_index,
+                include_time_tokens=bool(tok_cfg.get('include_time_tokens', True)),
+                num_classes=task_num_classes,
+            )
+            tokenizer.fit(
+                X_seq=X_seq_train_raw,
+                lengths=lengths_train,
+                X_static=X_static_train,
+                times=times_train,
             )
 
-        train_ds = SequenceDataset(
-            X_seq_train,
-            lengths_train,
-            y_train,
-            X_static=X_static_train,
-            meta_idx=train_idx,
-            times=times_train,
-            X_note=X_note_train,
-        )
-        val_ds = SequenceDataset(
-            X_seq_val,
-            lengths_val,
-            y_val,
-            X_static=X_static_val,
-            meta_idx=val_idx,
-            times=times_val,
-            X_note=X_note_val,
-        )
-        test_ds = SequenceDataset(
-            X_seq_test,
-            lengths_test,
-            y_test,
-            X_static=X_static_test,
-            meta_idx=test_idx,
-            times=times_test,
-            X_note=X_note_test,
-        )
+            tokenized_train = tokenizer.transform(
+                X_seq=X_seq_train_raw,
+                lengths=lengths_train,
+                y=y_train,
+                X_static=X_static_train,
+                times=times_train,
+            )
+            tokenized_val = tokenizer.transform(
+                X_seq=X_seq_val_raw,
+                lengths=lengths_val,
+                y=y_val,
+                X_static=X_static_val,
+                times=times_val,
+            )
+            tokenized_test = tokenizer.transform(
+                X_seq=X_seq_test_raw,
+                lengths=lengths_test,
+                y=y_test,
+                X_static=X_static_test,
+                times=times_test,
+            )
 
-        static_dim = X_static.shape[1] if X_static is not None else 0
-        model = build_note_aware_model(model_cfg, input_dim=X_seq.shape[2], static_dim=static_dim, note_dim=note_dim)
+            tok_dir = os.path.join(output_dir, 'tokenizers')
+            os.makedirs(tok_dir, exist_ok=True)
+            tok_meta_path = os.path.join(tok_dir, f'ethos_tokenizer_fold_{fold_id}.json')
+            tokenizer.dump_metadata(tok_meta_path)
+            logger.info(
+                f"ETHOS tokenizer | vocab_size={tokenizer.vocab_size} | "
+                f"dyn={len(tokenizer.dynamic_indices)} | sta={len(tokenizer.static_indices)}"
+            )
 
-        if str(model_cfg.get('base_type', 'lstm')).lower() == 'ode_gat':
-            base_model = model.base_model
-            adj = build_adjacency_matrix_from_sequences(
+            train_ds = EthosSequenceDataset(
+                tokenized_train,
+                meta_idx=train_idx,
+                note_seq=X_note_train,
+                visit_lengths=lengths_train,
+            )
+            val_ds = EthosSequenceDataset(
+                tokenized_val,
+                meta_idx=val_idx,
+                note_seq=X_note_val,
+                visit_lengths=lengths_val,
+            )
+            test_ds = EthosSequenceDataset(
+                tokenized_test,
+                meta_idx=test_idx,
+                note_seq=X_note_test,
+                visit_lengths=lengths_test,
+            )
+
+            model = build_ethos_note_model(
+                model_cfg=model_cfg,
+                vocab_size=tokenizer.vocab_size,
+                note_dim=note_dim,
+                num_classes=task_num_classes,
+            )
+            trainer = EthosSequenceTrainer(
+                model,
+                train_ds,
+                val_ds,
+                config,
+                logger,
+                fold_id,
+                output_dir,
+                label_token_ids=tokenizer.label_token_ids,
+                model_name='ethos_note_fusion',
+            )
+        else:
+            seq_mean, seq_std = compute_seq_stats(X_seq_train_raw, lengths_train)
+            X_seq_train = normalize_seq(X_seq_train_raw, seq_mean, seq_std)
+            X_seq_val = normalize_seq(X_seq_val_raw, seq_mean, seq_std)
+            X_seq_test = normalize_seq(X_seq_test_raw, seq_mean, seq_std)
+
+            static_mean, static_std = compute_static_stats(X_static_train)
+            X_static_train = normalize_static(X_static_train, static_mean, static_std)
+            X_static_val = normalize_static(X_static_val, static_mean, static_std)
+            X_static_test = normalize_static(X_static_test, static_mean, static_std)
+
+            criterion = None
+            if model_type == 'ode_gat':
+                loss_cfg = config.get('loss', {})
+                criterion = ODEGATCompositeLoss(
+                    lambda_1=float(loss_cfg.get('lambda_1', 0.1)),
+                    lambda_2=float(loss_cfg.get('lambda_2', 0.01)),
+                    ce_mode=str(loss_cfg.get('ce_mode', 'last')),
+                    classification_loss=str(loss_cfg.get('classification_loss', 'cross_entropy')),
+                    focal_gamma=float(loss_cfg.get('focal_gamma', 2.0)),
+                    class_weights=weights.tolist(),
+                )
+
+            train_ds = SequenceDataset(
                 X_seq_train,
                 lengths_train,
-                threshold=float(model_cfg.get('adj_threshold', 0.3)),
+                y_train,
+                X_static=X_static_train,
+                meta_idx=train_idx,
+                times=times_train,
+                X_note=X_note_train,
             )
-            base_model.set_adj_matrix(adj)
+            val_ds = SequenceDataset(
+                X_seq_val,
+                lengths_val,
+                y_val,
+                X_static=X_static_val,
+                meta_idx=val_idx,
+                times=times_val,
+                X_note=X_note_val,
+            )
+            test_ds = SequenceDataset(
+                X_seq_test,
+                lengths_test,
+                y_test,
+                X_static=X_static_test,
+                meta_idx=test_idx,
+                times=times_test,
+                X_note=X_note_test,
+            )
 
-        trainer = SequenceTrainer(
-            model,
-            train_ds,
-            val_ds,
-            config,
-            logger,
-            fold_id,
-            output_dir,
-            model_name=str(model_cfg.get('base_type', 'lstm')) + '_note_fusion',
-            criterion=criterion,
-        )
+            static_dim = X_static.shape[1] if X_static is not None else 0
+            model = build_note_aware_model(
+                model_cfg,
+                input_dim=X_seq.shape[2],
+                static_dim=static_dim,
+                note_dim=note_dim,
+            )
+
+            if model_type == 'ode_gat':
+                base_model = model.base_model
+                adj = build_adjacency_matrix_from_sequences(
+                    X_seq_train,
+                    lengths_train,
+                    threshold=float(model_cfg.get('adj_threshold', 0.3)),
+                )
+                base_model.set_adj_matrix(adj)
+
+            trainer = SequenceTrainer(
+                model,
+                train_ds,
+                val_ds,
+                config,
+                logger,
+                fold_id,
+                output_dir,
+                model_name=f'{model_type}_note_fusion',
+                criterion=criterion,
+            )
+
         trainer.train()
 
         test_loader = trainer._get_loader(test_ds, shuffle=False)
-        test_metrics, _ = trainer.evaluate(test_loader)
+        test_eval = trainer.evaluate(test_loader)
+        if isinstance(test_eval, tuple) and len(test_eval) == 4:
+            test_metrics, _, _, _ = test_eval
+        else:
+            test_metrics, _ = test_eval
+
         trainer.save_predictions(test_loader, meta_df)
-
-        fold_res_dir = os.path.join(output_dir, 'results')
-        os.makedirs(fold_res_dir, exist_ok=True)
-        metrics_path = os.path.join(fold_res_dir, f'test_metrics_fold_{fold_id}.json')
-        with open(metrics_path, 'w') as f:
-            json.dump(
-                {k: (v.tolist() if hasattr(v, 'tolist') else v) for k, v in test_metrics.items()},
-                f,
-                indent=2,
-            )
-
-        cm = test_metrics.get('ConfusionMatrix')
-        if cm is not None:
-            cm_labels = class_labels(task_num_classes)
-            cm_csv = os.path.join(fold_res_dir, f'confusion_matrix_test_fold_{fold_id}.csv')
-            pd.DataFrame(cm, index=cm_labels, columns=cm_labels).to_csv(cm_csv)
-            plt.figure(figsize=(4, 4))
-            plt.imshow(cm, interpolation='nearest', cmap='Blues')
-            plt.title(f'Confusion Matrix Test Fold {fold_id}')
-            plt.colorbar()
-            tick_marks = np.arange(task_num_classes)
-            plt.xticks(tick_marks, cm_labels)
-            plt.yticks(tick_marks, cm_labels)
-            plt.xlabel('Predicted')
-            plt.ylabel('True')
-            plt.tight_layout()
-            img_path = os.path.join(fold_res_dir, f'confusion_matrix_test_fold_{fold_id}.png')
-            plt.savefig(img_path, dpi=200)
-            plt.close()
-
+        save_test_metrics_and_cm(test_metrics, fold_id, fold_res_dir, task_num_classes)
         all_fold_metrics.append(test_metrics)
 
     if all_fold_metrics:
@@ -423,7 +548,7 @@ def main(config_path='configs/sequence_note_fusion_config.yaml', experiment=None
         )
         summary_csv = os.path.join(output_dir, 'final_summary.csv')
         summary_df.to_csv(summary_csv, index=False)
-        logger.info('✅ Final summary saved.')
+        logger.info('Final summary saved.')
 
 
 if __name__ == '__main__':

@@ -174,6 +174,9 @@ Các experiment hiện có:
 4. `exp04_ode_gat_note_concat`
 5. `exp05_ode_gat_note_gated`
 6. `exp06_ode_gat_note_cross_attention`
+7. `exp07_ethos_corelike_note_concat`
+8. `exp08_ethos_corelike_note_gated`
+9. `exp09_ethos_corelike_note_cross_attention`
 
 ## 4) Cách chạy từng bài toán
 

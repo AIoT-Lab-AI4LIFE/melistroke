@@ -132,13 +132,28 @@ class EthosSequenceTrainer:
         prefix_ids = batch["prefix_ids"].to(self.device)
         prefix_mask = batch["prefix_mask"].to(self.device)
         labels = batch["label"].to(self.device)
+        note_seq = batch.get("note_seq")
+        if note_seq is not None:
+            note_seq = note_seq.to(self.device)
+        visit_lengths = batch.get("visit_lengths")
+        if visit_lengths is not None:
+            visit_lengths = visit_lengths.to(self.device)
 
         lm_loss, _ = self.model.compute_lm_loss(input_ids, attention_mask)
-        cls_logits = self.model.classify_from_prefix(
-            prefix_ids=prefix_ids,
-            prefix_mask=prefix_mask,
-            label_token_ids=self.label_token_ids,
-        )
+        try:
+            cls_logits = self.model.classify_from_prefix(
+                prefix_ids=prefix_ids,
+                prefix_mask=prefix_mask,
+                label_token_ids=self.label_token_ids,
+                note_seq=note_seq,
+                visit_lengths=visit_lengths,
+            )
+        except TypeError:
+            cls_logits = self.model.classify_from_prefix(
+                prefix_ids=prefix_ids,
+                prefix_mask=prefix_mask,
+                label_token_ids=self.label_token_ids,
+            )
         cls_loss = self.cls_criterion(cls_logits, labels)
         total_loss = self._combine_stage2_losses(lm_loss, cls_loss)
         stats = {
@@ -160,13 +175,28 @@ class EthosSequenceTrainer:
         prefix_ids = batch["prefix_ids"].to(self.device)
         prefix_mask = batch["prefix_mask"].to(self.device)
         labels = batch["label"].to(self.device)
+        note_seq = batch.get("note_seq")
+        if note_seq is not None:
+            note_seq = note_seq.to(self.device)
+        visit_lengths = batch.get("visit_lengths")
+        if visit_lengths is not None:
+            visit_lengths = visit_lengths.to(self.device)
 
         lm_loss, _ = self.model.compute_lm_loss(input_ids, attention_mask)
-        cls_logits = self.model.classify_from_prefix(
-            prefix_ids=prefix_ids,
-            prefix_mask=prefix_mask,
-            label_token_ids=self.label_token_ids,
-        )
+        try:
+            cls_logits = self.model.classify_from_prefix(
+                prefix_ids=prefix_ids,
+                prefix_mask=prefix_mask,
+                label_token_ids=self.label_token_ids,
+                note_seq=note_seq,
+                visit_lengths=visit_lengths,
+            )
+        except TypeError:
+            cls_logits = self.model.classify_from_prefix(
+                prefix_ids=prefix_ids,
+                prefix_mask=prefix_mask,
+                label_token_ids=self.label_token_ids,
+            )
         cls_loss = self.cls_criterion(cls_logits, labels)
         total_loss = self._combine_stage2_losses(lm_loss, cls_loss)
         stats = {

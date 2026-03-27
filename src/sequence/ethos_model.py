@@ -22,23 +22,24 @@ class EthosTransformerLM(nn.Module):
         super().__init__()
         self.vocab_size = int(vocab_size)
         self.max_seq_len = int(max_seq_len)
+        self.d_model = int(d_model)
 
-        self.token_emb = nn.Embedding(self.vocab_size, d_model)
-        self.pos_emb = nn.Embedding(self.max_seq_len, d_model)
+        self.token_emb = nn.Embedding(self.vocab_size, self.d_model)
+        self.pos_emb = nn.Embedding(self.max_seq_len, self.d_model)
         self.dropout = nn.Dropout(dropout)
 
         layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
+            d_model=self.d_model,
             nhead=num_heads,
-            dim_feedforward=int(ff_mult * d_model),
+            dim_feedforward=int(ff_mult * self.d_model),
             dropout=dropout,
             activation="gelu",
             batch_first=True,
             norm_first=False,
         )
         self.encoder = nn.TransformerEncoder(layer, num_layers=num_layers)
-        self.norm = nn.LayerNorm(d_model)
-        self.lm_head = nn.Linear(d_model, self.vocab_size, bias=False)
+        self.norm = nn.LayerNorm(self.d_model)
+        self.lm_head = nn.Linear(self.d_model, self.vocab_size, bias=False)
 
         if tie_weights:
             self.lm_head.weight = self.token_emb.weight
@@ -46,8 +47,9 @@ class EthosTransformerLM(nn.Module):
     def _causal_mask(self, length: int, device: torch.device) -> torch.Tensor:
         return torch.triu(torch.ones(length, length, device=device, dtype=torch.bool), diagonal=1)
 
-    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None):
+    def encode_hidden(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
         """
+        Returns hidden states after causal transformer encoding.
         input_ids: (B, L)
         attention_mask: (B, L), 1 = valid, 0 = pad
         """
@@ -73,7 +75,11 @@ class EthosTransformerLM(nn.Module):
             src_key_padding_mask=key_padding_mask,
         )
         x = self.norm(x)
-        logits = self.lm_head(x)
+        return x
+
+    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None):
+        hidden = self.encode_hidden(input_ids, attention_mask=attention_mask)
+        logits = self.lm_head(hidden)
         return logits
 
     def compute_lm_loss(
@@ -102,6 +108,16 @@ class EthosTransformerLM(nn.Module):
             flat_mask = y_mask.reshape(-1).float()
             loss = (loss * flat_mask).sum() / flat_mask.sum().clamp_min(1.0)
         return loss, logits
+
+    def get_prefix_representation(
+        self,
+        prefix_ids: torch.Tensor,
+        prefix_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        hidden = self.encode_hidden(prefix_ids, attention_mask=prefix_mask)
+        lengths = prefix_mask.sum(dim=1).clamp(min=1).long()
+        last_idx = lengths - 1
+        return hidden[torch.arange(hidden.size(0), device=hidden.device), last_idx]
 
     def classify_from_prefix(
         self,
