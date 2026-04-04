@@ -1,18 +1,20 @@
 import argparse
 import hashlib
-import json
 import os
 from pathlib import Path
 
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
 import yaml
-from sklearn.model_selection import GroupKFold, GroupShuffleSplit
 
+from src.sequence.benchmark_cv import (
+    iter_grouped_cv_splits,
+    save_metric_summary,
+    save_test_metrics_and_confusion_matrix,
+)
+from src.sequence.benchmark_loader import load_sequence_benchmark
 from src.sequence.classification_utils import (
-    class_labels,
     remap_stroke_labels,
     resolve_positive_labels,
     resolve_task_num_classes,
@@ -62,13 +64,6 @@ def normalize_static(X_static, mean, std):
     if X_static is None:
         return None
     return (X_static - mean[None, :]) / std[None, :]
-
-
-def load_feature_meta(meta_path):
-    if not meta_path or not os.path.exists(meta_path):
-        return None
-    with open(meta_path, 'r') as f:
-        return json.load(f)
 
 
 def resolve_time_index(model_cfg, feature_meta):
@@ -157,41 +152,67 @@ def collect_note_text_map(visit_df, text_col):
     return {int(row.hadm_id): row[text_col] for _, row in note_df.iterrows()}
 
 
-def build_note_embedding_cache_path(config, encoder):
-    cache_dir = Path(config['paths'].get('note_cache_dir', './cache/sequence_note_embeddings'))
+def build_note_embedding_cache_path(cache_dir, source_key, encoder):
+    cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    visit_csv = str(config['paths']['visit_csv'])
-    visit_key = hashlib.md5(visit_csv.encode('utf-8')).hexdigest()[:8]
-    filename = f"note_emb_{encoder.cache_key()}_{visit_key}.npz"
+    source_hash = hashlib.md5(str(source_key).encode('utf-8')).hexdigest()[:8]
+    filename = f"note_emb_{encoder.cache_key()}_{source_hash}.npz"
     return cache_dir / filename
+
+
+def build_note_tensor_from_aligned_visits(visit_ids, note_texts, encoder_cfg, logger, source_key):
+    if visit_ids is None or note_texts is None:
+        raise ValueError('visit_ids and note_texts are required to build aligned note tensors.')
+
+    visit_ids = np.asarray(visit_ids)
+    note_texts = np.asarray(note_texts, dtype=object)
+    note_map = {}
+    for visit_id, note_text in zip(visit_ids.reshape(-1), note_texts.reshape(-1)):
+        visit_id = int(visit_id)
+        if visit_id < 0:
+            continue
+        text_value = '' if note_text is None else str(note_text)
+        if visit_id not in note_map or (not note_map[visit_id] and text_value):
+            note_map[visit_id] = text_value
+
+    logger.info(f"Prepared aligned visit-note map | unique_visits={len(note_map)}")
+    encoder = ChunkedNoteTextEncoder(encoder_cfg, logger=logger)
+    cache_path = build_note_embedding_cache_path(
+        cache_dir=encoder_cfg.get('cache_dir', './cache/sequence_note_embeddings'),
+        source_key=source_key,
+        encoder=encoder,
+    )
+    visit_to_emb = encoder.encode_note_map(note_map, cache_path=cache_path)
+
+    note_dim = encoder.hidden_dim
+    X_note = np.zeros((visit_ids.shape[0], visit_ids.shape[1], note_dim), dtype=np.float32)
+    for i in range(visit_ids.shape[0]):
+        for t in range(visit_ids.shape[1]):
+            visit_id = int(visit_ids[i, t])
+            if visit_id >= 0 and visit_id in visit_to_emb:
+                X_note[i, t, :] = visit_to_emb[visit_id]
+    return X_note, note_dim
 
 
 def build_note_tensor_for_sequences(meta_df, visit_df, encoder_cfg, logger, max_len):
     history_hadm_ids = reconstruct_history_hadm_ids(meta_df, visit_df, max_len=max_len)
-    unique_hadm = sorted({int(h) for h in history_hadm_ids.reshape(-1) if int(h) >= 0})
-    logger.info(f"Reconstructed history admissions for note alignment | unique_hadm={len(unique_hadm)}")
-
     note_map_all = collect_note_text_map(visit_df, text_col=encoder_cfg.get('text_col', 'note_text'))
-    note_map = {hadm: note_map_all.get(hadm, '') for hadm in unique_hadm}
-
-    encoder = ChunkedNoteTextEncoder(encoder_cfg, logger=logger)
-    cache_cfg = {
-        'paths': {
-            'note_cache_dir': encoder_cfg.get('cache_dir', './cache/sequence_note_embeddings'),
-            'visit_csv': encoder_cfg['visit_csv'],
-        }
-    }
-    cache_path = build_note_embedding_cache_path(cache_cfg, encoder)
-    hadm_to_emb = encoder.encode_note_map(note_map, cache_path=cache_path)
-
-    note_dim = encoder.hidden_dim
-    X_note = np.zeros((history_hadm_ids.shape[0], history_hadm_ids.shape[1], note_dim), dtype=np.float32)
+    aligned_texts = np.full(history_hadm_ids.shape, '', dtype=object)
     for i in range(history_hadm_ids.shape[0]):
         for t in range(history_hadm_ids.shape[1]):
             hadm_id = int(history_hadm_ids[i, t])
-            if hadm_id >= 0 and hadm_id in hadm_to_emb:
-                X_note[i, t, :] = hadm_to_emb[hadm_id]
-    return X_note, note_dim
+            if hadm_id >= 0:
+                aligned_texts[i, t] = note_map_all.get(hadm_id, '')
+    logger.info(
+        f"Reconstructed history admissions for note alignment | unique_hadm={len({int(h) for h in history_hadm_ids.reshape(-1) if int(h) >= 0})}"
+    )
+    return build_note_tensor_from_aligned_visits(
+        visit_ids=history_hadm_ids,
+        note_texts=aligned_texts,
+        encoder_cfg=encoder_cfg,
+        logger=logger,
+        source_key=encoder_cfg['visit_csv'],
+    )
 
 
 def build_ethos_note_model(model_cfg, vocab_size, note_dim, num_classes):
@@ -205,38 +226,6 @@ def build_ethos_note_model(model_cfg, vocab_size, note_dim, num_classes):
         note_branch_cfg=model_cfg.get('note_sequence_encoder', {}),
         late_fusion_cfg=model_cfg.get('late_fusion', {}),
     )
-
-
-def save_test_metrics_and_cm(test_metrics, fold_id, fold_res_dir, task_num_classes):
-    os.makedirs(fold_res_dir, exist_ok=True)
-    metrics_path = os.path.join(fold_res_dir, f'test_metrics_fold_{fold_id}.json')
-    with open(metrics_path, 'w') as f:
-        json.dump(
-            {k: (v.tolist() if hasattr(v, 'tolist') else v) for k, v in test_metrics.items()},
-            f,
-            indent=2,
-        )
-
-    cm = test_metrics.get('ConfusionMatrix')
-    if cm is not None:
-        cm_labels = class_labels(task_num_classes)
-        cm_csv = os.path.join(fold_res_dir, f'confusion_matrix_test_fold_{fold_id}.csv')
-        pd.DataFrame(cm, index=cm_labels, columns=cm_labels).to_csv(cm_csv)
-        plt.figure(figsize=(4, 4))
-        plt.imshow(cm, interpolation='nearest', cmap='Blues')
-        plt.title(f'Confusion Matrix Test Fold {fold_id}')
-        plt.colorbar()
-        tick_marks = np.arange(task_num_classes)
-        plt.xticks(tick_marks, cm_labels)
-        plt.yticks(tick_marks, cm_labels)
-        plt.xlabel('Predicted')
-        plt.ylabel('True')
-        plt.tight_layout()
-        img_path = os.path.join(fold_res_dir, f'confusion_matrix_test_fold_{fold_id}.png')
-        plt.savefig(img_path, dpi=200)
-        plt.close()
-
-
 def main(config_path='configs/sequence_note_fusion_config.yaml', experiment=None):
     with open(config_path, 'r') as f:
         config = yaml.safe_load(f)
@@ -267,55 +256,67 @@ def main(config_path='configs/sequence_note_fusion_config.yaml', experiment=None
     logger = setup_logger(log_dir, f'sequence_note_{exp_name}')
 
     data_cfg = config['paths']
-    npz = np.load(data_cfg['sequence_npz'], allow_pickle=True)
-    X_seq = npz['X_seq']
-    X_static = npz['X_static'] if 'X_static' in npz.files else None
-    lengths = npz['lengths']
-    y_raw = np.asarray(npz['y']).astype(np.int64)
-    subject_ids = npz['subject_id']
+    benchmark = load_sequence_benchmark(config)
+    X_seq = benchmark.X_seq
+    X_static = benchmark.X_static
+    lengths = benchmark.lengths
+    y_raw = benchmark.y_raw
+    subject_ids = benchmark.groups
 
-    meta_df = pd.read_csv(data_cfg['meta_csv'])
-    if 'idx' not in meta_df.columns:
-        meta_df['idx'] = np.arange(len(meta_df))
+    meta_df = benchmark.meta_df
     positive_labels = resolve_positive_labels(config)
     y = remap_stroke_labels(y_raw, task_num_classes, positive_labels=positive_labels)
     meta_df = align_meta_with_task_labels(meta_df, y_raw=y_raw, y_task=y)
 
-    full_visit_df = pd.read_csv(data_cfg['visit_csv'])
-    if 'note_text' not in full_visit_df.columns:
-        raise ValueError(f"visit_csv does not contain note_text: {data_cfg['visit_csv']}")
-
-    feature_meta = load_feature_meta(data_cfg.get('feature_meta_json'))
+    feature_meta = benchmark.feature_meta
     model_cfg = config['model']
     model_type = str(model_cfg.get('type', model_cfg.get('base_type', 'lstm'))).lower()
     time_index = resolve_time_index(model_cfg, feature_meta)
     time_scale = float(model_cfg.get('time_scale', 365.0))
 
     note_cfg = dict(config.get('note_encoder', {}))
-    note_cfg['visit_csv'] = data_cfg['visit_csv']
-    X_note, note_dim = build_note_tensor_for_sequences(
-        meta_df=meta_df,
-        visit_df=full_visit_df,
-        encoder_cfg=note_cfg,
-        logger=logger,
-        max_len=X_seq.shape[1],
+    if benchmark.note_texts is not None and benchmark.visit_ids is not None:
+        X_note, note_dim = build_note_tensor_from_aligned_visits(
+            visit_ids=benchmark.visit_ids,
+            note_texts=benchmark.note_texts,
+            encoder_cfg=note_cfg,
+            logger=logger,
+            source_key=benchmark.source_key,
+        )
+    else:
+        full_visit_df = pd.read_csv(data_cfg['visit_csv'])
+        if 'note_text' not in full_visit_df.columns:
+            raise ValueError(f"visit_csv does not contain note_text: {data_cfg['visit_csv']}")
+        note_cfg['visit_csv'] = data_cfg['visit_csv']
+        X_note, note_dim = build_note_tensor_for_sequences(
+            meta_df=meta_df,
+            visit_df=full_visit_df,
+            encoder_cfg=note_cfg,
+            logger=logger,
+            max_len=X_seq.shape[1],
+        )
+    logger.info(
+        f"Loaded benchmark format={benchmark.data_format} | seq={X_seq.shape} | "
+        f"static={None if X_static is None else X_static.shape}"
     )
     logger.info(f"Built note tensor: {X_note.shape} | note_dim={note_dim}")
     logger.info(f"Model type: {model_type} | task_num_classes={task_num_classes}")
 
     n_folds = int(config['cv']['n_folds'])
-    gkf = GroupKFold(n_splits=n_folds)
-    val_ratio = float(config['cv'].get('val_ratio', 0.1))
     all_fold_metrics = []
 
-    for fold_id, (train_val_idx, test_idx) in enumerate(gkf.split(X_seq, y, groups=subject_ids), start=1):
+    for fold in iter_grouped_cv_splits(
+        y=y,
+        groups=subject_ids,
+        n_folds=n_folds,
+        val_ratio=float(config['cv'].get('val_ratio', 0.1)),
+        random_state=int(config['cv']['random_state']),
+    ):
+        fold_id = fold.fold_id
+        train_idx = fold.train_idx
+        val_idx = fold.val_idx
+        test_idx = fold.test_idx
         logger.info(f"\n=== FOLD {fold_id}/{n_folds} ===")
-        gss = GroupShuffleSplit(n_splits=1, test_size=val_ratio, random_state=fold_id)
-        inner_train_idx, inner_val_idx = next(
-            gss.split(X_seq[train_val_idx], y[train_val_idx], groups=subject_ids[train_val_idx])
-        )
-        train_idx = train_val_idx[inner_train_idx]
-        val_idx = train_val_idx[inner_val_idx]
 
         X_seq_train_raw = X_seq[train_idx].copy()
         X_seq_val_raw = X_seq[val_idx].copy()
@@ -351,8 +352,6 @@ def main(config_path='configs/sequence_note_fusion_config.yaml', experiment=None
         times_train = build_times_from_raw(X_seq_train_raw, lengths_train, time_index, time_scale)
         times_val = build_times_from_raw(X_seq_val_raw, lengths_val, time_index, time_scale)
         times_test = build_times_from_raw(X_seq_test_raw, lengths_test, time_index, time_scale)
-
-        fold_res_dir = os.path.join(output_dir, 'results')
 
         if model_type == 'ethos_transformer':
             tok_cfg = model_cfg.get('tokenizer', {})
@@ -529,25 +528,15 @@ def main(config_path='configs/sequence_note_fusion_config.yaml', experiment=None
             test_metrics, _ = test_eval
 
         trainer.save_predictions(test_loader, meta_df)
-        save_test_metrics_and_cm(test_metrics, fold_id, fold_res_dir, task_num_classes)
+        save_test_metrics_and_confusion_matrix(
+            test_metrics=test_metrics,
+            fold_id=fold_id,
+            fold_res_dir=os.path.join(output_dir, 'results'),
+            task_num_classes=task_num_classes,
+        )
         all_fold_metrics.append(test_metrics)
 
-    if all_fold_metrics:
-        summary = {}
-        keys = [k for k in all_fold_metrics[0].keys() if k != 'ConfusionMatrix']
-        for k in keys:
-            vals = [m[k] for m in all_fold_metrics]
-            summary[k] = {'mean': float(np.mean(vals)), 'std': float(np.std(vals))}
-
-        summary_path = os.path.join(output_dir, 'final_summary.json')
-        with open(summary_path, 'w') as f:
-            json.dump(summary, f, indent=2)
-
-        summary_df = pd.DataFrame(
-            [{'Metric': k, 'Mean': v['mean'], 'Std': v['std']} for k, v in summary.items()]
-        )
-        summary_csv = os.path.join(output_dir, 'final_summary.csv')
-        summary_df.to_csv(summary_csv, index=False)
+    if save_metric_summary(all_fold_metrics, output_dir):
         logger.info('Final summary saved.')
 
 

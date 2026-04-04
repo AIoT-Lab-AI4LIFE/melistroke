@@ -1,15 +1,16 @@
 import os
 import argparse
-import json
 import yaml
 import numpy as np
-import pandas as pd
 import torch
-from sklearn.model_selection import GroupKFold, GroupShuffleSplit
-import matplotlib.pyplot as plt
 
+from src.sequence.benchmark_cv import (
+    iter_grouped_cv_splits,
+    save_metric_summary,
+    save_test_metrics_and_confusion_matrix,
+)
+from src.sequence.benchmark_loader import load_sequence_benchmark
 from src.sequence.classification_utils import (
-    class_labels,
     remap_stroke_labels,
     resolve_positive_labels,
     resolve_task_num_classes,
@@ -68,15 +69,6 @@ def compute_balanced_class_weights(y_train, num_classes):
     for i, c in enumerate(counts):
         weights[i] = (total / (len(counts) * c)) if c > 0 else 0.0
     return counts, weights
-
-
-def load_feature_meta(meta_path):
-    if not meta_path:
-        return None
-    if not os.path.exists(meta_path):
-        return None
-    with open(meta_path, "r") as f:
-        return json.load(f)
 
 
 def resolve_time_index(model_cfg, feature_meta):
@@ -215,28 +207,27 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
         for i in range(torch.cuda.device_count()):
             logger.info(f"GPU {i}: {torch.cuda.get_device_name(i)}")
 
-    data_cfg = config["paths"]
-    npz = np.load(data_cfg["sequence_npz"], allow_pickle=True)
-    X_seq = npz["X_seq"]
-    X_static = npz["X_static"] if "X_static" in npz.files else None
-    lengths = npz["lengths"]
-    y_raw = np.asarray(npz["y"]).astype(np.int64)
-    subject_ids = npz["subject_id"]
+    benchmark = load_sequence_benchmark(config)
+    X_seq = benchmark.X_seq
+    X_static = benchmark.X_static
+    lengths = benchmark.lengths
+    y_raw = benchmark.y_raw
+    subject_ids = benchmark.groups
 
-    meta_df = pd.read_csv(data_cfg["meta_csv"])
-    if "idx" not in meta_df.columns:
-        meta_df["idx"] = np.arange(len(meta_df))
+    meta_df = benchmark.meta_df
     positive_labels = resolve_positive_labels(config)
     y = remap_stroke_labels(y_raw, task_num_classes, positive_labels=positive_labels)
     meta_df = align_meta_with_task_labels(meta_df, y_raw=y_raw, y_task=y)
 
     static_shape = X_static.shape if X_static is not None else None
-    logger.info(f"Loaded sequences: {X_seq.shape}, static: {static_shape}")
+    logger.info(
+        f"Loaded benchmark format={benchmark.data_format} | seq={X_seq.shape} | static={static_shape}"
+    )
     logger.info(
         f"Task num_classes={task_num_classes} | raw labels={np.unique(y_raw)} | train labels={np.unique(y)}"
     )
 
-    feature_meta = load_feature_meta(data_cfg.get("feature_meta_json"))
+    feature_meta = benchmark.feature_meta
     model_cfg = config["model"]
     model_type = model_cfg.get("type", "lstm")
 
@@ -249,26 +240,20 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
             logger.info(f"Using time feature index {time_index} with scale {time_scale}.")
 
     n_folds = int(config["cv"]["n_folds"])
-    gkf = GroupKFold(n_splits=n_folds)
-    val_ratio = float(config["cv"].get("val_ratio", 0.1))
-
     all_fold_metrics = []
 
-    for fold_id, (train_val_idx, test_idx) in enumerate(
-        gkf.split(X_seq, y, groups=subject_ids), start=1
+    for fold in iter_grouped_cv_splits(
+        y=y,
+        groups=subject_ids,
+        n_folds=n_folds,
+        val_ratio=float(config["cv"].get("val_ratio", 0.1)),
+        random_state=int(config["cv"]["random_state"]),
     ):
+        fold_id = fold.fold_id
+        train_idx = fold.train_idx
+        val_idx = fold.val_idx
+        test_idx = fold.test_idx
         logger.info(f"\n=== FOLD {fold_id}/{n_folds} ===")
-
-        gss = GroupShuffleSplit(n_splits=1, test_size=val_ratio, random_state=fold_id)
-        inner_train_idx, inner_val_idx = next(
-            gss.split(
-                X_seq[train_val_idx],
-                y[train_val_idx],
-                groups=subject_ids[train_val_idx],
-            )
-        )
-        train_idx = train_val_idx[inner_train_idx]
-        val_idx = train_val_idx[inner_val_idx]
 
         X_seq_train_raw = X_seq[train_idx].copy()
         X_seq_val_raw = X_seq[val_idx].copy()
@@ -464,58 +449,15 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
         trainer.save_predictions(test_loader, meta_df)
 
         # Save test metrics + confusion matrix
-        fold_res_dir = os.path.join(output_dir, "results")
-        os.makedirs(fold_res_dir, exist_ok=True)
-        metrics_path = os.path.join(fold_res_dir, f"test_metrics_fold_{fold_id}.json")
-        with open(metrics_path, "w") as f:
-            json.dump(
-                {k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in test_metrics.items()},
-                f,
-                indent=2,
-            )
-
-        cm = test_metrics.get("ConfusionMatrix")
-        if cm is not None:
-            cm_labels = class_labels(task_num_classes)
-            cm_csv = os.path.join(fold_res_dir, f"confusion_matrix_test_fold_{fold_id}.csv")
-            pd.DataFrame(cm, index=cm_labels, columns=cm_labels).to_csv(cm_csv)
-            plt.figure(figsize=(4, 4))
-            plt.imshow(cm, interpolation="nearest", cmap="Blues")
-            plt.title(f"Confusion Matrix Test Fold {fold_id}")
-            plt.colorbar()
-            tick_marks = np.arange(task_num_classes)
-            plt.xticks(tick_marks, cm_labels)
-            plt.yticks(tick_marks, cm_labels)
-            plt.xlabel("Predicted")
-            plt.ylabel("True")
-            plt.tight_layout()
-            img_path = os.path.join(fold_res_dir, f"confusion_matrix_test_fold_{fold_id}.png")
-            plt.savefig(img_path, dpi=200)
-            plt.close()
-
+        save_test_metrics_and_confusion_matrix(
+            test_metrics=test_metrics,
+            fold_id=fold_id,
+            fold_res_dir=os.path.join(output_dir, "results"),
+            task_num_classes=task_num_classes,
+        )
         all_fold_metrics.append(test_metrics)
 
-    # Summary
-    if all_fold_metrics:
-        summary = {}
-        keys = [k for k in all_fold_metrics[0].keys() if k != "ConfusionMatrix"]
-        for k in keys:
-            vals = [m[k] for m in all_fold_metrics]
-            summary[k] = {"mean": float(np.mean(vals)), "std": float(np.std(vals))}
-
-        summary_path = os.path.join(output_dir, "final_summary.json")
-        with open(summary_path, "w") as f:
-            json.dump(summary, f, indent=2)
-
-        summary_df = pd.DataFrame(
-            [
-                {"Metric": k, "Mean": v["mean"], "Std": v["std"]}
-                for k, v in summary.items()
-            ]
-        )
-        summary_csv = os.path.join(output_dir, "final_summary.csv")
-        summary_df.to_csv(summary_csv, index=False)
-
+    if save_metric_summary(all_fold_metrics, output_dir):
         logger.info("✅ Final summary saved.")
 
 

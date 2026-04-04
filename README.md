@@ -42,6 +42,7 @@ Gợi ý:
 ├── run_fusion.py                # Fusion benchmark
 ├── run_sequence_experiment.py   # Sequence benchmark
 ├── run_sequence_note_fusion.py  # Sequence benchmark + visit-note fusion
+├── run_sequence_carer_benchmark.py # CARER model on unified sequence benchmark
 ├── run_sequence_analysis.py     # Sequence analysis
 ├── run_ensemble.py              # Ensemble benchmark
 └── main_risk_scoring.py         # Clinical risk calculators baseline
@@ -271,6 +272,36 @@ Lưu ý:
 2. `exp04_ethos_corelike_cv` có 2 stage: prefix LM pretrain + supervised calibration.
 
 Output mỗi experiment: `results_sequence/<experiment_name>/`
+
+#### CARER-style benchmark configs
+
+Các benchmark sequence mới có thể đọc trực tiếp cohort JSONL kiểu CARER (`patients_with_docs.jsonl`) thay vì chỉ đọc `sequence_npz` cũ:
+
+- Structured baselines: `configs/sequence_carer_benchmark_config.yaml`
+- Note-fusion baselines: `configs/sequence_note_fusion_carer_benchmark_config.yaml`
+- CARER model benchmark: `configs/sequence_carer_model_benchmark_config.yaml`
+
+Ví dụ:
+
+```bash
+python run_sequence_experiment.py \
+  --config configs/sequence_carer_benchmark_config.yaml \
+  --experiment exp01_lstm
+
+python run_sequence_note_fusion.py \
+  --config configs/sequence_note_fusion_carer_benchmark_config.yaml \
+  --experiment exp01_lstm_note_concat
+
+python run_sequence_carer_benchmark.py \
+  --config configs/sequence_carer_model_benchmark_config.yaml \
+  --experiment exp01_carer_rationale_cv
+```
+
+Output:
+
+- Structured CARER-style benchmark: `results/sequence_carer_benchmark/<experiment_name>/`
+- Note-fusion CARER-style benchmark: `results/sequence_note_fusion_carer_benchmark/<experiment_name>/`
+- CARER model benchmark: `results/sequence_carer_model_benchmark/<experiment_name>/`
 
 ### 4.6 Sequence error analysis
 

@@ -1,0 +1,633 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+from torch.optim import AdamW
+from torch.utils.data import DataLoader, Dataset
+
+from src.sequence.benchmark_loader import (
+    CANONICAL_RACE_CATEGORIES,
+    load_icd_vocab,
+    resolve_carer_patients_path,
+    resolve_lab_names,
+    truncate_visits,
+)
+from src.sequence.classification_utils import (
+    class_labels,
+    compute_classification_metrics,
+    probability_columns,
+)
+
+
+_CARER_PIPELINE_DIR = Path(__file__).resolve().parent / "carer-pipeline"
+if str(_CARER_PIPELINE_DIR) not in sys.path:
+    sys.path.insert(0, str(_CARER_PIPELINE_DIR))
+
+from models.carer import CARERModel  # noqa: E402
+from models.losses import CARERLoss  # noqa: E402
+
+
+DUMMY_RATIONALE = "No clinical reasoning available."
+
+
+@dataclass
+class LoadedCarerBenchmarkBundle:
+    patients_path: str
+    records: list[dict]
+    meta_df: pd.DataFrame
+    y_raw: np.ndarray
+    groups: np.ndarray
+    label_key: str
+    lab_names: list[str]
+    icd_codes: list[str]
+    include_icd_other_bucket: bool
+    max_visits: int
+    visit_truncation: str
+    full_icd_vocab_size: int
+
+
+def load_carer_benchmark_bundle(config: dict) -> LoadedCarerBenchmarkBundle:
+    data_cfg = dict(config.get("data", {}))
+    patients_path = resolve_carer_patients_path(config)
+    label_key = str(data_cfg.get("label_key", config.get("training", {}).get("task", "stroke")))
+
+    max_visits = data_cfg.get("max_visits")
+    if max_visits is None:
+        max_visits = config.get("preprocess", {}).get("max_visits")
+    if max_visits is None:
+        raise ValueError("CARER benchmark runner requires data.max_visits or preprocess.max_visits.")
+    max_visits = int(max_visits)
+
+    visit_truncation = str(data_cfg.get("visit_truncation", "head")).lower()
+    if visit_truncation not in {"head", "tail"}:
+        raise ValueError(
+            f"Unsupported data.visit_truncation='{visit_truncation}'. Choose from {'head', 'tail'}."
+        )
+
+    lab_names = resolve_lab_names(config)
+    if not lab_names:
+        raise ValueError("CARER benchmark runner requires data.lab_names or preprocess.lab_items.")
+
+    icd_vocab_path = data_cfg.get("icd_vocab_json")
+    if not icd_vocab_path:
+        candidate = Path(patients_path).with_name("icd9_vocab.json")
+        if candidate.exists():
+            icd_vocab_path = str(candidate)
+    icd_vocab = load_icd_vocab(icd_vocab_path, Path(patients_path))
+    all_icd_codes = [code for code, _ in sorted(icd_vocab.items(), key=lambda item: int(item[1]))]
+    max_icd_codes = data_cfg.get("max_icd_codes", 256)
+    max_icd_codes = None if max_icd_codes in (None, 0) else int(max_icd_codes)
+    include_icd_other_bucket = bool(data_cfg.get("include_icd_other_bucket", True))
+    icd_codes = list(all_icd_codes if max_icd_codes is None else all_icd_codes[:max_icd_codes])
+
+    records: list[dict] = []
+    meta_rows: list[dict] = []
+    y_values: list[int] = []
+    groups: list[int] = []
+
+    with Path(patients_path).open() as f:
+        for line_no, line in enumerate(f, start=1):
+            raw = line.strip()
+            if not raw:
+                continue
+            rec = json.loads(raw)
+            label_value = rec.get("labels", {}).get(label_key)
+            if label_value is None:
+                raise ValueError(
+                    f"Missing labels.{label_key} in {patients_path} at line {line_no}"
+                )
+            visits_all = list(rec.get("input_visits", []))
+            visits = truncate_visits(visits_all, max_visits=max_visits, mode=visit_truncation)
+            if not visits:
+                continue
+
+            row_idx = len(records)
+            patient_id = int(rec["patient_id"])
+            label_visit = dict(rec.get("label_visit", {}))
+
+            rec_copy = dict(rec)
+            rec_copy["__input_visits_truncated__"] = visits
+            rec_copy["__history_length_full__"] = len(visits_all)
+            rec_copy["__history_length_used__"] = len(visits)
+            records.append(rec_copy)
+
+            meta_rows.append(
+                {
+                    "idx": row_idx,
+                    "patient_id": patient_id,
+                    "subject_id": patient_id,
+                    "hadm_id": int(label_visit.get("visit_id", -1) or -1),
+                    "admittime": label_visit.get("admit_time"),
+                    "subset_split": rec.get("subset_split"),
+                    "history_length": int(len(visits)),
+                    "history_length_full": int(len(visits_all)),
+                    f"label_{label_key}": int(label_value),
+                }
+            )
+            y_values.append(int(label_value))
+            groups.append(patient_id)
+
+    if not records:
+        raise ValueError(f"No usable records found in: {patients_path}")
+
+    return LoadedCarerBenchmarkBundle(
+        patients_path=str(patients_path),
+        records=records,
+        meta_df=pd.DataFrame(meta_rows),
+        y_raw=np.asarray(y_values, dtype=np.int64),
+        groups=np.asarray(groups, dtype=np.int64),
+        label_key=label_key,
+        lab_names=lab_names,
+        icd_codes=icd_codes,
+        include_icd_other_bucket=include_icd_other_bucket,
+        max_visits=max_visits,
+        visit_truncation=visit_truncation,
+        full_icd_vocab_size=len(all_icd_codes),
+    )
+
+
+def resolve_rationales_path(config: dict) -> str | None:
+    data_cfg = dict(config.get("data", {}))
+    if data_cfg.get("rationales_jsonl"):
+        return str(data_cfg["rationales_jsonl"])
+    output_dir = dict(config.get("paths", {})).get("output")
+    if output_dir:
+        candidate = Path(output_dir) / "rationales.jsonl"
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def load_rationale_map(path: str | None, enabled: bool, logger=None) -> dict[str, str]:
+    if not enabled:
+        if logger is not None:
+            logger.info("Rationale disabled; using a fixed dummy string for all patients.")
+        return {}
+    if not path or not Path(path).exists():
+        if logger is not None:
+            logger.info("No rationales found; using a fixed dummy string for all patients.")
+        return {}
+
+    rat_map: dict[str, str] = {}
+    skipped_blank = 0
+    skipped_bad = 0
+    with Path(path).open() as f:
+        for line in f:
+            raw = line.strip()
+            if not raw:
+                skipped_blank += 1
+                continue
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError:
+                skipped_bad += 1
+                continue
+            pid = rec.get("patient_id")
+            rationale = rec.get("rationale")
+            if pid is None or rationale is None:
+                skipped_bad += 1
+                continue
+            rat_map[str(pid)] = str(rationale)
+
+    if logger is not None:
+        msg = f"Loaded {len(rat_map)} rationales"
+        skipped_total = skipped_blank + skipped_bad
+        if skipped_total:
+            msg += f" | skipped {skipped_total} invalid line(s)"
+        logger.info(msg)
+    return rat_map
+
+
+class CARERBenchmarkDataset(Dataset):
+    def __init__(
+        self,
+        records: list[dict],
+        labels: np.ndarray,
+        meta_idx: np.ndarray,
+        icd_codes: list[str],
+        include_icd_other_bucket: bool,
+        lab_names: list[str],
+        rationale_map: dict[str, str],
+        max_visits: int,
+        use_rationale: bool,
+    ):
+        self.records = records
+        self.labels = np.asarray(labels, dtype=np.int64)
+        self.meta_idx = np.asarray(meta_idx, dtype=np.int64)
+        self.icd_name_to_idx = {code: i for i, code in enumerate(icd_codes)}
+        self.include_icd_other_bucket = bool(include_icd_other_bucket)
+        self.other_icd_idx = len(icd_codes) if self.include_icd_other_bucket else None
+        self.num_codes = len(icd_codes) + (1 if self.include_icd_other_bucket else 0)
+        self.lab_name2idx = {name: i for i, name in enumerate(lab_names)}
+        self.num_labs = len(lab_names)
+        self.rationale_map = rationale_map
+        self.max_visits = int(max_visits)
+        self.use_rationale = bool(use_rationale)
+        self.demo_dim = 1 + 2 + len(CANONICAL_RACE_CATEGORIES)
+
+    def __len__(self):
+        return len(self.records)
+
+    def __getitem__(self, idx):
+        p = self.records[idx]
+        visits = list(p.get("__input_visits_truncated__", p.get("input_visits", [])))[: self.max_visits]
+        nv = len(visits)
+        t_max = self.max_visits
+
+        icd = np.zeros((t_max, self.num_codes), dtype=np.float32)
+        lab = np.zeros((t_max, self.num_labs), dtype=np.float32)
+        lab_mask = np.zeros((t_max, self.num_labs), dtype=np.float32)
+        dt_forward = np.zeros((t_max, 1), dtype=np.float32)
+        dt_reverse = np.zeros((t_max, 1), dtype=np.float32)
+        visit_mask = np.zeros(t_max, dtype=bool)
+        visit_mask[:nv] = True
+
+        dates: list[pd.Timestamp | None] = []
+        for i, visit in enumerate(visits):
+            has_other_icd = False
+            for code in visit.get("icd9_codes", []):
+                code_idx = self.icd_name_to_idx.get(str(code).strip())
+                if code_idx is not None:
+                    icd[i, code_idx] = 1.0
+                else:
+                    has_other_icd = True
+            if has_other_icd and self.include_icd_other_bucket and self.other_icd_idx is not None:
+                icd[i, self.other_icd_idx] = 1.0
+
+            for item in visit.get("lab_values", []):
+                lab_idx = self.lab_name2idx.get(str(item.get("name", "")).strip())
+                if lab_idx is None:
+                    continue
+                lab[i, lab_idx] = float(item.get("z_value", 0.0) or 0.0)
+                lab_mask[i, lab_idx] = 1.0
+
+            dates.append(_parse_timestamp(visit.get("admit_time")))
+
+        for i in range(1, nv):
+            if dates[i] is not None and dates[i - 1] is not None:
+                dt_forward[i, 0] = float(max(0, (dates[i] - dates[i - 1]).days))
+            else:
+                dt_forward[i, 0] = 30.0
+
+        if nv >= 1 and dates[nv - 1] is not None:
+            for i in range(nv):
+                if dates[i] is not None:
+                    dt_reverse[i, 0] = float(max(0, (dates[nv - 1] - dates[i]).days))
+                else:
+                    dt_reverse[i, 0] = float(30 * (nv - 1 - i))
+
+        demo = _build_demo_vector(visits[-1] if visits else {})
+        target = np.array([self.labels[idx]], dtype=np.float32)
+        patient_id = str(p["patient_id"])
+        rationale = (
+            self.rationale_map.get(patient_id, DUMMY_RATIONALE)
+            if self.use_rationale
+            else DUMMY_RATIONALE
+        )
+
+        return {
+            "idx": torch.tensor(self.meta_idx[idx], dtype=torch.long),
+            "icd_seq": torch.from_numpy(icd),
+            "lab_seq": torch.from_numpy(lab),
+            "lab_mask": torch.from_numpy(lab_mask),
+            "time_intervals": torch.from_numpy(dt_reverse),
+            "elapsed_time": torch.from_numpy(dt_forward),
+            "visit_mask": torch.from_numpy(visit_mask),
+            "demo": torch.from_numpy(demo),
+            "targets": torch.from_numpy(target),
+            "rationale_text": rationale,
+        }
+
+
+def make_collate(tokenizer, max_reason_len: int = 2048):
+    def collate(batch):
+        out = {
+            "idx": torch.stack([sample["idx"] for sample in batch]),
+            "icd_seq": torch.stack([sample["icd_seq"] for sample in batch]),
+            "lab_seq": torch.stack([sample["lab_seq"] for sample in batch]),
+            "lab_mask": torch.stack([sample["lab_mask"] for sample in batch]),
+            "time_intervals": torch.stack([sample["time_intervals"] for sample in batch]),
+            "elapsed_time": torch.stack([sample["elapsed_time"] for sample in batch]),
+            "visit_mask": torch.stack([sample["visit_mask"] for sample in batch]),
+            "demo": torch.stack([sample["demo"] for sample in batch]),
+            "targets": torch.stack([sample["targets"] for sample in batch]),
+        }
+        texts = [sample["rationale_text"] for sample in batch]
+        enc = tokenizer(
+            texts,
+            padding=True,
+            truncation=True,
+            max_length=max_reason_len,
+            return_tensors="pt",
+        )
+        out["reason_ids"] = enc["input_ids"]
+        out["reason_mask"] = enc["attention_mask"]
+        return out
+
+    return collate
+
+
+class CARERBenchmarkTrainer:
+    def __init__(
+        self,
+        model,
+        train_ds,
+        val_ds,
+        config,
+        logger,
+        fold_id,
+        output_dir,
+        tokenizer,
+        model_name: str = "carer",
+    ):
+        self.model = model
+        self.train_ds = train_ds
+        self.val_ds = val_ds
+        self.cfg = config
+        self.logger = logger
+        self.fold_id = fold_id
+        self.model_name = model_name
+        self.tokenizer = tokenizer
+
+        train_cfg = config["training"]
+        requested_device = str(train_cfg.get("device", "cuda")).lower()
+        if requested_device == "cuda" and torch.cuda.is_available():
+            self.device = torch.device("cuda")
+        else:
+            self.device = torch.device("cpu")
+        self.model.to(self.device)
+
+        self.out_dir = output_dir
+        self.model_dir = os.path.join(output_dir, "models")
+        self.pred_dir = os.path.join(output_dir, "predictions")
+        self.res_dir = os.path.join(output_dir, "results")
+        os.makedirs(self.model_dir, exist_ok=True)
+        os.makedirs(self.pred_dir, exist_ok=True)
+        os.makedirs(self.res_dir, exist_ok=True)
+
+        self.batch_size = int(train_cfg["batch_size"])
+        self.epochs = int(train_cfg["epochs"])
+        self.patience = int(train_cfg.get("early_stopping_patience", train_cfg.get("patience", 10)))
+        self.grad_clip = float(train_cfg.get("grad_clip", 1.0))
+        self.num_workers = int(train_cfg.get("num_workers", 0))
+        self.max_reason_tokens = int(train_cfg.get("max_reason_tokens", 2048))
+        self.collate_fn = make_collate(tokenizer, max_reason_len=self.max_reason_tokens)
+
+        self.optimizer = AdamW(
+            self.model.parameters(),
+            lr=float(train_cfg["learning_rate"]),
+            weight_decay=float(train_cfg.get("weight_decay", 1e-5)),
+        )
+        self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            self.optimizer,
+            T_max=self.epochs,
+            eta_min=1e-6,
+        )
+        self.criterion = CARERLoss(gamma=float(train_cfg.get("gamma", 0.1))).to(self.device)
+
+        self.best_auc = -1.0
+        self.best_state = None
+        self.history = []
+
+    def _get_loader(self, dataset, shuffle: bool = False):
+        return DataLoader(
+            dataset,
+            batch_size=self.batch_size,
+            shuffle=shuffle,
+            num_workers=self.num_workers,
+            pin_memory=torch.cuda.is_available(),
+            collate_fn=self.collate_fn,
+        )
+
+    def _move_batch(self, batch: dict) -> dict:
+        return {
+            key: value.to(self.device) if isinstance(value, torch.Tensor) else value
+            for key, value in batch.items()
+        }
+
+    def train(self):
+        train_loader = self._get_loader(self.train_ds, shuffle=True)
+        val_loader = self._get_loader(self.val_ds, shuffle=False)
+
+        self.logger.info(
+            f"Fold {self.fold_id} | device={self.device} | train={len(self.train_ds)} | val={len(self.val_ds)}"
+        )
+
+        patience_counter = 0
+        for epoch in range(self.epochs):
+            self.model.train()
+            total = cls = align = 0.0
+            num_batches = 0
+
+            for batch in train_loader:
+                batch = self._move_batch(batch)
+                self.optimizer.zero_grad()
+                out = self.model(batch)
+                loss = self.criterion(out["logits"], batch["targets"], out["z_e"], out["z_r"])
+                loss["total"].backward()
+                if self.grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+                self.optimizer.step()
+
+                total += float(loss["total"].item())
+                cls += float(loss["cls"].item())
+                align += float(loss["align"].item())
+                num_batches += 1
+
+            train_loss = total / max(num_batches, 1)
+            train_cls = cls / max(num_batches, 1)
+            train_align = align / max(num_batches, 1)
+            val_metrics, val_loss = self.evaluate(val_loader)
+
+            self.history.append(
+                {
+                    "epoch": epoch,
+                    "train_loss": train_loss,
+                    "train_cls": train_cls,
+                    "train_align": train_align,
+                    "val_loss": val_loss,
+                    **val_metrics,
+                }
+            )
+            self.logger.info(
+                f"[Fold {self.fold_id}][Ep {epoch:02d}] "
+                f"Train Loss: {train_loss:.4f} | Train Cls: {train_cls:.4f} | "
+                f"Train Align: {train_align:.4f} | Val Loss: {val_loss:.4f} | "
+                f"AUC: {val_metrics['AUC']:.4f} | F1: {val_metrics['F1']:.4f} | "
+                f"Acc: {val_metrics['Accuracy']:.4f} | "
+                f"Precision: {val_metrics['Precision']:.4f} | Recall: {val_metrics['Recall']:.4f}"
+            )
+
+            if val_metrics["AUC"] > self.best_auc:
+                self.best_auc = val_metrics["AUC"]
+                self.best_state = {
+                    "epoch": epoch,
+                    "model": self.model.state_dict(),
+                    "metrics": val_metrics,
+                }
+                self._save_checkpoint()
+                patience_counter = 0
+            else:
+                patience_counter += 1
+                if patience_counter >= self.patience:
+                    self.logger.info(
+                        f"Early stopping at epoch {epoch + 1} (patience={self.patience})"
+                    )
+                    break
+
+            self.scheduler.step()
+
+        if self.best_state:
+            self.model.load_state_dict(self.best_state["model"])
+        self._save_history()
+        return self.best_auc
+
+    @torch.no_grad()
+    def evaluate(self, loader):
+        self.model.eval()
+        total_loss = 0.0
+        all_scores = []
+        all_labels = []
+
+        for batch in loader:
+            batch = self._move_batch(batch)
+            out = self.model(batch)
+            loss = self.criterion(out["logits"], batch["targets"], out["z_e"], out["z_r"])
+            total_loss += float(loss["total"].item())
+
+            scores = torch.sigmoid(out["logits"]).view(-1)
+            all_scores.append(scores.cpu().numpy())
+            all_labels.append(batch["targets"].view(-1).cpu().numpy().astype(np.int64))
+
+        y_true = np.concatenate(all_labels) if all_labels else np.zeros((0,), dtype=np.int64)
+        y_score = np.concatenate(all_scores) if all_scores else np.zeros((0,), dtype=np.float32)
+        y_prob = np.stack([1.0 - y_score, y_score], axis=1) if len(y_score) else np.zeros((0, 2))
+        y_pred = (y_score >= 0.5).astype(np.int64)
+        metrics = compute_classification_metrics(y_true, y_pred, y_prob, num_classes=2)
+        return metrics, total_loss / max(len(loader), 1)
+
+    @torch.no_grad()
+    def save_predictions(self, loader, meta_df: pd.DataFrame):
+        self.model.eval()
+        all_scores = []
+        all_labels = []
+        all_idxs = []
+
+        for batch in loader:
+            batch = self._move_batch(batch)
+            out = self.model(batch)
+            scores = torch.sigmoid(out["logits"]).view(-1)
+            all_scores.append(scores.cpu().numpy())
+            all_labels.extend(batch["targets"].view(-1).cpu().numpy().astype(np.int64).tolist())
+            all_idxs.extend(batch["idx"].cpu().numpy().astype(np.int64).tolist())
+
+        if not all_scores:
+            return
+
+        y_score = np.concatenate(all_scores)
+        y_prob = np.stack([1.0 - y_score, y_score], axis=1)
+        y_pred = (y_score >= 0.5).astype(np.int64)
+
+        data = {
+            "idx": all_idxs,
+            "y_true": all_labels,
+            "y_pred": y_pred.tolist(),
+        }
+        for col_idx, col_name in enumerate(probability_columns(2)):
+            data[col_name] = y_prob[:, col_idx]
+        df = pd.DataFrame(data)
+        df = df.merge(meta_df, on="idx", how="left")
+        out_path = os.path.join(self.pred_dir, f"preds_fold_{self.fold_id}.csv")
+        df.to_csv(out_path, index=False)
+
+    def _save_checkpoint(self):
+        path = os.path.join(self.model_dir, f"{self.model_name}_fold_{self.fold_id}_best.pth")
+        torch.save(self.best_state, path)
+        self.logger.info(f"Saved best checkpoint to: {path}")
+
+    def _save_history(self):
+        hist_df = pd.DataFrame(self.history)
+        hist_path = os.path.join(self.res_dir, f"history_fold_{self.fold_id}.csv")
+        hist_df.to_csv(hist_path, index=False)
+
+        if not self.best_state:
+            return
+        metrics = self.best_state["metrics"].copy()
+        cm = metrics.pop("ConfusionMatrix", None)
+        if cm is not None:
+            self._save_confusion_matrix(cm)
+        metrics_path = os.path.join(self.res_dir, f"metrics_fold_{self.fold_id}.json")
+        with open(metrics_path, "w") as f:
+            json.dump(metrics, f, indent=2)
+
+    def _save_confusion_matrix(self, cm):
+        cm_path = os.path.join(self.res_dir, f"confusion_matrix_fold_{self.fold_id}.csv")
+        pd.DataFrame(cm, index=class_labels(2), columns=class_labels(2)).to_csv(cm_path)
+
+        plt.figure(figsize=(4, 4))
+        plt.imshow(cm, interpolation="nearest", cmap="Blues")
+        plt.title(f"Confusion Matrix Fold {self.fold_id}")
+        plt.colorbar()
+        tick_marks = np.arange(2)
+        plt.xticks(tick_marks, class_labels(2))
+        plt.yticks(tick_marks, class_labels(2))
+        plt.xlabel("Predicted")
+        plt.ylabel("True")
+        plt.tight_layout()
+        img_path = os.path.join(self.res_dir, f"confusion_matrix_fold_{self.fold_id}.png")
+        plt.savefig(img_path, dpi=200)
+        plt.close()
+
+
+def build_carer_model(config: dict, num_icd_codes: int, num_lab_items: int, demo_input_dim: int):
+    model_cfg = config["model"]
+    return CARERModel(
+        num_icd_codes=num_icd_codes,
+        num_lab_items=num_lab_items,
+        demo_input_dim=demo_input_dim,
+        num_classes=1,
+        embed_dim=int(model_cfg.get("icd_embed_dim", 64)),
+        hidden_dim=int(model_cfg.get("hidden_dim", 256)),
+        dropout=float(model_cfg.get("dropout", 0.3)),
+        longformer_name=str(model_cfg["clinical_longformer"]),
+        use_notes=bool(model_cfg.get("use_notes", False)),
+        max_visits=int(config["data"].get("max_visits", 50)),
+        freeze_reason_layers=int(model_cfg.get("freeze_reason_layers", 9)),
+    )
+
+
+def _build_demo_vector(visit: dict) -> np.ndarray:
+    demo = visit.get("demographics", {}) if visit else {}
+    age = float(demo.get("age", 0) or 0) / 100.0
+    gender = str(demo.get("gender", "")).upper()
+    gender_vec = (
+        np.array([1.0, 0.0], dtype=np.float32)
+        if gender == "M"
+        else np.array([0.0, 1.0], dtype=np.float32)
+    )
+    race = str(demo.get("race", "OTHER") or "OTHER").upper().strip()
+    if race not in CANONICAL_RACE_CATEGORIES:
+        race = "OTHER"
+    race_vec = np.zeros((len(CANONICAL_RACE_CATEGORIES),), dtype=np.float32)
+    race_vec[CANONICAL_RACE_CATEGORIES.index(race)] = 1.0
+    return np.concatenate([np.array([age], dtype=np.float32), gender_vec, race_vec], axis=0)
+
+
+def _parse_timestamp(value):
+    if value in (None, "", np.nan):
+        return None
+    try:
+        ts = pd.to_datetime(value)
+    except Exception:
+        return None
+    if pd.isna(ts):
+        return None
+    return ts

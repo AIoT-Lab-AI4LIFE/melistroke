@@ -3,6 +3,9 @@ project_name: "Stroke_Sequence_Note_Fusion"
 # Current note-fusion experiment to run
 run_experiment: "exp06_ode_gat_note_cross_attention"
 
+data:
+  format: "legacy_sequence_npz"
+
 task:
   num_classes: 2
   positive_labels: [1, 2]

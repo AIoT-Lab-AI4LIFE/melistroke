@@ -1,5 +1,8 @@
 project_name: "Stroke_Sequence_Benchmark"
 
+data:
+  format: "legacy_sequence_npz"
+
 task:
   num_classes: 2  # 2 = non_stroke vs any_stroke, 3 = non_stroke / ischemic / hemorrhagic
   positive_labels: [1, 2]  # used only when num_classes = 2
