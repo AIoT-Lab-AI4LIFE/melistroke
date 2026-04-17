@@ -248,6 +248,7 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
         n_folds=n_folds,
         val_ratio=float(config["cv"].get("val_ratio", 0.1)),
         random_state=int(config["cv"]["random_state"]),
+        strategy=str(config["cv"].get("strategy", "grouped")),
     ):
         fold_id = fold.fold_id
         train_idx = fold.train_idx

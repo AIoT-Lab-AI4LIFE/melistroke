@@ -23,7 +23,11 @@ import os
 import json
 import time
 import argparse
+import subprocess
+import urllib.error
+import urllib.request
 from pathlib import Path
+from typing import Optional
 
 import yaml
 from tqdm import tqdm
@@ -83,6 +87,99 @@ def estimate_tokens(text: str) -> int:
     return len(text) // CHARS_PER_TOKEN + 1
 
 
+def _load_lab_range_map(cfg: dict) -> dict:
+    items = cfg.get("preprocess", {}).get("lab_items", [])
+    out = {}
+    for item in items:
+        name = str(item.get("name", "")).strip()
+        if not name:
+            continue
+        low = item.get("low")
+        high = item.get("high")
+        try:
+            low = float(low) if low is not None else None
+            high = float(high) if high is not None else None
+        except (TypeError, ValueError):
+            low, high = None, None
+        out[name] = {"low": low, "high": high, "unit": str(item.get("unit", "")).strip()}
+    return out
+
+
+def _humanize_lab_name(name: str) -> str:
+    text = str(name).strip().replace("_", " ")
+    aliases = {
+        "hba1c": "HbA1c",
+        "ldl c": "LDL cholesterol",
+        "hdl c": "HDL cholesterol",
+        "aptt": "aPTT",
+        "pt": "PT",
+        "inr": "INR",
+        "c reactive protein": "C-reactive protein",
+    }
+    return aliases.get(text.lower(), text)
+
+
+def _visit_diagnosis_names(visit: dict) -> list[str]:
+    if visit.get("icd9_names"):
+        return [str(name).strip() for name in visit.get("icd9_names", []) if str(name).strip()]
+    names = []
+    for rec in visit.get("diagnoses_icd", []):
+        name = str(rec.get("name", "")).strip()
+        if name:
+            names.append(name)
+    return names
+
+
+def _verbalize_lab(lab: dict, lab_ranges: dict) -> Optional[str]:
+    if "verbalized" in lab:
+        return str(lab.get("verbalized", "")).strip() or None
+
+    name = str(lab.get("name", "")).strip()
+    if not name:
+        return None
+    value = lab.get("value")
+    unit = str(lab.get("unit", "")).strip() or lab_ranges.get(name, {}).get("unit", "")
+    value_text = str(value).strip()
+    if not value_text:
+        return None
+
+    relation = None
+    try:
+        value_f = float(value)
+        low = lab_ranges.get(name, {}).get("low")
+        high = lab_ranges.get(name, {}).get("high")
+        if high is not None and value_f > high:
+            relation = "above reference range"
+        elif low is not None and value_f < low:
+            relation = "below reference range"
+        elif low is not None or high is not None:
+            relation = "within recorded range"
+    except (TypeError, ValueError):
+        relation = None
+
+    text = f"{_humanize_lab_name(name)}: {value_text}"
+    if unit:
+        text += f" {unit}"
+    if relation:
+        text += f" ({relation})"
+    return text
+
+
+def _visit_note_text(visit: dict) -> str:
+    if visit.get("clinical_notes"):
+        return str(visit.get("clinical_notes", "")).strip()
+
+    notes = visit.get("notes", {}) or {}
+    parts = []
+    discharge = str(notes.get("discharge", "")).strip()
+    radiology = str(notes.get("radiology", "")).strip()
+    if discharge:
+        parts.append(f"[discharge]\n{discharge}")
+    if radiology:
+        parts.append(f"[radiology]\n{radiology}")
+    return "\n\n".join(parts)
+
+
 # ======================================================================
 # Prompt template — matching CARER paper Figure 8 (Appendix B)
 # ======================================================================
@@ -134,29 +231,31 @@ def format_demographics(visits: list) -> str:
     # Race/gender are stable across visits so also taken from visits[0].
     d = visits[0].get("demographics", {})
     race = d.get("race", "unknown").lower()
-    gender = "male" if d.get("gender") == "M" else "female"
+    sex = str(d.get("sex", d.get("gender", ""))).upper()
+    gender = "male" if sex == "M" else "female"
     age = d.get("age", "unknown")
     return (f"Demographic: Patient is a {race} {gender}. "
             f"At the first visit, they were {age} years old.\n")
 
 
-def format_visit_data(visit: dict, num: int, note_char_limit: int = 2000) -> str:
+def format_visit_data(visit: dict, num: int, lab_ranges: dict, note_char_limit: int = 2000) -> str:
     parts = [f"Visit {num}"]
 
-    codes = visit.get("icd9_codes", [])
-    names = visit.get("icd9_names", [])
-    if codes:
+    names = _visit_diagnosis_names(visit)
+    if names:
         parts.append("ICD Diagnoses: Patient was diagnosed with the following:")
-        for c, n in zip(codes, names):
-            parts.append(f"  \u2022 {n}")
+        for name in names:
+            parts.append(f"  \u2022 {name}")
 
-    labs = visit.get("lab_values", [])
+    labs = visit.get("lab_values", []) or visit.get("labs", [])
     if labs:
         parts.append("Lab values: The patients recorded the following lab values:")
         for l in labs:
-            parts.append(f"  \u2022 {l.get('verbalized', l['name'])}")
+            verbalized = _verbalize_lab(l, lab_ranges)
+            if verbalized:
+                parts.append(f"  \u2022 {verbalized}")
 
-    note = visit.get("clinical_notes", "")
+    note = _visit_note_text(visit)
     if note and len(note) > 50:
         truncated = note[:note_char_limit]
         if len(note) > note_char_limit:
@@ -196,6 +295,7 @@ def collect_retrieved_docs(visits: list, token_limit: int = 2000) -> str:
 
 
 def build_prompt(patient: dict,
+                 lab_ranges: dict,
                  notes_tokens_per_visit: int = 500,
                  docs_tokens_total: int = 2000,
                  max_input_tokens: int = 13000) -> tuple:
@@ -225,7 +325,7 @@ def build_prompt(patient: dict,
     visit_texts = []
     for i, v in enumerate(visits):
         visit_texts.append(
-            format_visit_data(v, i + 1, note_char_limit=note_chars_per_visit)
+            format_visit_data(v, i + 1, lab_ranges=lab_ranges, note_char_limit=note_chars_per_visit)
         )
 
     patient_data = (
@@ -274,6 +374,146 @@ def format_breakdown(breakdown: dict) -> str:
     )
 
 
+class GatewayRequestError(Exception):
+    def __init__(self, message: str, *, status_code: int | None = None,
+                 response_body: str = "", error_type: str | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.response_body = response_body
+        self.error_type = error_type
+
+
+def _curl_like_headers(content_type: bool = True, api_key: Optional[str] = None) -> dict:
+    headers = {
+        "Accept": "*/*",
+        "User-Agent": "curl/8.5.0",
+    }
+    if content_type:
+        headers["Content-Type"] = "application/json"
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
+def _gateway_request_urllib(method: str, url: str, payload: Optional[dict],
+                            timeout: int, api_key: Optional[str]) -> dict:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers = _curl_like_headers(content_type=payload is not None, api_key=api_key)
+    req = urllib.request.Request(url=url, data=body, headers=headers, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return json.loads(raw)
+            except json.JSONDecodeError as e:
+                raise GatewayRequestError(
+                    f"Invalid JSON response: {e}",
+                    status_code=getattr(resp, "status", None),
+                    response_body=raw,
+                    error_type=type(e).__name__,
+                )
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        raise GatewayRequestError(
+            f"HTTP Error {e.code}: {e.reason}",
+            status_code=e.code,
+            response_body=raw,
+            error_type=type(e).__name__,
+        )
+    except Exception as e:
+        raise GatewayRequestError(
+            str(e),
+            response_body="",
+            error_type=type(e).__name__,
+        )
+
+
+def _gateway_request_curl(method: str, url: str, payload: Optional[dict],
+                          timeout: int, api_key: Optional[str]) -> dict:
+    cmd = [
+        "curl",
+        "-sS",
+        "--max-time", str(timeout),
+        "-X", method.upper(),
+    ]
+    for key, value in _curl_like_headers(content_type=payload is not None, api_key=api_key).items():
+        cmd.extend(["-H", f"{key}: {value}"])
+    if payload is not None:
+        cmd.extend(["-d", json.dumps(payload, ensure_ascii=False)])
+    cmd.extend(["-w", "\n__HTTP_STATUS__:%{http_code}", url])
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except Exception as e:
+        raise GatewayRequestError(str(e), error_type=type(e).__name__)
+
+    stdout = proc.stdout or ""
+    stderr = proc.stderr or ""
+    marker = "\n__HTTP_STATUS__:"
+    if marker in stdout:
+        raw_body, status_text = stdout.rsplit(marker, 1)
+        try:
+            status_code = int(status_text.strip())
+        except ValueError:
+            status_code = None
+    else:
+        raw_body = stdout
+        status_code = None
+
+    if proc.returncode != 0:
+        raise GatewayRequestError(
+            f"curl exit code {proc.returncode}",
+            status_code=status_code,
+            response_body=(raw_body + ("\n" + stderr if stderr else ""))[:4000],
+            error_type="CurlError",
+        )
+    if status_code is not None and status_code >= 400:
+        raise GatewayRequestError(
+            f"HTTP Error {status_code}",
+            status_code=status_code,
+            response_body=(raw_body + ("\n" + stderr if stderr else ""))[:4000],
+            error_type="HTTPError",
+        )
+    try:
+        return json.loads(raw_body)
+    except json.JSONDecodeError as e:
+        raise GatewayRequestError(
+            f"Invalid JSON response: {e}",
+            status_code=status_code,
+            response_body=(raw_body + ("\n" + stderr if stderr else ""))[:4000],
+            error_type=type(e).__name__,
+        )
+
+
+def _chat_completion_request(base_url: str, payload: dict, *,
+                             transport: str, timeout: int,
+                             api_key: Optional[str]) -> dict:
+    url = base_url.rstrip("/") + "/chat/completions"
+    if transport == "curl":
+        return _gateway_request_curl("POST", url, payload, timeout, api_key)
+    return _gateway_request_urllib("POST", url, payload, timeout, api_key)
+
+
+def _extract_rationale_and_usage(resp_json: dict) -> tuple[str, Optional[int], Optional[int]]:
+    choices = resp_json.get("choices") or []
+    if not choices:
+        return "", None, None
+
+    message = choices[0].get("message") or {}
+    content = str(message.get("content") or "").strip()
+    reasoning = str(message.get("reasoning") or "").strip()
+
+    if content and reasoning and content != reasoning:
+        rationale = reasoning + "\n\n" + content
+    else:
+        rationale = content or reasoning
+
+    usage = resp_json.get("usage") or {}
+    tokens_in = usage.get("prompt_tokens")
+    tokens_out = usage.get("completion_tokens")
+    return rationale, tokens_in, tokens_out
+
+
 # ======================================================================
 # Main
 # ======================================================================
@@ -289,6 +529,8 @@ def main():
                         help="Build prompts and print token breakdown — no API calls")
     parser.add_argument("--patient",   default=None,
                         help="Process only this patient_id (string)")
+    parser.add_argument("--max-patients", type=int, default=None,
+                        help="Optional cap after loading/filtering patients.")
     args = parser.parse_args()
 
     with open(args.config) as f:
@@ -296,6 +538,7 @@ def main():
 
     out_dir = cfg["paths"]["output"]
     rat_cfg = cfg["rationale"]
+    lab_ranges = _load_lab_range_map(cfg)
 
     model_name      = rat_cfg["model"]
     max_output      = rat_cfg["max_tokens"]
@@ -320,6 +563,8 @@ def main():
         if not patients:
             print(f"ERROR: patient_id '{args.patient}' not found in {input_path}")
             return
+    if args.max_patients is not None:
+        patients = patients[:args.max_patients]
 
     print(f"Loaded {len(patients)} patient(s)")
     print(f"Context: {max_context} total | {max_input_tokens} input | {max_output} output")
@@ -333,7 +578,7 @@ def main():
         with open(prompts_path, "w") as fp:
             for p in patients:
                 pid = p["patient_id"]
-                instr, user, bd = build_prompt(p, **prompt_kwargs)
+                instr, user, bd = build_prompt(p, lab_ranges=lab_ranges, **prompt_kwargs)
                 total_tokens_all += bd["total"]
                 if bd["truncated"]:
                     truncated_count += 1
@@ -363,25 +608,23 @@ def main():
 
     # ── Live run ───────────────────────────────────────────────────────────────
     backend = rat_cfg.get("backend", "openai")
-    base_url = rat_cfg.get("base_url")
+    base_url = rat_cfg.get("base_url") or ("https://api.openai.com/v1" if backend == "openai" else None)
     api_key_env = rat_cfg.get("api_key_env", "OPENAI_API_KEY")
     api_key = rat_cfg.get("api_key") or os.environ.get(api_key_env)
     require_api_key = rat_cfg.get("require_api_key", backend == "openai")
+    transport = rat_cfg.get("transport") or ("curl" if backend == "openai_compatible" else "urllib")
+    request_timeout = int(rat_cfg.get("request_timeout_sec", 180))
 
     if require_api_key and not api_key:
         print(f"ERROR: Set {api_key_env} in environment or .env file")
         return
+    if not base_url:
+        print("ERROR: rationale.base_url must be set for this backend")
+        return
 
-    from openai import OpenAI
-    import openai as _openai
-    client_kwargs = {
-        "api_key": api_key or "ollama",
-    }
-    if base_url:
-        client_kwargs["base_url"] = base_url
-    client = OpenAI(**client_kwargs)
     print(f"Backend: {backend} | model={model_name}"
-          + (f" | base_url={base_url}" if base_url else ""))
+          + (f" | base_url={base_url}" if base_url else "")
+          + f" | transport={transport}")
 
     output_path  = os.path.join(out_dir, "rationales.jsonl")
     prompts_path = os.path.join(out_dir, "prompts.jsonl")
@@ -419,7 +662,7 @@ def main():
             if pid in completed:
                 continue
 
-            instr, user, bd = build_prompt(patient, **prompt_kwargs)
+            instr, user, bd = build_prompt(patient, lab_ranges=lab_ranges, **prompt_kwargs)
             tqdm.write(f"  pid={pid}  {format_breakdown(bd)}")
 
             # Always save the prompt so you can audit what was sent
@@ -432,19 +675,23 @@ def main():
             pout.flush()
 
             try:
-                resp = client.chat.completions.create(
-                    model=model_name,
-                    messages=[
+                payload = {
+                    "model": model_name,
+                    "messages": [
                         {"role": "system", "content": instr},
                         {"role": "user",   "content": user},
                     ],
-                    temperature=rat_cfg["temperature"],
-                    max_tokens=max_output,
+                    "temperature": rat_cfg["temperature"],
+                    "max_tokens": max_output,
+                }
+                resp_json = _chat_completion_request(
+                    base_url,
+                    payload,
+                    transport=transport,
+                    timeout=request_timeout,
+                    api_key=api_key if require_api_key else api_key,
                 )
-                rationale = resp.choices[0].message.content
-                usage = getattr(resp, "usage", None)
-                actual_in  = getattr(usage, "prompt_tokens", None)
-                actual_out = getattr(usage, "completion_tokens", None)
+                rationale, actual_in, actual_out = _extract_rationale_and_usage(resp_json)
                 if actual_in is not None and actual_out is not None:
                     tqdm.write(f"         actual tokens: in={actual_in} out={actual_out}")
                 else:
@@ -459,46 +706,65 @@ def main():
                 fout.flush()
                 success += 1
 
-            except _openai.RateLimitError as e:
-                wait = getattr(e, "retry_after", None) or 60
-                tqdm.write(f"  ⚠ Rate limit pid={pid}: waiting {wait}s")
-                time.sleep(wait)
-                errors += 1
-
-            except _openai.BadRequestError as e:
-                tqdm.write(f"  ⚠ Context too long pid={pid}: retrying at half budget")
-                try:
-                    half_kwargs = {**prompt_kwargs,
-                                   "notes_tokens_per_visit": prompt_kwargs["notes_tokens_per_visit"] // 2,
-                                   "docs_tokens_total":      prompt_kwargs["docs_tokens_total"] // 2,
-                                   "max_input_tokens":       max_input_tokens // 2}
-                    instr2, user2, bd2 = build_prompt(patient, **half_kwargs)
-                    tqdm.write(f"         retry  {format_breakdown(bd2)}")
-                    resp = client.chat.completions.create(
-                        model=model_name,
-                        messages=[
-                            {"role": "system", "content": instr2},
-                            {"role": "user",   "content": user2},
-                        ],
-                        temperature=rat_cfg["temperature"],
-                        max_tokens=max_output,
-                    )
-                    fout.write(json.dumps({
-                        "patient_id": pid,
-                        "rationale":  resp.choices[0].message.content,
-                        "tokens_in":  getattr(getattr(resp, "usage", None), "prompt_tokens", None),
-                        "tokens_out": getattr(getattr(resp, "usage", None), "completion_tokens", None),
-                        "retried":    True,
-                    }) + "\n")
-                    fout.flush()
-                    success += 1
-                except Exception as e2:
-                    tqdm.write(f"  ✗ Retry failed pid={pid}: {str(e2)[:120]}")
+            except GatewayRequestError as e:
+                body_preview = (e.response_body or "").strip().replace("\n", " ")
+                if e.status_code == 429:
+                    tqdm.write(f"  ⚠ Rate limit pid={pid}: waiting 60s | body={body_preview[:160]}")
+                    time.sleep(60)
                     errors += 1
+                    continue
+
+                if e.status_code == 400:
+                    tqdm.write(f"  ⚠ Context too long pid={pid}: retrying at half budget")
+                    try:
+                        half_kwargs = {**prompt_kwargs,
+                                       "notes_tokens_per_visit": prompt_kwargs["notes_tokens_per_visit"] // 2,
+                                       "docs_tokens_total":      prompt_kwargs["docs_tokens_total"] // 2,
+                                       "max_input_tokens":       max_input_tokens // 2}
+                        instr2, user2, bd2 = build_prompt(patient, lab_ranges=lab_ranges, **half_kwargs)
+                        tqdm.write(f"         retry  {format_breakdown(bd2)}")
+                        resp_json = _chat_completion_request(
+                            base_url,
+                            {
+                                "model": model_name,
+                                "messages": [
+                                    {"role": "system", "content": instr2},
+                                    {"role": "user",   "content": user2},
+                                ],
+                                "temperature": rat_cfg["temperature"],
+                                "max_tokens": max_output,
+                            },
+                            transport=transport,
+                            timeout=request_timeout,
+                            api_key=api_key if require_api_key else api_key,
+                        )
+                        rationale2, tokens_in2, tokens_out2 = _extract_rationale_and_usage(resp_json)
+                        fout.write(json.dumps({
+                            "patient_id": pid,
+                            "rationale":  rationale2,
+                            "tokens_in":  tokens_in2,
+                            "tokens_out": tokens_out2,
+                            "retried":    True,
+                        }) + "\n")
+                        fout.flush()
+                        success += 1
+                        continue
+                    except Exception as e2:
+                        tqdm.write(f"  ✗ Retry failed pid={pid}: {str(e2)[:120]}")
+                        errors += 1
+                        continue
+
+                msg = f"  ✗ Error pid={pid}: {str(e)[:120]}"
+                if e.status_code is not None:
+                    msg += f" | status={e.status_code}"
+                if body_preview:
+                    msg += f" | body={body_preview[:160]}"
+                tqdm.write(msg)
+                errors += 1
 
             except Exception as e:
                 errors += 1
-                tqdm.write(f"  ✗ Error pid={pid}: {str(e)[:120]}")
+                tqdm.write(f"  ✗ Error pid={pid}: {type(e).__name__}: {str(e)[:160]}")
 
             if delay > 0:
                 time.sleep(delay)

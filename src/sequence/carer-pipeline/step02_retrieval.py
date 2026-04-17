@@ -36,6 +36,7 @@ import re
 import os
 import json
 import argparse
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -45,6 +46,96 @@ from tqdm import tqdm
 
 # Maximum queries per similarity batch — bounds peak RAM
 BATCH_SIM = 1000
+
+
+def _load_lab_range_map(cfg: dict) -> dict:
+    """Build {lab_name: (low, high)} from either old or new config layouts."""
+    items = cfg.get("preprocess", {}).get("lab_items", [])
+    out = {}
+    for item in items:
+        name = str(item.get("name", "")).strip()
+        if not name:
+            continue
+        low = item.get("low")
+        high = item.get("high")
+        if low is None and high is None:
+            continue
+        try:
+            low = float(low) if low is not None else None
+            high = float(high) if high is not None else None
+        except (TypeError, ValueError):
+            continue
+        out[name] = (low, high)
+    return out
+
+
+def _visit_diagnosis_names(visit: dict) -> List[str]:
+    """Return diagnosis names for either legacy CARER or standard raw schema."""
+    if visit.get("icd9_names"):
+        return [str(name).strip() for name in visit.get("icd9_names", []) if str(name).strip()]
+
+    names = []
+    for rec in visit.get("diagnoses_icd", []):
+        name = str(rec.get("name", "")).strip()
+        if name:
+            names.append(name)
+    return names
+
+
+def _humanize_lab_name(name: str) -> str:
+    text = str(name).strip().replace("_", " ")
+    aliases = {
+        "hba1c": "HbA1c",
+        "ldl c": "LDL cholesterol",
+        "hdl c": "HDL cholesterol",
+        "aptt": "aPTT",
+        "pt": "PT",
+        "inr": "INR",
+        "c reactive protein": "C-reactive protein",
+        "white blood cells": "white blood cells",
+        "blood urea nitrogen": "blood urea nitrogen",
+    }
+    return aliases.get(text.lower(), text)
+
+
+def _legacy_lab_query(lab: dict) -> Optional[str]:
+    """Keep original CARER retrieval behaviour for old schema."""
+    if lab.get("flag", "normal") == "normal":
+        return None
+    raw = str(lab.get("verbalized", "")).strip()
+    if not raw:
+        return None
+    return re.split(r",\s*[\d]", raw)[0].strip() or None
+
+
+def _raw_lab_query(lab: dict, lab_ranges: dict) -> Optional[str]:
+    """Derive an abnormal-lab query from raw standard schema on the fly.
+
+    This preserves the CARER idea of querying disease knowledge with abnormal
+    lab findings, but keeps the canonical dataset free of precomputed flags.
+    """
+    name = str(lab.get("name", "")).strip()
+    if not name:
+        return None
+
+    try:
+        value = float(lab.get("value"))
+    except (TypeError, ValueError):
+        return None
+
+    low, high = lab_ranges.get(name, (None, None))
+    if low is None and high is None:
+        return None
+
+    descriptor = None
+    if high is not None and value > high:
+        descriptor = "high"
+    elif low is not None and value < low:
+        descriptor = "low"
+    if descriptor is None:
+        return None
+
+    return f"{descriptor} {_humanize_lab_name(name)}"
 
 
 # ======================================================================
@@ -329,6 +420,7 @@ def main():
 
     out_dir = cfg["paths"]["output"]
     ret_cfg = cfg["retrieval"]
+    lab_ranges = _load_lab_range_map(cfg)
 
     # 1. Build corpus
     print("=== Building PrimeKG disease corpus ===")
@@ -435,7 +527,7 @@ def main():
                 # ICD code names — one query per code.
                 # Mark as icd_queries so they rank above lab queries
                 # when we apply the prioritize_icd_hits sort later.
-                for name in v.get("icd9_names", []):
+                for name in _visit_diagnosis_names(v):
                     q = name.strip()
                     if q and q not in seen_this_visit:
                         seen_this_visit.add(q)
@@ -447,15 +539,15 @@ def main():
                 # -> "high creatinine".  MedCPT was trained on PubMed search
                 # queries; raw clinical measurements add noise and pull the
                 # embedding away from the disease concept.
-                for lab in v.get("lab_values", []):
-                    if lab.get("flag", "normal") == "normal":
-                        continue
-                    raw = lab.get("verbalized", "").strip()
-                    if not raw:
-                        continue
-                    # Remove everything from the first comma/digit onward
-                    # e.g. "high creatinine, 2.4 mg/dL" -> "high creatinine"
-                    q = re.split(r",\s*[\d]", raw)[0].strip()
+                raw_labs = v.get("lab_values", [])
+                if not raw_labs and v.get("labs"):
+                    raw_labs = v.get("labs", [])
+
+                for lab in raw_labs:
+                    if "verbalized" in lab or "flag" in lab:
+                        q = _legacy_lab_query(lab)
+                    else:
+                        q = _raw_lab_query(lab, lab_ranges)
                     if q and q not in seen_this_visit:
                         seen_this_visit.add(q)
                         query_to_visits[q].append((pi, vi))

@@ -131,6 +131,7 @@ def main(config_path="configs/sequence_carer_model_benchmark_config.yaml", exper
         n_folds=n_folds,
         val_ratio=val_ratio,
         random_state=random_state,
+        strategy=str(config["cv"].get("strategy", "grouped")),
     ):
         logger.info(f"\n=== FOLD {fold.fold_id}/{n_folds} ===")
         logger.info(

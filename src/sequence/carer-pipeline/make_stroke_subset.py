@@ -45,7 +45,17 @@ def is_isch_icd9(code: str) -> bool:
 
 
 def infer_stroke_label(record: dict):
+    existing = record.get("labels", {}).get("stroke")
+    if existing is not None:
+        return int(existing)
+
     codes = record.get("label_visit", {}).get("icd9_codes", [])
+    if not codes:
+        codes = [
+            rec.get("code", "")
+            for rec in record.get("label_visit", {}).get("diagnoses_icd", [])
+            if rec.get("code")
+        ]
     has_hemo = False
     has_isch = False
     has_i64 = False
@@ -183,7 +193,7 @@ def summarize(records):
 def main():
     ap = argparse.ArgumentParser(description="Create a CARER subset for binary stroke experiments")
     ap.add_argument("--config", default="config.yaml")
-    ap.add_argument("--subset_output", default="data/carer_mimiciv_stroke_subset")
+    ap.add_argument("--subset_output", default="data/stroke_prediction_standard/balanced_binary")
     ap.add_argument(
         "--sampling_mode",
         choices=["stratified_size", "balanced_binary"],
@@ -215,30 +225,43 @@ def main():
     }
 
     for split in ["train", "val", "test"]:
-        src = source_dir / f"{split}_with_docs.jsonl"
-        records = load_jsonl(src)
-        source_summary = summarize(records)
-        sampled = sample_records(records, split, args, rng)
-        for rec in sampled:
+        src_plain = source_dir / f"{split}.jsonl"
+        src_docs = source_dir / f"{split}_with_docs.jsonl"
+        plain_records = load_jsonl(src_plain)
+        docs_records = load_jsonl(src_docs) if src_docs.exists() else []
+
+        source_summary = summarize(plain_records)
+        sampled_plain = sample_records(plain_records, split, args, rng)
+        sampled_ids = {rec["patient_id"] for rec in sampled_plain}
+        docs_by_id = {rec["patient_id"]: rec for rec in docs_records}
+        sampled_docs = [docs_by_id[pid] for pid in [rec["patient_id"] for rec in sampled_plain] if pid in docs_by_id]
+
+        for rec in sampled_plain:
             rec["subset_split"] = split
-        write_jsonl(subset_dir / f"{split}.jsonl", sampled)
-        write_jsonl(subset_dir / f"{split}_with_docs.jsonl", sampled)
-        combined_plain.extend(sampled)
-        combined_docs.extend(sampled)
-        split_ids[split] = [rec["patient_id"] for rec in sampled]
+        for rec in sampled_docs:
+            rec["subset_split"] = split
+
+        write_jsonl(subset_dir / f"{split}.jsonl", sampled_plain)
+        if sampled_docs:
+            write_jsonl(subset_dir / f"{split}_with_docs.jsonl", sampled_docs)
+
+        combined_plain.extend(sampled_plain)
+        combined_docs.extend(sampled_docs)
+        split_ids[split] = [rec["patient_id"] for rec in sampled_plain]
         summary[split] = {
             "source": source_summary,
-            "sampled": summarize(sampled),
+            "sampled": summarize(sampled_plain),
         }
 
     write_jsonl(subset_dir / "patients.jsonl", combined_plain)
-    write_jsonl(subset_dir / "patients_with_docs.jsonl", combined_docs)
+    if combined_docs:
+        write_jsonl(subset_dir / "patients_with_docs.jsonl", combined_docs)
     with (subset_dir / "split.json").open("w") as f:
         json.dump(split_ids, f, indent=2)
     with (subset_dir / "subset_summary.json").open("w") as f:
         json.dump(summary, f, indent=2)
 
-    for meta_name in ["icd9_vocab.json", "lab_stats.json"]:
+    for meta_name in ["icd9_vocab.json", "lab_stats.json", "dataset_manifest.json", "stats.json"]:
         src = source_dir / meta_name
         if src.exists():
             shutil.copy2(src, subset_dir / meta_name)
@@ -248,6 +271,10 @@ def main():
     subset_cfg["paths"]["checkpoints"] = f"checkpoints/{subset_dir.name}"
     subset_cfg["training"]["task"] = "stroke"
     with (subset_dir / "config_stroke_subset.yaml").open("w") as f:
+        yaml.safe_dump(subset_cfg, f, sort_keys=False)
+
+    config_name = Path(args.config).name
+    with (subset_dir / config_name).open("w") as f:
         yaml.safe_dump(subset_cfg, f, sort_keys=False)
 
     print(f"Subset written to {subset_dir}")

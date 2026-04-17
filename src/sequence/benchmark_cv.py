@@ -7,7 +7,12 @@ from dataclasses import dataclass
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import GroupKFold, GroupShuffleSplit
+from sklearn.model_selection import (
+    GroupKFold,
+    GroupShuffleSplit,
+    StratifiedKFold,
+    StratifiedShuffleSplit,
+)
 
 from src.sequence.classification_utils import class_labels
 
@@ -26,33 +31,67 @@ def iter_grouped_cv_splits(
     n_folds: int,
     val_ratio: float,
     random_state: int,
+    strategy: str = "grouped",
 ):
     y = np.asarray(y)
     groups = np.asarray(groups)
     x_dummy = np.zeros((len(y), 1), dtype=np.float32)
+    strategy = str(strategy).lower().strip()
 
-    gkf = GroupKFold(n_splits=int(n_folds))
-    for fold_id, (train_val_idx, test_idx) in enumerate(
-        gkf.split(x_dummy, y, groups=groups), start=1
-    ):
-        gss = GroupShuffleSplit(
-            n_splits=1,
-            test_size=float(val_ratio),
-            random_state=int(random_state) + fold_id - 1,
-        )
-        inner_train_idx, inner_val_idx = next(
-            gss.split(
-                x_dummy[train_val_idx],
-                y[train_val_idx],
-                groups=groups[train_val_idx],
+    if strategy == "grouped":
+        outer = GroupKFold(n_splits=int(n_folds))
+        outer_iter = outer.split(x_dummy, y, groups=groups)
+        for fold_id, (train_val_idx, test_idx) in enumerate(outer_iter, start=1):
+            inner = GroupShuffleSplit(
+                n_splits=1,
+                test_size=float(val_ratio),
+                random_state=int(random_state) + fold_id - 1,
             )
+            inner_train_idx, inner_val_idx = next(
+                inner.split(
+                    x_dummy[train_val_idx],
+                    y[train_val_idx],
+                    groups=groups[train_val_idx],
+                )
+            )
+            yield BenchmarkFold(
+                fold_id=fold_id,
+                train_idx=train_val_idx[inner_train_idx],
+                val_idx=train_val_idx[inner_val_idx],
+                test_idx=test_idx,
+            )
+        return
+
+    if strategy == "stratified":
+        outer = StratifiedKFold(
+            n_splits=int(n_folds),
+            shuffle=True,
+            random_state=int(random_state),
         )
-        yield BenchmarkFold(
-            fold_id=fold_id,
-            train_idx=train_val_idx[inner_train_idx],
-            val_idx=train_val_idx[inner_val_idx],
-            test_idx=test_idx,
-        )
+        outer_iter = outer.split(x_dummy, y)
+        for fold_id, (train_val_idx, test_idx) in enumerate(outer_iter, start=1):
+            inner = StratifiedShuffleSplit(
+                n_splits=1,
+                test_size=float(val_ratio),
+                random_state=int(random_state) + fold_id - 1,
+            )
+            inner_train_idx, inner_val_idx = next(
+                inner.split(
+                    x_dummy[train_val_idx],
+                    y[train_val_idx],
+                )
+            )
+            yield BenchmarkFold(
+                fold_id=fold_id,
+                train_idx=train_val_idx[inner_train_idx],
+                val_idx=train_val_idx[inner_val_idx],
+                test_idx=test_idx,
+            )
+        return
+
+    raise ValueError(
+        f"Unsupported CV strategy '{strategy}'. Choose from {{'grouped', 'stratified'}}."
+    )
 
 
 def save_test_metrics_and_confusion_matrix(
