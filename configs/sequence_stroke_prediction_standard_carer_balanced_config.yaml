@@ -1,0 +1,95 @@
+project_name: "Stroke_Prediction_Standard_CARER_Balanced"
+
+run_experiment: "exp01_carer_rationale_cv"
+
+data:
+  format: "carer_jsonl_benchmark"
+  patients_jsonl: "data/stroke_prediction_standard/balanced_binary_r1/patients_with_docs.jsonl"
+  rationales_jsonl: "data/stroke_prediction_standard/balanced_binary_r1/rationales.jsonl"
+  label_key: "stroke"
+  max_visits: 50
+  visit_truncation: "tail"
+  max_icd_codes: 256
+  include_icd_other_bucket: true
+  lab_names:
+    - "glucose"
+    - "hba1c"
+    - "creatinine"
+    - "blood_urea_nitrogen"
+    - "total_cholesterol"
+    - "ldl_c"
+    - "hdl_c"
+    - "triglycerides"
+    - "pt"
+    - "inr"
+    - "aptt"
+    - "hemoglobin"
+    - "platelet_count"
+    - "white_blood_cells"
+    - "c_reactive_protein"
+
+task:
+  num_classes: 2
+  positive_labels: [1]
+
+paths:
+  root_output_dir: "./results/sequence_stroke_prediction_standard_carer_balanced"
+  output: "data/stroke_prediction_standard/balanced_binary_r1"
+
+cv:
+  strategy: "stratified"
+  n_folds: 5
+  random_state: 42
+  val_ratio: 0.125
+
+rationale:
+  enabled: true
+
+experiments:
+  exp01_carer_rationale_cv:
+    rationale:
+      enabled: true
+    model:
+      type: "carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: false
+    training:
+      epochs: 100
+      batch_size: 4
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.1
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 4
+      max_reason_tokens: 2048
+
+  exp02_carer_no_rationale_cv:
+    rationale:
+      enabled: false
+    model:
+      type: "carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: false
+    training:
+      epochs: 100
+      batch_size: 8
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.1
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 4
+      max_reason_tokens: 2048

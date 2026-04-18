@@ -52,6 +52,93 @@ class LoadedCarerBenchmarkBundle:
     max_visits: int
     visit_truncation: str
     full_icd_vocab_size: int
+    lab_value_key: str
+
+
+def _visit_icd_codes(visit: dict) -> list[str]:
+    if "diagnoses_icd" in visit:
+        return [
+            str(item.get("code", "")).strip()
+            for item in visit.get("diagnoses_icd", [])
+            if item.get("code")
+        ]
+    return [str(code).strip() for code in visit.get("icd9_codes", []) if str(code).strip()]
+
+
+def _visit_lab_items(visit: dict) -> list[dict]:
+    if "labs" in visit:
+        return list(visit.get("labs", []))
+    return list(visit.get("lab_values", []))
+
+
+def _lab_numeric_value(item: dict, value_key: str) -> float | None:
+    value = item.get(value_key)
+    if value is None and value_key != "z_value":
+        value = item.get("z_value")
+    if value in (None, "", np.nan):
+        return None
+    try:
+        parsed = float(value)
+    except Exception:
+        text = str(value).strip().replace(",", "")
+        if not text:
+            return None
+        try:
+            parsed = float(text)
+        except Exception:
+            return None
+    if np.isnan(parsed):
+        return None
+    return float(parsed)
+
+
+def _detect_lab_value_key(records: list[dict]) -> str:
+    for rec in records:
+        visits = list(rec.get("__input_visits_truncated__", rec.get("input_visits", [])))
+        for visit in visits:
+            for item in _visit_lab_items(visit):
+                if "value" in item:
+                    return "value"
+                if "z_value" in item:
+                    return "z_value"
+    return "value"
+
+
+def compute_lab_stats(
+    records: list[dict],
+    lab_names: list[str],
+    value_key: str = "value",
+):
+    lab_name2idx = {name: i for i, name in enumerate(lab_names)}
+    sums = np.zeros((len(lab_names),), dtype=np.float64)
+    sq_sums = np.zeros((len(lab_names),), dtype=np.float64)
+    counts = np.zeros((len(lab_names),), dtype=np.int64)
+
+    for rec in records:
+        visits = list(rec.get("__input_visits_truncated__", rec.get("input_visits", [])))
+        for visit in visits:
+            for item in _visit_lab_items(visit):
+                lab_idx = lab_name2idx.get(str(item.get("name", "")).strip())
+                if lab_idx is None:
+                    continue
+                value = _lab_numeric_value(item, value_key)
+                if value is None:
+                    continue
+                sums[lab_idx] += value
+                sq_sums[lab_idx] += value * value
+                counts[lab_idx] += 1
+
+    mean = np.zeros((len(lab_names),), dtype=np.float32)
+    std = np.ones((len(lab_names),), dtype=np.float32)
+    valid = counts > 0
+    if np.any(valid):
+        mean[valid] = (sums[valid] / counts[valid]).astype(np.float32)
+        var = (sq_sums[valid] / counts[valid]) - np.square(mean[valid].astype(np.float64))
+        var = np.maximum(var, 0.0)
+        std_valid = np.sqrt(var).astype(np.float32)
+        std_valid[std_valid < 1e-6] = 1.0
+        std[valid] = std_valid
+    return mean, std, counts
 
 
 def load_carer_benchmark_bundle(config: dict) -> LoadedCarerBenchmarkBundle:
@@ -69,7 +156,7 @@ def load_carer_benchmark_bundle(config: dict) -> LoadedCarerBenchmarkBundle:
     visit_truncation = str(data_cfg.get("visit_truncation", "head")).lower()
     if visit_truncation not in {"head", "tail"}:
         raise ValueError(
-            f"Unsupported data.visit_truncation='{visit_truncation}'. Choose from {'head', 'tail'}."
+            f"Unsupported data.visit_truncation='{visit_truncation}'. Choose from {{'head', 'tail'}}."
         )
 
     lab_names = resolve_lab_names(config)
@@ -78,9 +165,11 @@ def load_carer_benchmark_bundle(config: dict) -> LoadedCarerBenchmarkBundle:
 
     icd_vocab_path = data_cfg.get("icd_vocab_json")
     if not icd_vocab_path:
-        candidate = Path(patients_path).with_name("icd9_vocab.json")
-        if candidate.exists():
-            icd_vocab_path = str(candidate)
+        for candidate_name in ("icd_vocab.json", "icd9_vocab.json"):
+            candidate = Path(patients_path).with_name(candidate_name)
+            if candidate.exists():
+                icd_vocab_path = str(candidate)
+                break
     icd_vocab = load_icd_vocab(icd_vocab_path, Path(patients_path))
     all_icd_codes = [code for code, _ in sorted(icd_vocab.items(), key=lambda item: int(item[1]))]
     max_icd_codes = data_cfg.get("max_icd_codes", 256)
@@ -138,6 +227,8 @@ def load_carer_benchmark_bundle(config: dict) -> LoadedCarerBenchmarkBundle:
     if not records:
         raise ValueError(f"No usable records found in: {patients_path}")
 
+    lab_value_key = _detect_lab_value_key(records)
+
     return LoadedCarerBenchmarkBundle(
         patients_path=str(patients_path),
         records=records,
@@ -151,6 +242,7 @@ def load_carer_benchmark_bundle(config: dict) -> LoadedCarerBenchmarkBundle:
         max_visits=max_visits,
         visit_truncation=visit_truncation,
         full_icd_vocab_size=len(all_icd_codes),
+        lab_value_key=lab_value_key,
     )
 
 
@@ -218,6 +310,10 @@ class CARERBenchmarkDataset(Dataset):
         rationale_map: dict[str, str],
         max_visits: int,
         use_rationale: bool,
+        lab_mean: np.ndarray | None = None,
+        lab_std: np.ndarray | None = None,
+        lab_value_key: str = "value",
+        normalize_labs: bool = True,
     ):
         self.records = records
         self.labels = np.asarray(labels, dtype=np.int64)
@@ -232,6 +328,16 @@ class CARERBenchmarkDataset(Dataset):
         self.max_visits = int(max_visits)
         self.use_rationale = bool(use_rationale)
         self.demo_dim = 1 + 2 + len(CANONICAL_RACE_CATEGORIES)
+        self.lab_mean = np.asarray(
+            lab_mean if lab_mean is not None else np.zeros((self.num_labs,), dtype=np.float32),
+            dtype=np.float32,
+        )
+        self.lab_std = np.asarray(
+            lab_std if lab_std is not None else np.ones((self.num_labs,), dtype=np.float32),
+            dtype=np.float32,
+        )
+        self.lab_value_key = str(lab_value_key)
+        self.normalize_labs = bool(normalize_labs)
 
     def __len__(self):
         return len(self.records)
@@ -253,7 +359,7 @@ class CARERBenchmarkDataset(Dataset):
         dates: list[pd.Timestamp | None] = []
         for i, visit in enumerate(visits):
             has_other_icd = False
-            for code in visit.get("icd9_codes", []):
+            for code in _visit_icd_codes(visit):
                 code_idx = self.icd_name_to_idx.get(str(code).strip())
                 if code_idx is not None:
                     icd[i, code_idx] = 1.0
@@ -262,11 +368,16 @@ class CARERBenchmarkDataset(Dataset):
             if has_other_icd and self.include_icd_other_bucket and self.other_icd_idx is not None:
                 icd[i, self.other_icd_idx] = 1.0
 
-            for item in visit.get("lab_values", []):
+            for item in _visit_lab_items(visit):
                 lab_idx = self.lab_name2idx.get(str(item.get("name", "")).strip())
                 if lab_idx is None:
                     continue
-                lab[i, lab_idx] = float(item.get("z_value", 0.0) or 0.0)
+                value = _lab_numeric_value(item, self.lab_value_key)
+                if value is None:
+                    continue
+                if self.normalize_labs:
+                    value = (value - float(self.lab_mean[lab_idx])) / float(self.lab_std[lab_idx])
+                lab[i, lab_idx] = float(value)
                 lab_mask[i, lab_idx] = 1.0
 
             dates.append(_parse_timestamp(visit.get("admit_time")))
@@ -305,6 +416,7 @@ class CARERBenchmarkDataset(Dataset):
             "targets": torch.from_numpy(target),
             "rationale_text": rationale,
         }
+
 
 
 def make_collate(tokenizer, max_reason_len: int = 2048):
@@ -607,18 +719,19 @@ def build_carer_model(config: dict, num_icd_codes: int, num_lab_items: int, demo
 def _build_demo_vector(visit: dict) -> np.ndarray:
     demo = visit.get("demographics", {}) if visit else {}
     age = float(demo.get("age", 0) or 0) / 100.0
-    gender = str(demo.get("gender", "")).upper()
-    gender_vec = (
-        np.array([1.0, 0.0], dtype=np.float32)
-        if gender == "M"
-        else np.array([0.0, 1.0], dtype=np.float32)
-    )
+    sex = str(demo.get("sex", demo.get("gender", "")) or "").upper().strip()
+    if sex == "M":
+        sex_vec = np.array([1.0, 0.0], dtype=np.float32)
+    elif sex == "F":
+        sex_vec = np.array([0.0, 1.0], dtype=np.float32)
+    else:
+        sex_vec = np.array([0.0, 0.0], dtype=np.float32)
     race = str(demo.get("race", "OTHER") or "OTHER").upper().strip()
     if race not in CANONICAL_RACE_CATEGORIES:
         race = "OTHER"
     race_vec = np.zeros((len(CANONICAL_RACE_CATEGORIES),), dtype=np.float32)
     race_vec[CANONICAL_RACE_CATEGORIES.index(race)] = 1.0
-    return np.concatenate([np.array([age], dtype=np.float32), gender_vec, race_vec], axis=0)
+    return np.concatenate([np.array([age], dtype=np.float32), sex_vec, race_vec], axis=0)
 
 
 def _parse_timestamp(value):

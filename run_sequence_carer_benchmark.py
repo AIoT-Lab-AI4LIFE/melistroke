@@ -16,6 +16,7 @@ from src.sequence.carer_benchmark import (
     CARERBenchmarkDataset,
     CARERBenchmarkTrainer,
     build_carer_model,
+    compute_lab_stats,
     load_carer_benchmark_bundle,
     load_rationale_map,
     resolve_rationales_path,
@@ -108,7 +109,8 @@ def main(config_path="configs/sequence_carer_model_benchmark_config.yaml", exper
     logger.info(
         f"ICD features for CARER={len(bundle.icd_codes) + int(bundle.include_icd_other_bucket)} "
         f"(top_k={len(bundle.icd_codes)}, other={bundle.include_icd_other_bucket}, "
-        f"full_vocab={bundle.full_icd_vocab_size}) | labs={len(bundle.lab_names)}"
+        f"full_vocab={bundle.full_icd_vocab_size}) | labs={len(bundle.lab_names)} | "
+        f"lab_value_key={bundle.lab_value_key}"
     )
 
     rationale_enabled = bool(config.get("rationale", {}).get("enabled", True))
@@ -140,8 +142,22 @@ def main(config_path="configs/sequence_carer_model_benchmark_config.yaml", exper
         train_counts = np.bincount(y[fold.train_idx], minlength=task_num_classes)
         logger.info(f"Train label counts={train_counts.tolist()}")
 
+        train_records = select_records(bundle.records, fold.train_idx)
+        val_records = select_records(bundle.records, fold.val_idx)
+        test_records = select_records(bundle.records, fold.test_idx)
+        normalize_labs = bundle.lab_value_key != "z_value"
+        lab_mean, lab_std, lab_counts = compute_lab_stats(
+            train_records,
+            bundle.lab_names,
+            value_key=bundle.lab_value_key,
+        )
+        logger.info(
+            f"Lab source={bundle.lab_value_key} | normalize_labs={normalize_labs} | "
+            f"observed_counts={lab_counts.astype(int).tolist()}"
+        )
+
         train_ds = CARERBenchmarkDataset(
-            records=select_records(bundle.records, fold.train_idx),
+            records=train_records,
             labels=y[fold.train_idx],
             meta_idx=fold.train_idx,
             icd_codes=bundle.icd_codes,
@@ -150,9 +166,13 @@ def main(config_path="configs/sequence_carer_model_benchmark_config.yaml", exper
             rationale_map=rationale_map,
             max_visits=bundle.max_visits,
             use_rationale=rationale_enabled,
+            lab_mean=lab_mean,
+            lab_std=lab_std,
+            lab_value_key=bundle.lab_value_key,
+            normalize_labs=normalize_labs,
         )
         val_ds = CARERBenchmarkDataset(
-            records=select_records(bundle.records, fold.val_idx),
+            records=val_records,
             labels=y[fold.val_idx],
             meta_idx=fold.val_idx,
             icd_codes=bundle.icd_codes,
@@ -161,9 +181,13 @@ def main(config_path="configs/sequence_carer_model_benchmark_config.yaml", exper
             rationale_map=rationale_map,
             max_visits=bundle.max_visits,
             use_rationale=rationale_enabled,
+            lab_mean=lab_mean,
+            lab_std=lab_std,
+            lab_value_key=bundle.lab_value_key,
+            normalize_labs=normalize_labs,
         )
         test_ds = CARERBenchmarkDataset(
-            records=select_records(bundle.records, fold.test_idx),
+            records=test_records,
             labels=y[fold.test_idx],
             meta_idx=fold.test_idx,
             icd_codes=bundle.icd_codes,
@@ -172,6 +196,10 @@ def main(config_path="configs/sequence_carer_model_benchmark_config.yaml", exper
             rationale_map=rationale_map,
             max_visits=bundle.max_visits,
             use_rationale=rationale_enabled,
+            lab_mean=lab_mean,
+            lab_std=lab_std,
+            lab_value_key=bundle.lab_value_key,
+            normalize_labs=normalize_labs,
         )
 
         model = build_carer_model(
