@@ -1,6 +1,6 @@
 project_name: "Stroke_Prediction_Standard_CARER_Balanced"
 
-run_experiment: "exp01_carer_rationale_cv"
+run_experiment: "exp03_carer_rationale_rawtext_cv"
 
 data:
   format: "carer_jsonl_benchmark"
@@ -9,6 +9,8 @@ data:
   label_key: "stroke"
   max_visits: 50
   visit_truncation: "tail"
+  note_sources: ["discharge", "radiology"]
+  note_char_per_visit: 2000
   max_icd_codes: 256
   include_icd_other_bucket: true
   lab_names:
@@ -67,7 +69,7 @@ experiments:
       gamma: 0.1
       grad_clip: 1.0
       device: "cuda"
-      num_workers: 4
+      num_workers: 0
       max_reason_tokens: 2048
 
   exp02_carer_no_rationale_cv:
@@ -91,5 +93,30 @@ experiments:
       gamma: 0.1
       grad_clip: 1.0
       device: "cuda"
-      num_workers: 4
+      num_workers: 0
       max_reason_tokens: 2048
+
+  exp03_carer_rationale_rawtext_cv:
+    rationale:
+      enabled: true
+    model:
+      type: "carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: true
+    training:
+      epochs: 100
+      batch_size: 2
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.1
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 2048
+      max_note_tokens: 1536

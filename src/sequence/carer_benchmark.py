@@ -55,6 +55,15 @@ class LoadedCarerBenchmarkBundle:
     lab_value_key: str
 
 
+def _normalize_note_sources(note_sources) -> tuple[str, ...]:
+    if note_sources is None:
+        return ("discharge", "radiology")
+    if isinstance(note_sources, str):
+        parts = [part.strip().lower() for part in note_sources.split(",")]
+        return tuple(part for part in parts if part)
+    return tuple(str(part).strip().lower() for part in note_sources if str(part).strip())
+
+
 def _visit_icd_codes(visit: dict) -> list[str]:
     if "diagnoses_icd" in visit:
         return [
@@ -69,6 +78,54 @@ def _visit_lab_items(visit: dict) -> list[dict]:
     if "labs" in visit:
         return list(visit.get("labs", []))
     return list(visit.get("lab_values", []))
+
+
+def _visit_note_text(
+    visit: dict,
+    note_sources: tuple[str, ...] = ("discharge", "radiology"),
+    note_char_per_visit: int | None = None,
+) -> str:
+    if visit.get("clinical_notes"):
+        text = str(visit.get("clinical_notes", "")).strip()
+        if note_char_per_visit is not None and note_char_per_visit > 0 and len(text) > note_char_per_visit:
+            return text[:note_char_per_visit].rstrip() + "..."
+        return text
+
+    notes = visit.get("notes", {}) or {}
+    parts: list[str] = []
+    for source in note_sources:
+        raw = str(notes.get(source, "")).strip()
+        if not raw:
+            continue
+        text = raw
+        if note_char_per_visit is not None and note_char_per_visit > 0:
+            budget = max(1, note_char_per_visit // max(len(note_sources), 1))
+            if len(text) > budget:
+                text = text[:budget].rstrip() + "..."
+        parts.append(f"[{source}]\n{text}")
+    return "\n\n".join(parts)
+
+
+def _build_patient_note_text(
+    visits: list[dict],
+    note_sources: tuple[str, ...] = ("discharge", "radiology"),
+    note_char_per_visit: int | None = None,
+) -> str:
+    blocks: list[str] = []
+    for visit_idx, visit in enumerate(visits, start=1):
+        note = _visit_note_text(
+            visit,
+            note_sources=note_sources,
+            note_char_per_visit=note_char_per_visit,
+        )
+        if not note:
+            continue
+        header = f"[Visit {visit_idx}]"
+        admit_time = str(visit.get("admit_time", "")).strip()
+        if admit_time:
+            header = f"{header} admit_time={admit_time}"
+        blocks.append(f"{header}\n{note}")
+    return "\n\n".join(blocks)
 
 
 def _lab_numeric_value(item: dict, value_key: str) -> float | None:
@@ -314,6 +371,9 @@ class CARERBenchmarkDataset(Dataset):
         lab_std: np.ndarray | None = None,
         lab_value_key: str = "value",
         normalize_labs: bool = True,
+        use_notes: bool = False,
+        note_sources=("discharge", "radiology"),
+        note_char_per_visit: int | None = None,
     ):
         self.records = records
         self.labels = np.asarray(labels, dtype=np.int64)
@@ -338,6 +398,11 @@ class CARERBenchmarkDataset(Dataset):
         )
         self.lab_value_key = str(lab_value_key)
         self.normalize_labs = bool(normalize_labs)
+        self.use_notes = bool(use_notes)
+        self.note_sources = _normalize_note_sources(note_sources)
+        self.note_char_per_visit = (
+            None if note_char_per_visit in (None, 0) else int(note_char_per_visit)
+        )
 
     def __len__(self):
         return len(self.records)
@@ -403,8 +468,17 @@ class CARERBenchmarkDataset(Dataset):
             if self.use_rationale
             else DUMMY_RATIONALE
         )
+        note_text = (
+            _build_patient_note_text(
+                visits,
+                note_sources=self.note_sources,
+                note_char_per_visit=self.note_char_per_visit,
+            )
+            if self.use_notes
+            else ""
+        )
 
-        return {
+        sample = {
             "idx": torch.tensor(self.meta_idx[idx], dtype=torch.long),
             "icd_seq": torch.from_numpy(icd),
             "lab_seq": torch.from_numpy(lab),
@@ -416,10 +490,18 @@ class CARERBenchmarkDataset(Dataset):
             "targets": torch.from_numpy(target),
             "rationale_text": rationale,
         }
+        if self.use_notes:
+            sample["note_text"] = note_text
+        return sample
 
 
 
-def make_collate(tokenizer, max_reason_len: int = 2048):
+def make_collate(
+    tokenizer,
+    max_reason_len: int = 2048,
+    use_notes: bool = False,
+    max_note_len: int = 1536,
+):
     def collate(batch):
         out = {
             "idx": torch.stack([sample["idx"] for sample in batch]),
@@ -442,6 +524,17 @@ def make_collate(tokenizer, max_reason_len: int = 2048):
         )
         out["reason_ids"] = enc["input_ids"]
         out["reason_mask"] = enc["attention_mask"]
+        if use_notes:
+            note_texts = [sample.get("note_text", "") for sample in batch]
+            note_enc = tokenizer(
+                note_texts,
+                padding=True,
+                truncation=True,
+                max_length=max_note_len,
+                return_tensors="pt",
+            )
+            out["note_ids"] = note_enc["input_ids"]
+            out["note_mask"] = note_enc["attention_mask"]
         return out
 
     return collate
@@ -491,7 +584,14 @@ class CARERBenchmarkTrainer:
         self.grad_clip = float(train_cfg.get("grad_clip", 1.0))
         self.num_workers = int(train_cfg.get("num_workers", 0))
         self.max_reason_tokens = int(train_cfg.get("max_reason_tokens", 2048))
-        self.collate_fn = make_collate(tokenizer, max_reason_len=self.max_reason_tokens)
+        self.max_note_tokens = int(train_cfg.get("max_note_tokens", 1536))
+        self.use_notes = bool(config["model"].get("use_notes", False))
+        self.collate_fn = make_collate(
+            tokenizer,
+            max_reason_len=self.max_reason_tokens,
+            use_notes=self.use_notes,
+            max_note_len=self.max_note_tokens,
+        )
 
         self.optimizer = AdamW(
             self.model.parameters(),
@@ -541,6 +641,15 @@ class CARERBenchmarkTrainer:
 
             for batch in train_loader:
                 batch = self._move_batch(batch)
+                if epoch == 0 and num_batches == 0:
+                    msg = [
+                        f"First batch shapes | icd_seq={tuple(batch['icd_seq'].shape)}",
+                        f"lab_seq={tuple(batch['lab_seq'].shape)}",
+                        f"reason_ids={tuple(batch['reason_ids'].shape)}",
+                    ]
+                    if "note_ids" in batch:
+                        msg.append(f"note_ids={tuple(batch['note_ids'].shape)}")
+                    self.logger.info(" | ".join(msg))
                 self.optimizer.zero_grad()
                 out = self.model(batch)
                 loss = self.criterion(out["logits"], batch["targets"], out["z_e"], out["z_r"])

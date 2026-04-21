@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 
 import numpy as np
@@ -55,7 +56,29 @@ def log_param_counts(logger, model):
     logger.info(f"Params: {n_total:,} total | {n_train:,} trainable")
 
 
-def main(config_path="configs/sequence_carer_model_benchmark_config.yaml", experiment=None):
+def load_saved_test_metrics(results_dir: str, n_folds: int, logger=None):
+    metrics = []
+    found_folds = []
+    for fold_id in range(1, int(n_folds) + 1):
+        path = os.path.join(results_dir, f"test_metrics_fold_{fold_id}.json")
+        if not os.path.exists(path):
+            continue
+        with open(path, "r") as f:
+            metrics.append(json.load(f))
+        found_folds.append(fold_id)
+    if logger is not None:
+        logger.info(
+            f"Saved test metric files found for folds={found_folds if found_folds else []}"
+        )
+    return metrics
+
+
+def main(
+    config_path="configs/sequence_carer_model_benchmark_config.yaml",
+    experiment=None,
+    start_fold: int = 1,
+    end_fold: int | None = None,
+):
     with open(config_path, "r") as f:
         config = yaml.safe_load(f)
 
@@ -114,6 +137,9 @@ def main(config_path="configs/sequence_carer_model_benchmark_config.yaml", exper
     )
 
     rationale_enabled = bool(config.get("rationale", {}).get("enabled", True))
+    use_notes = bool(config.get("model", {}).get("use_notes", False))
+    note_sources = config.get("data", {}).get("note_sources", ["discharge", "radiology"])
+    note_char_per_visit = config.get("data", {}).get("note_char_per_visit", 2000)
     rationale_map = load_rationale_map(
         resolve_rationales_path(config),
         enabled=rationale_enabled,
@@ -125,6 +151,18 @@ def main(config_path="configs/sequence_carer_model_benchmark_config.yaml", exper
     n_folds = int(config["cv"]["n_folds"])
     val_ratio = float(config["cv"].get("val_ratio", 0.1))
     random_state = int(config["cv"]["random_state"])
+    start_fold = int(start_fold)
+    end_fold = n_folds if end_fold is None else int(end_fold)
+    if start_fold < 1 or end_fold < start_fold or end_fold > n_folds:
+        raise ValueError(
+            f"Invalid fold range start={start_fold}, end={end_fold}, n_folds={n_folds}."
+        )
+    logger.info(f"Requested fold range: {start_fold}-{end_fold}")
+    logger.info(
+        f"CARER raw note branch enabled={use_notes} | note_sources={note_sources} | "
+        f"note_char_per_visit={note_char_per_visit} | "
+        f"max_note_tokens={int(config['training'].get('max_note_tokens', 1536))}"
+    )
     all_fold_metrics = []
 
     for fold in iter_grouped_cv_splits(
@@ -135,6 +173,11 @@ def main(config_path="configs/sequence_carer_model_benchmark_config.yaml", exper
         random_state=random_state,
         strategy=str(config["cv"].get("strategy", "grouped")),
     ):
+        if fold.fold_id < start_fold or fold.fold_id > end_fold:
+            logger.info(
+                f"Skipping fold {fold.fold_id}/{n_folds} (outside requested range {start_fold}-{end_fold})."
+            )
+            continue
         logger.info(f"\n=== FOLD {fold.fold_id}/{n_folds} ===")
         logger.info(
             f"Split sizes | train: {len(fold.train_idx)} | val: {len(fold.val_idx)} | test: {len(fold.test_idx)}"
@@ -170,6 +213,9 @@ def main(config_path="configs/sequence_carer_model_benchmark_config.yaml", exper
             lab_std=lab_std,
             lab_value_key=bundle.lab_value_key,
             normalize_labs=normalize_labs,
+            use_notes=use_notes,
+            note_sources=note_sources,
+            note_char_per_visit=note_char_per_visit,
         )
         val_ds = CARERBenchmarkDataset(
             records=val_records,
@@ -185,6 +231,9 @@ def main(config_path="configs/sequence_carer_model_benchmark_config.yaml", exper
             lab_std=lab_std,
             lab_value_key=bundle.lab_value_key,
             normalize_labs=normalize_labs,
+            use_notes=use_notes,
+            note_sources=note_sources,
+            note_char_per_visit=note_char_per_visit,
         )
         test_ds = CARERBenchmarkDataset(
             records=test_records,
@@ -200,6 +249,9 @@ def main(config_path="configs/sequence_carer_model_benchmark_config.yaml", exper
             lab_std=lab_std,
             lab_value_key=bundle.lab_value_key,
             normalize_labs=normalize_labs,
+            use_notes=use_notes,
+            note_sources=note_sources,
+            note_char_per_visit=note_char_per_visit,
         )
 
         model = build_carer_model(
@@ -234,9 +286,15 @@ def main(config_path="configs/sequence_carer_model_benchmark_config.yaml", exper
         )
         all_fold_metrics.append(test_metrics)
 
-    summary = save_metric_summary(all_fold_metrics, output_dir)
-    if summary:
-        logger.info("Final summary saved.")
+    saved_metrics = load_saved_test_metrics(os.path.join(output_dir, "results"), n_folds, logger=logger)
+    if len(saved_metrics) == n_folds:
+        summary = save_metric_summary(saved_metrics, output_dir)
+        if summary:
+            logger.info("Final summary saved from all folds.")
+    else:
+        logger.info(
+            f"Final summary not written yet: found {len(saved_metrics)}/{n_folds} saved test metric files."
+        )
 
 
 if __name__ == "__main__":
@@ -249,5 +307,12 @@ if __name__ == "__main__":
         default="configs/sequence_carer_model_benchmark_config.yaml",
     )
     parser.add_argument("--experiment", type=str, default=None)
+    parser.add_argument("--start-fold", type=int, default=1)
+    parser.add_argument("--end-fold", type=int, default=None)
     args = parser.parse_args()
-    main(args.config, experiment=args.experiment)
+    main(
+        args.config,
+        experiment=args.experiment,
+        start_fold=args.start_fold,
+        end_fold=args.end_fold,
+    )
