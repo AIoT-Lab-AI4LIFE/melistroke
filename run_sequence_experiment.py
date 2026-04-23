@@ -17,6 +17,7 @@ from src.sequence.classification_utils import (
 )
 from src.sequence.dataset import SequenceDataset
 from src.sequence.model import LSTMClassifier
+from src.sequence.hitanet import HiTANetClassifier
 from src.sequence.ode_gat import ODEGATClassifier
 from src.sequence.trainer import SequenceTrainer
 from src.sequence.graph_builder import build_adjacency_matrix_from_sequences
@@ -95,7 +96,14 @@ def build_times_from_raw(X_seq_raw, lengths, time_index, time_scale):
     return times.astype(np.float32)
 
 
-def build_model(model_cfg, input_dim, static_dim, vocab_size=None):
+def build_model(
+    model_cfg,
+    input_dim,
+    static_dim,
+    vocab_size=None,
+    max_visits=None,
+    time_feature_index=None,
+):
     model_type = model_cfg.get("type", "lstm")
     if model_type == "lstm":
         return LSTMClassifier(
@@ -142,6 +150,25 @@ def build_model(model_cfg, input_dim, static_dim, vocab_size=None):
             ff_mult=int(tr_cfg.get("ff_mult", 4)),
             dropout=float(tr_cfg.get("dropout", 0.1)),
             tie_weights=bool(tr_cfg.get("tie_weights", True)),
+        )
+
+    if model_type == "hitanet":
+        return HiTANetClassifier(
+            input_dim=input_dim,
+            static_dim=static_dim,
+            num_classes=int(model_cfg["num_classes"]),
+            hidden_dim=int(model_cfg.get("hidden_dim", 256)),
+            time_hidden_dim=int(model_cfg.get("time_hidden_dim", 64)),
+            key_hidden_dim=int(model_cfg.get("key_hidden_dim", 64)),
+            time_attn_dim=int(model_cfg.get("time_attn_dim", 64)),
+            num_heads=int(model_cfg.get("num_heads", 4)),
+            num_layers=int(model_cfg.get("num_layers", 1)),
+            ff_dim=int(model_cfg.get("ff_dim", 1024)),
+            dropout=float(model_cfg.get("dropout", 0.5)),
+            max_visits=int(model_cfg.get("max_visits", max_visits or 50)),
+            time_scale=float(model_cfg.get("time_scale", 365.0)),
+            time_feature_index=time_feature_index,
+            use_static=bool(model_cfg.get("use_static", True)),
         )
 
     raise ValueError(f"Unknown model type: {model_type}")
@@ -233,7 +260,7 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
 
     time_index = resolve_time_index(model_cfg, feature_meta)
     time_scale = float(model_cfg.get("time_scale", 365.0))
-    if model_type in ("ode_gat", "ethos_transformer"):
+    if model_type in ("ode_gat", "ethos_transformer", "hitanet"):
         if time_index is None:
             logger.info("Time feature not resolved; using uniform time steps.")
         else:
@@ -353,6 +380,8 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
                 input_dim=X_seq.shape[2],
                 static_dim=static_dim,
                 vocab_size=tokenizer.vocab_size,
+                max_visits=X_seq.shape[1],
+                time_feature_index=time_index,
             )
             trainer = EthosSequenceTrainer(
                 model,
@@ -415,7 +444,13 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
             )
 
             static_dim = X_static.shape[1] if X_static is not None else 0
-            model = build_model(model_cfg, input_dim=X_seq.shape[2], static_dim=static_dim)
+            model = build_model(
+                model_cfg,
+                input_dim=X_seq.shape[2],
+                static_dim=static_dim,
+                max_visits=X_seq.shape[1],
+                time_feature_index=time_index,
+            )
 
             if model_type == "ode_gat":
                 adj = build_adjacency_matrix_from_sequences(
@@ -464,7 +499,7 @@ def main(config_path: str = "configs/sequence_config.yaml", experiment: str | No
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Run sequence experiments (LSTM / ODE-GAT / ETHOS-Transformer)."
+        description="Run sequence experiments (LSTM / ODE-GAT / ETHOS-Transformer / HiTANet)."
     )
     parser.add_argument(
         "--config",

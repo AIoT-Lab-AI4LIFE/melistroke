@@ -1,51 +1,76 @@
-from .base_calculator import StrokeRiskCalculator
-from typing import Dict, Any
+from __future__ import annotations
+
+from .base_calculator import CalculatorResult, StrokeRiskCalculator
+
 
 class CHA2DS2VAScCalculator(StrokeRiskCalculator):
-    """
-    Thang điểm CHA2DS2-VASc: Dự báo nguy cơ đột quỵ ở bệnh nhân Rung nhĩ.
-    Range: 0 - 9 điểm.
-    """
     def __init__(self):
         super().__init__("CHA2DS2-VASc")
 
-    def calculate(self, patient_data: Dict[str, Any]) -> float:
+    def calculate_result(self, patient_data: dict) -> CalculatorResult:
+        if not patient_data.get("atrial_fibrillation", False):
+            return self._result(
+                score=None,
+                risk_score=None,
+                default_pred=None,
+                eligible=False,
+                scorable=False,
+                assumptions=["restricted_to_af_subgroup"],
+            )
+
+        age = patient_data.get("age")
+        sex = patient_data.get("sex")
+        if age is None or sex not in {"male", "female"}:
+            missing = []
+            if age is None:
+                missing.append("age")
+            if sex not in {"male", "female"}:
+                missing.append("sex")
+            return self._result(
+                score=None,
+                risk_score=None,
+                default_pred=None,
+                eligible=True,
+                scorable=False,
+                missing_fields=missing,
+                assumptions=["restricted_to_af_subgroup"],
+            )
+
         score = 0
-        
-        # 1. Congestive heart failure (C) - Suy tim
-        if patient_data.get('heart_failure', 0):
+        components = {
+            "heart_failure": bool(patient_data.get("heart_failure", False)),
+            "hypertension": bool(patient_data.get("hypertension", False)),
+            "diabetes": bool(patient_data.get("diabetes", False)),
+            "prior_stroke_tia": bool(patient_data.get("prior_stroke_tia", False)),
+            "vascular_disease": bool(patient_data.get("vascular_disease", False)),
+            "sex_female": sex == "female",
+        }
+
+        if components["heart_failure"]:
             score += 1
-            
-        # 2. Hypertension (H) - Tăng huyết áp
-        if patient_data.get('hypertension', 0):
+        if components["hypertension"]:
             score += 1
-            
-        # 3. Age (A2) >= 75
-        age = patient_data.get('age', 0)
         if age >= 75:
             score += 2
-        
-        # 4. Diabetes (D) - Tiểu đường
-        if patient_data.get('diabetes', 0):
+        elif age >= 65:
             score += 1
-            
-        # 5. Stroke/TIA history (S2) - Tiền sử đột quỵ
-        if patient_data.get('history_stroke', 0):
+        if components["diabetes"]:
+            score += 1
+        if components["prior_stroke_tia"]:
             score += 2
-            
-        # 6. Vascular disease (V) - Bệnh mạch máu
-        if patient_data.get('vascular_disease', 0):
+        if components["vascular_disease"]:
             score += 1
-            
-        # 7. Age 65-74 (A)
-        if 65 <= age <= 74:
+        if components["sex_female"]:
             score += 1
-            
-        # 8. Sex Category (Sc) - Female (Nữ giới thường nguy cơ cao hơn trong thang này)
-        # Giả định: gender 1 = Male, 0 = Female (cần map đúng với data)
-        # CHA2DS2-VASc cộng 1 điểm cho Nữ.
-        gender = patient_data.get('gender', 1) 
-        if gender == 0: # Female
-            score += 1
-            
-        return float(score)
+
+        components["total_points"] = int(score)
+        default_pred = int(score >= 3 if sex == "female" else score >= 2)
+        return self._result(
+            score=float(score),
+            risk_score=float(score),
+            default_pred=default_pred,
+            eligible=True,
+            scorable=True,
+            assumptions=["restricted_to_af_subgroup"],
+            components=components,
+        )
