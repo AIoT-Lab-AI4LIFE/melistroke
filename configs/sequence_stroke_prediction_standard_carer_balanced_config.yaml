@@ -120,3 +120,32 @@ experiments:
       num_workers: 0
       max_reason_tokens: 2048
       max_note_tokens: 1536
+
+  exp04_timeaware_grounded_carer_hitanet_cv:
+    rationale:
+      enabled: true
+    model:
+      type: "timeaware_grounded_carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: true
+      note_mode: "visit"
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+    training:
+      epochs: 100
+      batch_size: 1
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.1
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 2048
+      max_note_tokens: 384

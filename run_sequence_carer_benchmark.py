@@ -138,6 +138,8 @@ def main(
 
     rationale_enabled = bool(config.get("rationale", {}).get("enabled", True))
     use_notes = bool(config.get("model", {}).get("use_notes", False))
+    model_type = str(config.get("model", {}).get("type", "carer")).strip().lower()
+    note_mode = str(config.get("model", {}).get("note_mode", "patient")).strip().lower()
     note_sources = config.get("data", {}).get("note_sources", ["discharge", "radiology"])
     note_char_per_visit = config.get("data", {}).get("note_char_per_visit", 2000)
     rationale_map = load_rationale_map(
@@ -159,7 +161,8 @@ def main(
         )
     logger.info(f"Requested fold range: {start_fold}-{end_fold}")
     logger.info(
-        f"CARER raw note branch enabled={use_notes} | note_sources={note_sources} | "
+        f"CARER model_type={model_type} | raw note branch enabled={use_notes} | "
+        f"note_mode={note_mode} | note_sources={note_sources} | "
         f"note_char_per_visit={note_char_per_visit} | "
         f"max_note_tokens={int(config['training'].get('max_note_tokens', 1536))}"
     )
@@ -216,6 +219,7 @@ def main(
             use_notes=use_notes,
             note_sources=note_sources,
             note_char_per_visit=note_char_per_visit,
+            note_mode=note_mode,
         )
         val_ds = CARERBenchmarkDataset(
             records=val_records,
@@ -234,6 +238,7 @@ def main(
             use_notes=use_notes,
             note_sources=note_sources,
             note_char_per_visit=note_char_per_visit,
+            note_mode=note_mode,
         )
         test_ds = CARERBenchmarkDataset(
             records=test_records,
@@ -252,6 +257,7 @@ def main(
             use_notes=use_notes,
             note_sources=note_sources,
             note_char_per_visit=note_char_per_visit,
+            note_mode=note_mode,
         )
 
         model = build_carer_model(

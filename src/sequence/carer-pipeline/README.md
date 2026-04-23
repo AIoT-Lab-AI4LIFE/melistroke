@@ -278,6 +278,71 @@ Each rationale record:
 }
 ```
 
+## Sequence-Style CARER Benchmark Runs
+
+The new benchmark training path for `stroke_prediction_standard` is now:
+
+- [run_sequence_carer_benchmark.py](/mnt/disk1/aiotlab/minhnn225043/Stroke/mimic-iv/run_sequence_carer_benchmark.py)
+- config:
+  - [sequence_stroke_prediction_standard_carer_balanced_config.yaml](/mnt/disk1/aiotlab/minhnn225043/Stroke/mimic-iv/configs/sequence_stroke_prediction_standard_carer_balanced_config.yaml)
+
+This runner uses:
+
+- the balanced subset `balanced_binary_r1`
+- `5-fold` stratified CV
+- inner validation split
+- sequence-style output folders under `results/`
+
+### Existing CARER experiments
+
+1. `exp01_carer_rationale_cv`
+- structured history + rationale
+- no direct raw-note branch
+
+2. `exp02_carer_no_rationale_cv`
+- structured history only
+- rationale branch replaced with dummy rationale
+
+3. `exp03_carer_rationale_rawtext_cv`
+- structured history + direct raw-note branch + rationale
+- raw notes are concatenated at patient level from `input_visits`
+
+4. `exp04_timeaware_grounded_carer_hitanet_cv`
+- **Time-Aware Grounded CARER**
+- HiTANet-style structured backbone
+- visit-level structured states `h_t`
+- visit-level raw-note grounding
+- visit-aware rationale grounding
+- patient-level readout + patient-level alignment loss
+
+### Run one fold first
+
+```bash
+python run_sequence_carer_benchmark.py \
+  --config configs/sequence_stroke_prediction_standard_carer_balanced_config.yaml \
+  --experiment exp04_timeaware_grounded_carer_hitanet_cv \
+  --start-fold 1 \
+  --end-fold 1
+```
+
+### Run full 5 folds
+
+```bash
+python run_sequence_carer_benchmark.py \
+  --config configs/sequence_stroke_prediction_standard_carer_balanced_config.yaml \
+  --experiment exp04_timeaware_grounded_carer_hitanet_cv
+```
+
+### Resume a later fold range after interruption
+
+```bash
+python run_sequence_carer_benchmark.py \
+  --config configs/sequence_stroke_prediction_standard_carer_balanced_config.yaml \
+  --experiment exp04_timeaware_grounded_carer_hitanet_cv \
+  --start-fold 3 \
+  --end-fold 5
+```
+
 ## Current Status of Training
 
 The current `train.py` and `utils.py` still reflect the older CARER tensor-building path and are **not yet the documented training path for `stroke_prediction_standard` in this README**.

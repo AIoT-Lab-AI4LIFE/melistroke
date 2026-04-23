@@ -31,7 +31,7 @@ _CARER_PIPELINE_DIR = Path(__file__).resolve().parent / "carer-pipeline"
 if str(_CARER_PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(_CARER_PIPELINE_DIR))
 
-from models.carer import CARERModel  # noqa: E402
+from models.carer import CARERModel, TimeAwareGroundedCARERModel  # noqa: E402
 from models.losses import CARERLoss  # noqa: E402
 
 
@@ -126,6 +126,22 @@ def _build_patient_note_text(
             header = f"{header} admit_time={admit_time}"
         blocks.append(f"{header}\n{note}")
     return "\n\n".join(blocks)
+
+
+def _build_visit_note_texts(
+    visits: list[dict],
+    max_visits: int,
+    note_sources: tuple[str, ...] = ("discharge", "radiology"),
+    note_char_per_visit: int | None = None,
+) -> list[str]:
+    texts = [""] * int(max_visits)
+    for visit_idx, visit in enumerate(visits[:max_visits]):
+        texts[visit_idx] = _visit_note_text(
+            visit,
+            note_sources=note_sources,
+            note_char_per_visit=note_char_per_visit,
+        )
+    return texts
 
 
 def _lab_numeric_value(item: dict, value_key: str) -> float | None:
@@ -374,6 +390,7 @@ class CARERBenchmarkDataset(Dataset):
         use_notes: bool = False,
         note_sources=("discharge", "radiology"),
         note_char_per_visit: int | None = None,
+        note_mode: str = "patient",
     ):
         self.records = records
         self.labels = np.asarray(labels, dtype=np.int64)
@@ -403,6 +420,11 @@ class CARERBenchmarkDataset(Dataset):
         self.note_char_per_visit = (
             None if note_char_per_visit in (None, 0) else int(note_char_per_visit)
         )
+        self.note_mode = str(note_mode).strip().lower()
+        if self.note_mode not in {"patient", "visit"}:
+            raise ValueError(
+                f"Unsupported note_mode='{self.note_mode}'. Choose from {{'patient', 'visit'}}."
+            )
 
     def __len__(self):
         return len(self.records)
@@ -468,16 +490,6 @@ class CARERBenchmarkDataset(Dataset):
             if self.use_rationale
             else DUMMY_RATIONALE
         )
-        note_text = (
-            _build_patient_note_text(
-                visits,
-                note_sources=self.note_sources,
-                note_char_per_visit=self.note_char_per_visit,
-            )
-            if self.use_notes
-            else ""
-        )
-
         sample = {
             "idx": torch.tensor(self.meta_idx[idx], dtype=torch.long),
             "icd_seq": torch.from_numpy(icd),
@@ -491,7 +503,19 @@ class CARERBenchmarkDataset(Dataset):
             "rationale_text": rationale,
         }
         if self.use_notes:
-            sample["note_text"] = note_text
+            if self.note_mode == "visit":
+                sample["visit_note_texts"] = _build_visit_note_texts(
+                    visits,
+                    max_visits=self.max_visits,
+                    note_sources=self.note_sources,
+                    note_char_per_visit=self.note_char_per_visit,
+                )
+            else:
+                sample["note_text"] = _build_patient_note_text(
+                    visits,
+                    note_sources=self.note_sources,
+                    note_char_per_visit=self.note_char_per_visit,
+                )
         return sample
 
 
@@ -501,6 +525,7 @@ def make_collate(
     max_reason_len: int = 2048,
     use_notes: bool = False,
     max_note_len: int = 1536,
+    note_mode: str = "patient",
 ):
     def collate(batch):
         out = {
@@ -525,16 +550,42 @@ def make_collate(
         out["reason_ids"] = enc["input_ids"]
         out["reason_mask"] = enc["attention_mask"]
         if use_notes:
-            note_texts = [sample.get("note_text", "") for sample in batch]
-            note_enc = tokenizer(
-                note_texts,
-                padding=True,
-                truncation=True,
-                max_length=max_note_len,
-                return_tensors="pt",
-            )
-            out["note_ids"] = note_enc["input_ids"]
-            out["note_mask"] = note_enc["attention_mask"]
+            if str(note_mode).lower() == "visit":
+                num_visits = out["icd_seq"].shape[1]
+                visit_texts = []
+                visit_present = []
+                for sample in batch:
+                    texts = list(sample.get("visit_note_texts", [""] * num_visits))
+                    if len(texts) < num_visits:
+                        texts.extend([""] * (num_visits - len(texts)))
+                    elif len(texts) > num_visits:
+                        texts = texts[:num_visits]
+                    visit_texts.extend(texts)
+                    visit_present.extend([1 if str(text).strip() else 0 for text in texts])
+                note_enc = tokenizer(
+                    visit_texts,
+                    padding=True,
+                    truncation=True,
+                    max_length=max_note_len,
+                    return_tensors="pt",
+                )
+                batch_size = len(batch)
+                note_ids = note_enc["input_ids"].view(batch_size, num_visits, -1)
+                note_mask = note_enc["attention_mask"].view(batch_size, num_visits, -1)
+                present = torch.tensor(visit_present, dtype=note_mask.dtype).view(batch_size, num_visits, 1)
+                out["note_ids"] = note_ids
+                out["note_mask"] = note_mask * present
+            else:
+                note_texts = [sample.get("note_text", "") for sample in batch]
+                note_enc = tokenizer(
+                    note_texts,
+                    padding=True,
+                    truncation=True,
+                    max_length=max_note_len,
+                    return_tensors="pt",
+                )
+                out["note_ids"] = note_enc["input_ids"]
+                out["note_mask"] = note_enc["attention_mask"]
         return out
 
     return collate
@@ -586,11 +637,13 @@ class CARERBenchmarkTrainer:
         self.max_reason_tokens = int(train_cfg.get("max_reason_tokens", 2048))
         self.max_note_tokens = int(train_cfg.get("max_note_tokens", 1536))
         self.use_notes = bool(config["model"].get("use_notes", False))
+        self.note_mode = str(config["model"].get("note_mode", "patient")).strip().lower()
         self.collate_fn = make_collate(
             tokenizer,
             max_reason_len=self.max_reason_tokens,
             use_notes=self.use_notes,
             max_note_len=self.max_note_tokens,
+            note_mode=self.note_mode,
         )
 
         self.optimizer = AdamW(
@@ -810,7 +863,8 @@ class CARERBenchmarkTrainer:
 
 def build_carer_model(config: dict, num_icd_codes: int, num_lab_items: int, demo_input_dim: int):
     model_cfg = config["model"]
-    return CARERModel(
+    model_type = str(model_cfg.get("type", "carer")).strip().lower()
+    common_kwargs = dict(
         num_icd_codes=num_icd_codes,
         num_lab_items=num_lab_items,
         demo_input_dim=demo_input_dim,
@@ -823,6 +877,14 @@ def build_carer_model(config: dict, num_icd_codes: int, num_lab_items: int, demo
         max_visits=int(config["data"].get("max_visits", 50)),
         freeze_reason_layers=int(model_cfg.get("freeze_reason_layers", 9)),
     )
+    if model_type == "timeaware_grounded_carer":
+        return TimeAwareGroundedCARERModel(
+            **common_kwargs,
+            time_attn_dim=int(model_cfg.get("time_attn_dim", common_kwargs["embed_dim"])),
+            transformer_heads=int(model_cfg.get("transformer_heads", 4)),
+            transformer_layers=int(model_cfg.get("transformer_layers", 1)),
+        )
+    return CARERModel(**common_kwargs)
 
 
 def _build_demo_vector(visit: dict) -> np.ndarray:
