@@ -8,8 +8,9 @@ Repository này chứa nhiều pipeline học máy cho bài toán dự đoán đ
 5. Sequence + visit-note fusion benchmark (LSTM / ODE-GAT).
 6. Sequence error analysis (OOF diagnostics, plots, casebook).
 7. Ensemble cho tabular.
-8. Clinical risk-score baseline.
-9. CARER pipeline (MIMIC-III/MIMIC-IV adaptation, tách riêng trong `src/sequence/carer-pipeline`).
+8. Clinical risk-formula benchmark.
+9. CARER XAI module.
+10. CARER pipeline (MIMIC-III/MIMIC-IV adaptation, tách riêng trong `src/sequence/carer-pipeline`).
 
 ## 1) Setup môi trường
 
@@ -43,9 +44,10 @@ Gợi ý:
 ├── run_sequence_experiment.py   # Sequence benchmark
 ├── run_sequence_note_fusion.py  # Sequence benchmark + visit-note fusion
 ├── run_sequence_carer_benchmark.py # CARER model on unified sequence benchmark
+├── run_carer_xai.py             # XAI analysis for trained CARER-based experiments
 ├── run_sequence_analysis.py     # Sequence analysis
 ├── run_ensemble.py              # Ensemble benchmark
-└── main_risk_scoring.py         # Clinical risk calculators baseline
+└── run_clinical_formula_benchmark.py # Clinical risk-formula benchmark
 ```
 
 ## 3) Chuẩn bị dữ liệu
@@ -326,13 +328,94 @@ python run_ensemble.py
 
 Output: `results_tabular_multiclass/ensemble/`
 
-### 4.8 Clinical risk calculators baseline
+### 4.8 Clinical risk-formula benchmark
+
+Config:
+- `configs/clinical_risk_formula_config.yaml`
+
+Các experiment hiện có:
+1. `exp01_framingham`
+2. `exp02_cha2ds2_vasc`
+3. `exp03_brain_care`
+
+Chạy từng công thức:
 
 ```bash
-python main_risk_scoring.py
+python run_clinical_formula_benchmark.py \
+  --config configs/clinical_risk_formula_config.yaml \
+  --experiment exp01_framingham
+
+python run_clinical_formula_benchmark.py \
+  --config configs/clinical_risk_formula_config.yaml \
+  --experiment exp02_cha2ds2_vasc
+
+python run_clinical_formula_benchmark.py \
+  --config configs/clinical_risk_formula_config.yaml \
+  --experiment exp03_brain_care
 ```
 
-Output: `results_calculator/`
+Output:
+- `results/sequence_stroke_prediction_standard_clinical_formulas/<experiment>/`
+- mỗi experiment có `final_summary.json`, `final_summary.csv`, `protocol.json`
+
+Runbook chi tiết:
+- `docs/clinical_formula_benchmark.md`
+
+### 4.9 CARER XAI module
+
+Script này dùng cho các checkpoint CARER đã train xong, không train lại model.
+
+Hiện tại hỗ trợ tốt nhất cho:
+1. `exp03_carer_rationale_rawtext_cv`
+2. `exp04_timeaware_grounded_carer_hitanet_cv`
+
+Chạy toàn bộ fold và tổng hợp cohort-level:
+
+```bash
+python run_carer_xai.py \
+  --config configs/sequence_stroke_prediction_standard_carer_balanced_config.yaml \
+  --experiment exp03_carer_rationale_rawtext_cv \
+  --fold all \
+  --selection all \
+  --max-samples 0
+
+python run_carer_xai.py \
+  --config configs/sequence_stroke_prediction_standard_carer_balanced_config.yaml \
+  --experiment exp04_timeaware_grounded_carer_hitanet_cv \
+  --fold all \
+  --selection all \
+  --max-samples 0
+```
+
+Chạy 1 fold hoặc 1 ca cụ thể:
+
+```bash
+python run_carer_xai.py \
+  --experiment exp04_timeaware_grounded_carer_hitanet_cv \
+  --fold 1 \
+  --selection tp \
+  --max-samples 20
+
+python run_carer_xai.py \
+  --experiment exp04_timeaware_grounded_carer_hitanet_cv \
+  --fold 1 \
+  --sample-idx 0
+```
+
+Output:
+- `results/sequence_stroke_prediction_standard_carer_balanced/<experiment>/xai/fold_<k>/`
+- `results/sequence_stroke_prediction_standard_carer_balanced/<experiment>/xai/all_folds/`
+
+Các file chính:
+- `summary.json`
+- `local_explanations.jsonl`
+- `modality_summary.csv`
+- `structured_group_summary.csv`
+- `visit_summary.csv`
+- `fold_summary.csv` (chỉ có ở `all_folds`)
+
+Runbook chi tiết:
+- `docs/carer_xai_module.md`
 
 ## 5) Mapping input/output nhanh
 
@@ -356,6 +439,14 @@ Output: `results_sequence/<exp>/final_summary.csv`, `predictions/preds_fold_*.cs
 Input: `results_sequence/<exp>/predictions/preds_fold_*.csv`  
 Output: `results_sequence/analysis/*`
 
+6. `run_clinical_formula_benchmark.py`
+Input: `patients.jsonl` cohort chuẩn + `configs/clinical_risk_formula_config.yaml`
+Output: `results/sequence_stroke_prediction_standard_clinical_formulas/<exp>/final_summary.json`
+
+7. `run_carer_xai.py`
+Input: CARER checkpoint + `predictions/preds_fold_*.csv` + config CARER benchmark
+Output: `results/sequence_stroke_prediction_standard_carer_balanced/<exp>/xai/*`
+
 ## 6) Luồng chạy khuyến nghị end-to-end
 
 1. Chuẩn hóa dữ liệu tabular/multimodal (`tools/create_*`).
@@ -365,6 +456,8 @@ Output: `results_sequence/analysis/*`
 5. Build sequence dataset bằng tool unified (`tools/build_sequence_data.py`).
 6. Train 4 sequence experiments (`run_sequence_experiment.py`).
 7. Chạy phân tích sequence (`run_sequence_analysis.py`).
+8. Chạy benchmark công thức lâm sàng (`run_clinical_formula_benchmark.py`) nếu cần baseline rule-based.
+9. Chạy XAI cho CARER/exp04 (`run_carer_xai.py`) khi đã có checkpoint.
 
 ## 7) CARER pipeline (MIMIC-III, tùy chọn)
 

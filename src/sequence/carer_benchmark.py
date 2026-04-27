@@ -864,6 +864,7 @@ class CARERBenchmarkTrainer:
 def build_carer_model(config: dict, num_icd_codes: int, num_lab_items: int, demo_input_dim: int):
     model_cfg = config["model"]
     model_type = str(model_cfg.get("type", "carer")).strip().lower()
+    pretrained_kwargs = dict(model_cfg.get("pretrained_kwargs", {}) or {})
     common_kwargs = dict(
         num_icd_codes=num_icd_codes,
         num_lab_items=num_lab_items,
@@ -876,6 +877,7 @@ def build_carer_model(config: dict, num_icd_codes: int, num_lab_items: int, demo
         use_notes=bool(model_cfg.get("use_notes", False)),
         max_visits=int(config["data"].get("max_visits", 50)),
         freeze_reason_layers=int(model_cfg.get("freeze_reason_layers", 9)),
+        pretrained_kwargs=pretrained_kwargs,
     )
     if model_type == "timeaware_grounded_carer":
         return TimeAwareGroundedCARERModel(

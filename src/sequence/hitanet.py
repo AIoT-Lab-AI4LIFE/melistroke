@@ -171,6 +171,7 @@ class HiTANetClassifier(nn.Module):
         lengths: torch.Tensor,
         x_static: torch.Tensor | None = None,
         times: torch.Tensor | None = None,
+        return_explanations: bool = False,
     ) -> torch.Tensor:
         bsz, seq_len, _ = x_seq.shape
         device = x_seq.device
@@ -229,4 +230,14 @@ class HiTANetClassifier(nn.Module):
             patient_state = torch.cat([patient_state, x_static], dim=-1)
 
         logits = self.classifier(self.pred_dropout(patient_state))
-        return logits
+        if not return_explanations:
+            return logits
+        return {
+            "logits": logits,
+            "patient_state": patient_state,
+            "visit_states": h_visits,
+            "local_attention": alpha,
+            "global_attention": beta,
+            "fused_attention": gamma,
+            "fusion_gate": z,
+        }
