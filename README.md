@@ -417,6 +417,43 @@ Các file chính:
 Runbook chi tiết:
 - `docs/carer_xai_module.md`
 
+### 4.10 ChronoConcept-CARER
+
+Config:
+- `configs/sequence_stroke_prediction_standard_carer_balanced_config.yaml`
+
+Experiment chính:
+- `exp05_chrono_concept_carer_cv`
+
+Các ablation đã để sẵn trong config:
+1. `exp05a_chrono_concept_no_rationale_cv`
+2. `exp05b_chrono_concept_no_notes_cv`
+3. `exp05c_chrono_concept_no_concept_cv`
+4. `exp05d_chrono_concept_no_prior_cv`
+5. `exp05e_chrono_concept_no_dual_timescale_cv`
+
+Chạy experiment chính:
+
+```bash
+python run_sequence_carer_benchmark.py \
+  --config configs/sequence_stroke_prediction_standard_carer_balanced_config.yaml \
+  --experiment exp05_chrono_concept_carer_cv
+```
+
+Chạy một ablation ví dụ:
+
+```bash
+python run_sequence_carer_benchmark.py \
+  --config configs/sequence_stroke_prediction_standard_carer_balanced_config.yaml \
+  --experiment exp05b_chrono_concept_no_notes_cv
+```
+
+Output:
+- `results/sequence_stroke_prediction_standard_carer_balanced/<experiment>/`
+
+Thiết kế phương pháp:
+- `docs/chrono_concept_carer_proposal.md`
+
 ## 5) Mapping input/output nhanh
 
 1. `main.py`  

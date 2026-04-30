@@ -8,6 +8,17 @@ from typing import Iterable
 
 DEFAULT_OMR_NAMES = {"blood_pressure", "bmi", "weight", "height", "egfr"}
 
+CHRONO_CONCEPT_NAMES = (
+    "hypertension_burden",
+    "diabetes_glycemic_burden",
+    "cardioembolic_risk",
+    "atherosclerotic_burden",
+    "renal_dysfunction",
+    "prior_cerebrovascular_disease",
+    "acute_neurological_evidence",
+    "hospitalization_severity",
+)
+
 ANTIHYPERTENSIVE_KEYWORDS = (
     "lisinopril",
     "enalapril",
@@ -107,6 +118,33 @@ NONCURRENT_SMOKING_PATTERNS = (
     r"\bno tobacco use\b",
 )
 
+ACUTE_NEURO_KEYWORDS = (
+    "hemiparesis",
+    "hemiplegia",
+    "left sided weakness",
+    "right sided weakness",
+    "facial droop",
+    "slurred speech",
+    "dysarthria",
+    "aphasia",
+    "garbled speech",
+    "word finding difficulty",
+    "gaze deviation",
+    "numbness",
+    "focal deficit",
+    "neurologic deficit",
+)
+
+SEVERITY_NOTE_KEYWORDS = (
+    "sepsis",
+    "septic",
+    "intubated",
+    "mechanical ventilation",
+    "vasopressor",
+    "shock",
+    "encephalopathy",
+)
+
 
 def load_patient_records(patients_jsonl: str | Path) -> list[dict]:
     path = Path(patients_jsonl)
@@ -194,6 +232,185 @@ def extract_formula_features(record: dict) -> dict:
         "current_smoker": True if smoking_status == "current" else False if smoking_status == "former_or_never" else None,
         "history_length": len(history_visits),
         "label_visit_id": int(current_visit.get("visit_id", -1) or -1),
+    }
+
+
+def extract_history_only_features(record: dict) -> dict:
+    """
+    Build clinical features using only input history visits.
+
+    This is the leakage-safe variant used by ChronoConcept-CARER auxiliary
+    supervision. The current snapshot is the last input visit `v(n-1)`, not the
+    label visit `vn`.
+    """
+    history_visits = list(record.get("input_visits", []))
+    if not history_visits:
+        raise ValueError(f"Patient {record.get('patient_id')} has no input_visits.")
+
+    current_visit = dict(history_visits[-1] or {})
+    previous_visits = history_visits[:-1]
+    all_history = history_visits
+
+    demo = current_visit.get("demographics") or {}
+    age = _parse_float(demo.get("age"))
+    sex = _normalize_sex(demo.get("sex") or demo.get("gender"))
+
+    sbp, dbp = _resolve_bp(current_visit, previous_visits)
+    bmi = _resolve_omr_value("bmi", current_visit, previous_visits)
+    egfr = _resolve_omr_value("egfr", current_visit, previous_visits)
+
+    hba1c = _resolve_lab_value("hba1c", current_visit, previous_visits)
+    glucose = _resolve_lab_value("glucose", current_visit, previous_visits)
+    total_cholesterol = _resolve_lab_value("total_cholesterol", current_visit, previous_visits)
+    ldl_c = _resolve_lab_value("ldl_c", current_visit, previous_visits)
+    triglycerides = _resolve_lab_value("triglycerides", current_visit, previous_visits)
+    creatinine = _resolve_lab_value("creatinine", current_visit, previous_visits)
+    blood_urea_nitrogen = _resolve_lab_value(
+        "blood_urea_nitrogen",
+        current_visit,
+        previous_visits,
+    )
+    c_reactive_protein = _resolve_lab_value("c_reactive_protein", current_visit, previous_visits)
+    white_blood_cells = _resolve_lab_value("white_blood_cells", current_visit, previous_visits)
+    hemoglobin = _resolve_lab_value("hemoglobin", current_visit, previous_visits)
+    inr = _resolve_lab_value("inr", current_visit, previous_visits)
+    aptt = _resolve_lab_value("aptt", current_visit, previous_visits)
+    pt = _resolve_lab_value("pt", current_visit, previous_visits)
+
+    history_htn = _has_condition(all_history, _is_hypertension_dx)
+    heart_failure = _has_condition(all_history, _is_heart_failure_dx)
+    diabetes = _has_condition(all_history, _is_diabetes_dx)
+    afib = _has_condition(all_history, _is_afib_dx)
+    prior_stroke_tia = _has_condition(all_history, _is_prior_stroke_tia_dx)
+    myocardial_infarction = _has_condition(all_history, _is_myocardial_infarction_dx)
+    coronary_disease = _has_condition(all_history, _is_coronary_disease_dx)
+    peripheral_vascular = _has_condition(all_history, _is_peripheral_vascular_dx)
+    hyperlipidemia = _has_condition(all_history, _is_hyperlipidemia_dx)
+    chronic_kidney_disease = _has_condition(all_history, _is_ckd_dx)
+    acute_kidney_injury = _has_condition(all_history, _is_aki_dx)
+    urinary_tract_infection = _has_condition(all_history, _is_uti_dx)
+    pneumonia = _has_condition(all_history, _is_pneumonia_dx)
+    anemia = _has_condition(all_history, _is_anemia_dx)
+    sepsis = _has_condition(all_history, _is_sepsis_dx)
+
+    vascular_disease = myocardial_infarction or peripheral_vascular
+    cardiovascular_disease = heart_failure or myocardial_infarction or coronary_disease
+    lvh = _has_condition(all_history, _is_lvh_dx)
+
+    hypertension_treatment = _has_antihypertensive_medication(current_visit)
+    current_bp_high = (
+        (sbp is not None and sbp >= 140.0) or (dbp is not None and dbp >= 90.0)
+    )
+    hypertension = bool(history_htn or hypertension_treatment or current_bp_high)
+
+    smoking_status = _infer_smoking_status(previous_visits, current_visit)
+    acute_neurological_evidence = _has_neurological_evidence(all_history)
+    hospitalization_severity = bool(
+        acute_kidney_injury
+        or urinary_tract_infection
+        or pneumonia
+        or anemia
+        or sepsis
+        or (c_reactive_protein is not None and c_reactive_protein >= 10.0)
+        or (white_blood_cells is not None and white_blood_cells >= 12.0)
+        or (hemoglobin is not None and hemoglobin < 10.0)
+        or (inr is not None and inr >= 1.5)
+        or (aptt is not None and aptt >= 40.0)
+        or _history_note_contains(all_history, SEVERITY_NOTE_KEYWORDS)
+    )
+
+    return {
+        "patient_id": int(record["patient_id"]),
+        "history_length": len(all_history),
+        "snapshot_visit_id": int(current_visit.get("visit_id", -1) or -1),
+        "age": age,
+        "sex": sex,
+        "systolic_bp": sbp,
+        "diastolic_bp": dbp,
+        "bmi": bmi,
+        "egfr": egfr,
+        "hba1c": hba1c,
+        "glucose": glucose,
+        "total_cholesterol": total_cholesterol,
+        "ldl_c": ldl_c,
+        "triglycerides": triglycerides,
+        "creatinine": creatinine,
+        "blood_urea_nitrogen": blood_urea_nitrogen,
+        "c_reactive_protein": c_reactive_protein,
+        "white_blood_cells": white_blood_cells,
+        "hemoglobin": hemoglobin,
+        "inr": inr,
+        "aptt": aptt,
+        "pt": pt,
+        "hypertension_treatment": hypertension_treatment,
+        "hypertension": hypertension,
+        "history_hypertension": history_htn,
+        "heart_failure": heart_failure,
+        "diabetes": diabetes,
+        "atrial_fibrillation": afib,
+        "prior_stroke_tia": prior_stroke_tia,
+        "vascular_disease": vascular_disease,
+        "cardiovascular_disease": cardiovascular_disease,
+        "myocardial_infarction": myocardial_infarction,
+        "coronary_disease": coronary_disease,
+        "peripheral_vascular_disease": peripheral_vascular,
+        "hyperlipidemia": hyperlipidemia,
+        "lvh": lvh,
+        "current_smoker": True if smoking_status == "current" else False if smoking_status == "former_or_never" else None,
+        "smoking_status": smoking_status,
+        "chronic_kidney_disease": chronic_kidney_disease,
+        "acute_kidney_injury": acute_kidney_injury,
+        "urinary_tract_infection": urinary_tract_infection,
+        "pneumonia": pneumonia,
+        "anemia": anemia,
+        "sepsis": sepsis,
+        "acute_neurological_evidence": acute_neurological_evidence,
+        "hospitalization_severity": hospitalization_severity,
+    }
+
+
+def derive_history_clinical_concepts(record: dict) -> dict[str, float]:
+    features = extract_history_only_features(record)
+
+    hypertension_burden = bool(
+        features["hypertension"]
+        or (features["systolic_bp"] is not None and features["systolic_bp"] >= 140.0)
+        or (features["diastolic_bp"] is not None and features["diastolic_bp"] >= 90.0)
+    )
+    diabetes_glycemic_burden = bool(
+        features["diabetes"]
+        or (features["hba1c"] is not None and features["hba1c"] >= 6.5)
+        or (features["glucose"] is not None and features["glucose"] >= 126.0)
+    )
+    cardioembolic_risk = bool(features["atrial_fibrillation"] or features["heart_failure"])
+    atherosclerotic_burden = bool(
+        features["vascular_disease"]
+        or features["coronary_disease"]
+        or features["hyperlipidemia"]
+        or (features["total_cholesterol"] is not None and features["total_cholesterol"] >= 200.0)
+        or (features["ldl_c"] is not None and features["ldl_c"] >= 130.0)
+        or (features["triglycerides"] is not None and features["triglycerides"] >= 150.0)
+    )
+    renal_dysfunction = bool(
+        features["chronic_kidney_disease"]
+        or features["acute_kidney_injury"]
+        or (features["creatinine"] is not None and features["creatinine"] >= 1.3)
+        or (features["blood_urea_nitrogen"] is not None and features["blood_urea_nitrogen"] >= 20.0)
+        or (features["egfr"] is not None and features["egfr"] < 60.0)
+    )
+    prior_cerebrovascular_disease = bool(features["prior_stroke_tia"])
+    acute_neurological_evidence = bool(features["acute_neurological_evidence"])
+    hospitalization_severity = bool(features["hospitalization_severity"])
+
+    return {
+        "hypertension_burden": float(hypertension_burden),
+        "diabetes_glycemic_burden": float(diabetes_glycemic_burden),
+        "cardioembolic_risk": float(cardioembolic_risk),
+        "atherosclerotic_burden": float(atherosclerotic_burden),
+        "renal_dysfunction": float(renal_dysfunction),
+        "prior_cerebrovascular_disease": float(prior_cerebrovascular_disease),
+        "acute_neurological_evidence": float(acute_neurological_evidence),
+        "hospitalization_severity": float(hospitalization_severity),
     }
 
 
@@ -496,3 +713,102 @@ def _is_peripheral_vascular_dx(dx: dict) -> bool:
 def _is_lvh_dx(dx: dict) -> bool:
     name = _normalize_text(dx.get("name") or dx.get("long_title"))
     return "left ventricular hypertrophy" in name or "ventricular hypertrophy" in name
+
+
+def _is_hyperlipidemia_dx(dx: dict) -> bool:
+    version, code = _split_code(dx.get("code"))
+    name = _normalize_text(dx.get("name") or dx.get("long_title"))
+    if version == "9" and code.startswith(("2720", "2721", "2722", "2724")):
+        return True
+    if version == "10" and code.startswith(("E780", "E781", "E782", "E783", "E785")):
+        return True
+    return (
+        "hyperlipidemia" in name
+        or "hypercholesterolemia" in name
+        or "dyslipidemia" in name
+    )
+
+
+def _is_ckd_dx(dx: dict) -> bool:
+    version, code = _split_code(dx.get("code"))
+    name = _normalize_text(dx.get("name") or dx.get("long_title"))
+    if version == "9" and code.startswith(("585", "586")):
+        return True
+    if version == "10" and code.startswith(("N18", "N19")):
+        return True
+    return (
+        "chronic kidney disease" in name
+        or "end stage renal disease" in name
+        or "renal failure" in name
+    )
+
+
+def _is_aki_dx(dx: dict) -> bool:
+    version, code = _split_code(dx.get("code"))
+    name = _normalize_text(dx.get("name") or dx.get("long_title"))
+    if version == "9" and code.startswith("584"):
+        return True
+    if version == "10" and code.startswith("N17"):
+        return True
+    return "acute kidney injury" in name or "acute kidney failure" in name
+
+
+def _is_uti_dx(dx: dict) -> bool:
+    version, code = _split_code(dx.get("code"))
+    name = _normalize_text(dx.get("name") or dx.get("long_title"))
+    if version == "9" and code.startswith(("5990", "590", "595")):
+        return True
+    if version == "10" and code.startswith(("N39", "N10", "N12", "N30")):
+        return True
+    return "urinary tract infection" in name or "uti" in name
+
+
+def _is_pneumonia_dx(dx: dict) -> bool:
+    version, code = _split_code(dx.get("code"))
+    name = _normalize_text(dx.get("name") or dx.get("long_title"))
+    if version == "9" and code.startswith(("480", "481", "482", "483", "484", "485", "486", "507")):
+        return True
+    if version == "10" and code.startswith(("J12", "J13", "J14", "J15", "J16", "J17", "J18", "J69")):
+        return True
+    return "pneumonia" in name or "aspiration pneumonitis" in name
+
+
+def _is_anemia_dx(dx: dict) -> bool:
+    version, code = _split_code(dx.get("code"))
+    name = _normalize_text(dx.get("name") or dx.get("long_title"))
+    if version == "9" and code.startswith(("280", "281", "282", "283", "284", "285")):
+        return True
+    if version == "10" and code.startswith(("D50", "D51", "D52", "D53", "D55", "D56", "D57", "D58", "D59", "D60", "D61", "D62", "D63", "D64")):
+        return True
+    return "anemia" in name or "posthemorrhagic anemia" in name
+
+
+def _is_sepsis_dx(dx: dict) -> bool:
+    version, code = _split_code(dx.get("code"))
+    name = _normalize_text(dx.get("name") or dx.get("long_title"))
+    if version == "9" and code.startswith(("038", "78552", "99591", "99592")):
+        return True
+    if version == "10" and code.startswith(("A40", "A41", "R652", "R572")):
+        return True
+    return "sepsis" in name or "septic shock" in name
+
+
+def _has_neurological_evidence(visits: Iterable[dict]) -> bool:
+    for visit in visits:
+        for dx in visit.get("diagnoses_icd", []) or []:
+            name = _normalize_text(dx.get("name") or dx.get("long_title"))
+            if any(keyword in name for keyword in ACUTE_NEURO_KEYWORDS):
+                return True
+        if _history_note_contains([visit], ACUTE_NEURO_KEYWORDS):
+            return True
+    return False
+
+
+def _history_note_contains(visits: Iterable[dict], keywords: Iterable[str]) -> bool:
+    keyword_list = tuple(str(keyword).strip().lower() for keyword in keywords if str(keyword).strip())
+    if not keyword_list:
+        return False
+    for text in _iter_note_texts(visits):
+        if any(keyword in text for keyword in keyword_list):
+            return True
+    return False

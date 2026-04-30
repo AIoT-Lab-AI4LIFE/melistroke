@@ -25,6 +25,13 @@ from src.sequence.classification_utils import (
     compute_classification_metrics,
     probability_columns,
 )
+from risk_calculators.cha2ds2_vasc import CHA2DS2VAScCalculator
+from risk_calculators.feature_extractor import (
+    CHRONO_CONCEPT_NAMES,
+    derive_history_clinical_concepts,
+    extract_history_only_features,
+)
+from risk_calculators.framingham import FraminghamStrokeCalculator
 
 
 _CARER_PIPELINE_DIR = Path(__file__).resolve().parent / "carer-pipeline"
@@ -32,6 +39,7 @@ if str(_CARER_PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(_CARER_PIPELINE_DIR))
 
 from models.carer import CARERModel, TimeAwareGroundedCARERModel  # noqa: E402
+from models.chrono_concept import ChronoConceptCARERModel  # noqa: E402
 from models.losses import CARERLoss  # noqa: E402
 
 
@@ -425,9 +433,50 @@ class CARERBenchmarkDataset(Dataset):
             raise ValueError(
                 f"Unsupported note_mode='{self.note_mode}'. Choose from {{'patient', 'visit'}}."
             )
+        self.concept_names = list(CHRONO_CONCEPT_NAMES)
+        self.framingham = FraminghamStrokeCalculator()
+        self.cha2ds2_vasc = CHA2DS2VAScCalculator()
+        self.auxiliary_targets = [
+            self._build_auxiliary_targets(record)
+            for record in self.records
+        ]
 
     def __len__(self):
         return len(self.records)
+
+    def _build_auxiliary_targets(self, record: dict) -> dict[str, np.ndarray]:
+        truncated_visits = list(
+            record.get("__input_visits_truncated__", record.get("input_visits", []))
+        )[: self.max_visits]
+        aux_record = dict(record)
+        aux_record["input_visits"] = truncated_visits
+
+        concept_map = derive_history_clinical_concepts(aux_record)
+        concept_targets = np.asarray(
+            [float(concept_map.get(name, 0.0)) for name in self.concept_names],
+            dtype=np.float32,
+        )
+        concept_mask = np.ones_like(concept_targets, dtype=np.float32)
+
+        history_features = extract_history_only_features(aux_record)
+        framingham = self.framingham.calculate_result(history_features)
+        cha2ds2 = self.cha2ds2_vasc.calculate_result(history_features)
+
+        prior_targets = np.zeros((2,), dtype=np.float32)
+        prior_mask = np.zeros((2,), dtype=np.float32)
+        if framingham.scorable and framingham.risk_score is not None:
+            prior_targets[0] = float(framingham.risk_score)
+            prior_mask[0] = 1.0
+        if cha2ds2.scorable and cha2ds2.score is not None:
+            prior_targets[1] = float(cha2ds2.score) / 9.0
+            prior_mask[1] = 1.0
+
+        return {
+            "concept_targets": concept_targets,
+            "concept_mask": concept_mask,
+            "prior_targets": prior_targets,
+            "prior_mask": prior_mask,
+        }
 
     def __getitem__(self, idx):
         p = self.records[idx]
@@ -502,6 +551,11 @@ class CARERBenchmarkDataset(Dataset):
             "targets": torch.from_numpy(target),
             "rationale_text": rationale,
         }
+        aux = self.auxiliary_targets[idx]
+        sample["concept_targets"] = torch.from_numpy(aux["concept_targets"])
+        sample["concept_mask"] = torch.from_numpy(aux["concept_mask"])
+        sample["prior_targets"] = torch.from_numpy(aux["prior_targets"])
+        sample["prior_mask"] = torch.from_numpy(aux["prior_mask"])
         if self.use_notes:
             if self.note_mode == "visit":
                 sample["visit_note_texts"] = _build_visit_note_texts(
@@ -538,6 +592,10 @@ def make_collate(
             "visit_mask": torch.stack([sample["visit_mask"] for sample in batch]),
             "demo": torch.stack([sample["demo"] for sample in batch]),
             "targets": torch.stack([sample["targets"] for sample in batch]),
+            "concept_targets": torch.stack([sample["concept_targets"] for sample in batch]),
+            "concept_mask": torch.stack([sample["concept_mask"] for sample in batch]),
+            "prior_targets": torch.stack([sample["prior_targets"] for sample in batch]),
+            "prior_mask": torch.stack([sample["prior_mask"] for sample in batch]),
         }
         texts = [sample["rationale_text"] for sample in batch]
         enc = tokenizer(
@@ -662,6 +720,21 @@ class CARERBenchmarkTrainer:
         self.best_state = None
         self.history = []
 
+    def _compute_loss(self, out: dict, batch: dict) -> dict[str, torch.Tensor]:
+        loss = self.criterion(out["logits"], batch["targets"], out["z_e"], out["z_r"])
+        aux_total = torch.zeros_like(loss["total"])
+        aux_terms = out.get("aux_loss_terms", {}) or {}
+        aux_weights = out.get("aux_loss_weights", {}) or {}
+        for name, raw_value in aux_terms.items():
+            if raw_value is None:
+                continue
+            weighted_value = raw_value * float(aux_weights.get(name, 1.0))
+            loss[f"aux_{name}"] = weighted_value
+            aux_total = aux_total + weighted_value
+        loss["aux"] = aux_total
+        loss["total"] = loss["total"] + aux_total
+        return loss
+
     def _get_loader(self, dataset, shuffle: bool = False):
         return DataLoader(
             dataset,
@@ -689,7 +762,7 @@ class CARERBenchmarkTrainer:
         patience_counter = 0
         for epoch in range(self.epochs):
             self.model.train()
-            total = cls = align = 0.0
+            total = cls = align = aux = 0.0
             num_batches = 0
 
             for batch in train_loader:
@@ -705,7 +778,7 @@ class CARERBenchmarkTrainer:
                     self.logger.info(" | ".join(msg))
                 self.optimizer.zero_grad()
                 out = self.model(batch)
-                loss = self.criterion(out["logits"], batch["targets"], out["z_e"], out["z_r"])
+                loss = self._compute_loss(out, batch)
                 loss["total"].backward()
                 if self.grad_clip > 0:
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
@@ -714,11 +787,13 @@ class CARERBenchmarkTrainer:
                 total += float(loss["total"].item())
                 cls += float(loss["cls"].item())
                 align += float(loss["align"].item())
+                aux += float(loss["aux"].item())
                 num_batches += 1
 
             train_loss = total / max(num_batches, 1)
             train_cls = cls / max(num_batches, 1)
             train_align = align / max(num_batches, 1)
+            train_aux = aux / max(num_batches, 1)
             val_metrics, val_loss = self.evaluate(val_loader)
 
             self.history.append(
@@ -727,6 +802,7 @@ class CARERBenchmarkTrainer:
                     "train_loss": train_loss,
                     "train_cls": train_cls,
                     "train_align": train_align,
+                    "train_aux": train_aux,
                     "val_loss": val_loss,
                     **val_metrics,
                 }
@@ -734,7 +810,8 @@ class CARERBenchmarkTrainer:
             self.logger.info(
                 f"[Fold {self.fold_id}][Ep {epoch:02d}] "
                 f"Train Loss: {train_loss:.4f} | Train Cls: {train_cls:.4f} | "
-                f"Train Align: {train_align:.4f} | Val Loss: {val_loss:.4f} | "
+                f"Train Align: {train_align:.4f} | Train Aux: {train_aux:.4f} | "
+                f"Val Loss: {val_loss:.4f} | "
                 f"AUC: {val_metrics['AUC']:.4f} | F1: {val_metrics['F1']:.4f} | "
                 f"Acc: {val_metrics['Accuracy']:.4f} | "
                 f"Precision: {val_metrics['Precision']:.4f} | Recall: {val_metrics['Recall']:.4f}"
@@ -774,7 +851,7 @@ class CARERBenchmarkTrainer:
         for batch in loader:
             batch = self._move_batch(batch)
             out = self.model(batch)
-            loss = self.criterion(out["logits"], batch["targets"], out["z_e"], out["z_r"])
+            loss = self._compute_loss(out, batch)
             total_loss += float(loss["total"].item())
 
             scores = torch.sigmoid(out["logits"]).view(-1)
@@ -879,6 +956,23 @@ def build_carer_model(config: dict, num_icd_codes: int, num_lab_items: int, demo
         freeze_reason_layers=int(model_cfg.get("freeze_reason_layers", 9)),
         pretrained_kwargs=pretrained_kwargs,
     )
+    if model_type == "chrono_concept_carer":
+        return ChronoConceptCARERModel(
+            **common_kwargs,
+            time_attn_dim=int(model_cfg.get("time_attn_dim", common_kwargs["embed_dim"])),
+            transformer_heads=int(model_cfg.get("transformer_heads", 4)),
+            transformer_layers=int(model_cfg.get("transformer_layers", 1)),
+            use_rationale=bool(config.get("rationale", {}).get("enabled", True)),
+            concept_names=list(model_cfg.get("concept_names", CHRONO_CONCEPT_NAMES)),
+            use_concept_bottleneck=bool(model_cfg.get("use_concept_bottleneck", True)),
+            use_dual_timescale=bool(model_cfg.get("use_dual_timescale", True)),
+            use_prior_alignment=bool(model_cfg.get("use_prior_alignment", True)),
+            use_chronic_branch=bool(model_cfg.get("use_chronic_branch", True)),
+            use_acute_branch=bool(model_cfg.get("use_acute_branch", True)),
+            concept_loss_weight=float(config["training"].get("concept_loss_weight", 0.15)),
+            prior_loss_weight=float(config["training"].get("prior_loss_weight", 0.10)),
+            gate_loss_weight=float(config["training"].get("gate_loss_weight", 0.01)),
+        )
     if model_type == "timeaware_grounded_carer":
         return TimeAwareGroundedCARERModel(
             **common_kwargs,

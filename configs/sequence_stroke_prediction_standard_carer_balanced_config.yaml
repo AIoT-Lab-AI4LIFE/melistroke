@@ -149,3 +149,233 @@ experiments:
       num_workers: 0
       max_reason_tokens: 2048
       max_note_tokens: 384
+
+  exp05_chrono_concept_carer_cv:
+    rationale:
+      enabled: true
+    model:
+      type: "chrono_concept_carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: true
+      note_mode: "visit"
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      use_concept_bottleneck: true
+      use_dual_timescale: true
+      use_prior_alignment: true
+      use_chronic_branch: true
+      use_acute_branch: true
+      concept_names:
+        - "hypertension_burden"
+        - "diabetes_glycemic_burden"
+        - "cardioembolic_risk"
+        - "atherosclerotic_burden"
+        - "renal_dysfunction"
+        - "prior_cerebrovascular_disease"
+        - "acute_neurological_evidence"
+        - "hospitalization_severity"
+    training:
+      epochs: 100
+      batch_size: 1
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.1
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 2048
+      max_note_tokens: 384
+      concept_loss_weight: 0.15
+      prior_loss_weight: 0.10
+      gate_loss_weight: 0.01
+
+  exp05a_chrono_concept_no_rationale_cv:
+    rationale:
+      enabled: false
+    model:
+      type: "chrono_concept_carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: true
+      note_mode: "visit"
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      use_concept_bottleneck: true
+      use_dual_timescale: true
+      use_prior_alignment: true
+      use_chronic_branch: true
+      use_acute_branch: true
+    training:
+      epochs: 100
+      batch_size: 1
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.0
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 256
+      max_note_tokens: 384
+      concept_loss_weight: 0.15
+      prior_loss_weight: 0.10
+      gate_loss_weight: 0.01
+
+  exp05b_chrono_concept_no_notes_cv:
+    rationale:
+      enabled: true
+    model:
+      type: "chrono_concept_carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: false
+      note_mode: "visit"
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      use_concept_bottleneck: true
+      use_dual_timescale: true
+      use_prior_alignment: true
+      use_chronic_branch: true
+      use_acute_branch: true
+    training:
+      epochs: 100
+      batch_size: 2
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.1
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 2048
+      concept_loss_weight: 0.15
+      prior_loss_weight: 0.10
+      gate_loss_weight: 0.01
+
+  exp05c_chrono_concept_no_concept_cv:
+    rationale:
+      enabled: true
+    model:
+      type: "chrono_concept_carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: true
+      note_mode: "visit"
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      use_concept_bottleneck: false
+      use_dual_timescale: true
+      use_prior_alignment: false
+      use_chronic_branch: true
+      use_acute_branch: true
+    training:
+      epochs: 100
+      batch_size: 1
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.1
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 2048
+      max_note_tokens: 384
+      concept_loss_weight: 0.0
+      prior_loss_weight: 0.0
+      gate_loss_weight: 0.01
+
+  exp05d_chrono_concept_no_prior_cv:
+    rationale:
+      enabled: true
+    model:
+      type: "chrono_concept_carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: true
+      note_mode: "visit"
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      use_concept_bottleneck: true
+      use_dual_timescale: true
+      use_prior_alignment: false
+      use_chronic_branch: true
+      use_acute_branch: true
+    training:
+      epochs: 100
+      batch_size: 1
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.1
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 2048
+      max_note_tokens: 384
+      concept_loss_weight: 0.15
+      prior_loss_weight: 0.0
+      gate_loss_weight: 0.01
+
+  exp05e_chrono_concept_no_dual_timescale_cv:
+    rationale:
+      enabled: true
+    model:
+      type: "chrono_concept_carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: true
+      note_mode: "visit"
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      use_concept_bottleneck: true
+      use_dual_timescale: false
+      use_prior_alignment: true
+      use_chronic_branch: true
+      use_acute_branch: true
+    training:
+      epochs: 100
+      batch_size: 1
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.1
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 2048
+      max_note_tokens: 384
+      concept_loss_weight: 0.15
+      prior_loss_weight: 0.10
+      gate_loss_weight: 0.0
