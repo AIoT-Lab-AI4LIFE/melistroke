@@ -431,6 +431,14 @@ Các ablation đã để sẵn trong config:
 3. `exp05c_chrono_concept_no_concept_cv`
 4. `exp05d_chrono_concept_no_prior_cv`
 5. `exp05e_chrono_concept_no_dual_timescale_cv`
+6. `exp05f_dualtimescale_blackbox_carer_cv`
+
+`exp05f_dualtimescale_blackbox_carer_cv` là biến thể black-box:
+- giữ visit grounding
+- giữ rationale và notes
+- giữ dual-timescale branches
+- giữ CARER alignment loss (`gamma=0.1`)
+- bỏ concept bottleneck và clinical-prior alignment
 
 Chạy experiment chính:
 
@@ -448,11 +456,57 @@ python run_sequence_carer_benchmark.py \
   --experiment exp05b_chrono_concept_no_notes_cv
 ```
 
+Chạy biến thể black-box dual-timescale:
+
+```bash
+python run_sequence_carer_benchmark.py \
+  --config configs/sequence_stroke_prediction_standard_carer_balanced_config.yaml \
+  --experiment exp05f_dualtimescale_blackbox_carer_cv
+```
+
 Output:
 - `results/sequence_stroke_prediction_standard_carer_balanced/<experiment>/`
 
 Thiết kế phương pháp:
 - `docs/chrono_concept_carer_proposal.md`
+
+### 4.11 Latent Temporal Evidence Grounding
+
+Config:
+- `configs/sequence_stroke_prediction_standard_carer_balanced_config.yaml`
+
+Experiment chính:
+- `exp06_lteg_cv`
+
+Ý nghĩa:
+- giữ visit-level structured/text grounding
+- học `persistent` và `episodic` latent evidence streams
+- dùng self-supervised temporal grounding losses
+- không dùng `8 clinical concepts`
+- không dùng `Framingham` hoặc `CHA2DS2-VASc` prior loss
+- mặc định không dùng rationale để tránh phụ thuộc LLM-generated reasoning
+
+Chạy experiment chính:
+
+```bash
+python run_sequence_carer_benchmark.py \
+  --config configs/sequence_stroke_prediction_standard_carer_balanced_config.yaml \
+  --experiment exp06_lteg_cv
+```
+
+Ablation tối thiểu không dùng self-supervised losses:
+
+```bash
+python run_sequence_carer_benchmark.py \
+  --config configs/sequence_stroke_prediction_standard_carer_balanced_config.yaml \
+  --experiment exp06a_lteg_no_ssl_cv
+```
+
+Output:
+- `results/sequence_stroke_prediction_standard_carer_balanced/<experiment>/`
+
+Thiết kế phương pháp:
+- `docs/latent_temporal_evidence_grounding_proposal.md`
 
 ## 5) Mapping input/output nhanh
 

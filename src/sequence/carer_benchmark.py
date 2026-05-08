@@ -40,6 +40,7 @@ if str(_CARER_PIPELINE_DIR) not in sys.path:
 
 from models.carer import CARERModel, TimeAwareGroundedCARERModel  # noqa: E402
 from models.chrono_concept import ChronoConceptCARERModel  # noqa: E402
+from models.latent_temporal_evidence import LatentTemporalEvidenceCARERModel  # noqa: E402
 from models.losses import CARERLoss  # noqa: E402
 
 
@@ -972,6 +973,29 @@ def build_carer_model(config: dict, num_icd_codes: int, num_lab_items: int, demo
             concept_loss_weight=float(config["training"].get("concept_loss_weight", 0.15)),
             prior_loss_weight=float(config["training"].get("prior_loss_weight", 0.10)),
             gate_loss_weight=float(config["training"].get("gate_loss_weight", 0.01)),
+        )
+    if model_type == "latent_temporal_evidence_carer":
+        return LatentTemporalEvidenceCARERModel(
+            **common_kwargs,
+            time_attn_dim=int(model_cfg.get("time_attn_dim", common_kwargs["embed_dim"])),
+            transformer_heads=int(model_cfg.get("transformer_heads", 4)),
+            transformer_layers=int(model_cfg.get("transformer_layers", 1)),
+            use_rationale=bool(config.get("rationale", {}).get("enabled", False)),
+            use_persistent_stream=bool(model_cfg.get("use_persistent_stream", True)),
+            use_episodic_stream=bool(model_cfg.get("use_episodic_stream", True)),
+            visit_note_contrastive_weight=float(
+                config["training"].get("visit_note_contrastive_weight", 0.10)
+            ),
+            timeline_contrastive_weight=float(
+                config["training"].get("timeline_contrastive_weight", 0.10)
+            ),
+            smoothness_weight=float(config["training"].get("smoothness_weight", 0.01)),
+            sparsity_weight=float(config["training"].get("sparsity_weight", 0.01)),
+            decorrelation_weight=float(config["training"].get("decorrelation_weight", 0.01)),
+            contrastive_temperature=float(
+                config["training"].get("contrastive_temperature", 0.10)
+            ),
+            timeline_margin=float(config["training"].get("timeline_margin", 0.10)),
         )
     if model_type == "timeaware_grounded_carer":
         return TimeAwareGroundedCARERModel(

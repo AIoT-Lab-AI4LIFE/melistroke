@@ -51,7 +51,6 @@ processed_data/
 # Model checkpoints
 # =====================
 checkpoints/
-models/
 *.pt
 *.pth
 *.ckpt

@@ -379,3 +379,357 @@ experiments:
       concept_loss_weight: 0.15
       prior_loss_weight: 0.10
       gate_loss_weight: 0.0
+
+  exp05f_dualtimescale_blackbox_carer_cv:
+    rationale:
+      enabled: true
+    model:
+      type: "chrono_concept_carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: true
+      note_mode: "visit"
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      use_concept_bottleneck: false
+      use_dual_timescale: true
+      use_prior_alignment: false
+      use_chronic_branch: true
+      use_acute_branch: true
+    training:
+      epochs: 100
+      batch_size: 1
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.1
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 2048
+      max_note_tokens: 384
+      concept_loss_weight: 0.0
+      prior_loss_weight: 0.0
+      gate_loss_weight: 0.01
+
+  # ----------------------------------------------------------------------
+  # exp06 family: Latent Temporal Evidence Grounding (LTEG)
+  #   - drops 8 hand-crafted clinical concepts and Framingham/CHA priors
+  #   - replaces with persistent/episodic latent decomposition + SSL losses
+  #   - training budget mirrors exp05a (no-rationale) and exp05f (with-rationale)
+  # ----------------------------------------------------------------------
+  exp06_lteg_cv:
+    rationale:
+      enabled: false
+    model:
+      type: "latent_temporal_evidence_carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: true
+      note_mode: "visit"
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      use_persistent_stream: true
+      use_episodic_stream: true
+    training:
+      epochs: 100
+      batch_size: 1
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.0
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 256
+      max_note_tokens: 384
+      visit_note_contrastive_weight: 0.10
+      timeline_contrastive_weight: 0.10
+      smoothness_weight: 0.01
+      sparsity_weight: 0.01
+      decorrelation_weight: 0.01
+      contrastive_temperature: 0.10
+      timeline_margin: 0.10
+
+  exp06a_lteg_no_ssl_cv:
+    # Ablation: turn off all SSL aux losses, keep persistent/episodic backbone.
+    rationale:
+      enabled: false
+    model:
+      type: "latent_temporal_evidence_carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: true
+      note_mode: "visit"
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      use_persistent_stream: true
+      use_episodic_stream: true
+    training:
+      epochs: 100
+      batch_size: 1
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.0
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 256
+      max_note_tokens: 384
+      visit_note_contrastive_weight: 0.0
+      timeline_contrastive_weight: 0.0
+      smoothness_weight: 0.0
+      sparsity_weight: 0.0
+      decorrelation_weight: 0.0
+      contrastive_temperature: 0.10
+      timeline_margin: 0.10
+
+  exp06b_lteg_no_visit_note_contrastive_cv:
+    # Ablation 12.1: drop visit-note contrastive loss only.
+    rationale:
+      enabled: false
+    model:
+      type: "latent_temporal_evidence_carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: true
+      note_mode: "visit"
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      use_persistent_stream: true
+      use_episodic_stream: true
+    training:
+      epochs: 100
+      batch_size: 1
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.0
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 256
+      max_note_tokens: 384
+      visit_note_contrastive_weight: 0.0
+      timeline_contrastive_weight: 0.10
+      smoothness_weight: 0.01
+      sparsity_weight: 0.01
+      decorrelation_weight: 0.01
+      contrastive_temperature: 0.10
+      timeline_margin: 0.10
+
+  exp06c_lteg_no_timeline_contrastive_cv:
+    # Ablation 12.2: drop timeline corruption loss only.
+    rationale:
+      enabled: false
+    model:
+      type: "latent_temporal_evidence_carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: true
+      note_mode: "visit"
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      use_persistent_stream: true
+      use_episodic_stream: true
+    training:
+      epochs: 100
+      batch_size: 1
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.0
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 256
+      max_note_tokens: 384
+      visit_note_contrastive_weight: 0.10
+      timeline_contrastive_weight: 0.0
+      smoothness_weight: 0.01
+      sparsity_weight: 0.01
+      decorrelation_weight: 0.01
+      contrastive_temperature: 0.10
+      timeline_margin: 0.10
+
+  exp06d_lteg_no_persistent_cv:
+    # Architectural ablation: drop persistent stream (Section 18 ablation 4).
+    rationale:
+      enabled: false
+    model:
+      type: "latent_temporal_evidence_carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: true
+      note_mode: "visit"
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      use_persistent_stream: false
+      use_episodic_stream: true
+    training:
+      epochs: 100
+      batch_size: 1
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.0
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 256
+      max_note_tokens: 384
+      visit_note_contrastive_weight: 0.10
+      timeline_contrastive_weight: 0.10
+      smoothness_weight: 0.0
+      sparsity_weight: 0.01
+      decorrelation_weight: 0.0
+      contrastive_temperature: 0.10
+      timeline_margin: 0.10
+
+  exp06e_lteg_no_episodic_cv:
+    # Architectural ablation: drop episodic stream (Section 18 ablation 5).
+    rationale:
+      enabled: false
+    model:
+      type: "latent_temporal_evidence_carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: true
+      note_mode: "visit"
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      use_persistent_stream: true
+      use_episodic_stream: false
+    training:
+      epochs: 100
+      batch_size: 1
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.0
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 256
+      max_note_tokens: 384
+      visit_note_contrastive_weight: 0.10
+      timeline_contrastive_weight: 0.10
+      smoothness_weight: 0.01
+      sparsity_weight: 0.0
+      decorrelation_weight: 0.0
+      contrastive_temperature: 0.10
+      timeline_margin: 0.10
+
+  exp06f_lteg_no_notes_cv:
+    # Modality ablation parallel to exp05b: structured-only LTEG.
+    rationale:
+      enabled: false
+    model:
+      type: "latent_temporal_evidence_carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: false
+      note_mode: "visit"
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      use_persistent_stream: true
+      use_episodic_stream: true
+    training:
+      epochs: 100
+      batch_size: 2
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.0
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 256
+      visit_note_contrastive_weight: 0.0
+      timeline_contrastive_weight: 0.10
+      smoothness_weight: 0.01
+      sparsity_weight: 0.01
+      decorrelation_weight: 0.01
+      contrastive_temperature: 0.10
+      timeline_margin: 0.10
+
+  exp06g_lteg_with_rationale_cv:
+    # With-rationale variant for apples-to-apples comparison vs exp05f
+    # (dual-timescale black-box). Same training budget as exp05f.
+    rationale:
+      enabled: true
+    model:
+      type: "latent_temporal_evidence_carer"
+      num_classes: 2
+      icd_embed_dim: 64
+      hidden_dim: 256
+      dropout: 0.3
+      clinical_longformer: "yikuan8/Clinical-Longformer"
+      freeze_reason_layers: 9
+      use_notes: true
+      note_mode: "visit"
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      use_persistent_stream: true
+      use_episodic_stream: true
+    training:
+      epochs: 100
+      batch_size: 1
+      learning_rate: 0.0001
+      weight_decay: 0.00001
+      early_stopping_patience: 10
+      gamma: 0.1
+      grad_clip: 1.0
+      device: "cuda"
+      num_workers: 0
+      max_reason_tokens: 2048
+      max_note_tokens: 384
+      visit_note_contrastive_weight: 0.10
+      timeline_contrastive_weight: 0.10
+      smoothness_weight: 0.01
+      sparsity_weight: 0.01
+      decorrelation_weight: 0.01
+      contrastive_temperature: 0.10
+      timeline_margin: 0.10
