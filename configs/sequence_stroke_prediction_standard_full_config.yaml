@@ -48,8 +48,11 @@ paths:
   output: "data/stroke_prediction_standard"
 
 cv:
-  strategy: "stratified"
-  n_folds: 5
+  # Use the canonical 70/10/20 split shipped with the dataset (split.json) for
+  # 1-shot evaluation. Switch back to "stratified" if 5-fold CV is desired.
+  strategy: "fixed_split"
+  split_path: "data/stroke_prediction_standard/split.json"
+  n_folds: 1
   random_state: 42
   val_ratio: 0.125
 
@@ -143,3 +146,30 @@ experiments:
       stage2_loss_mode: "combined"
       stage2_cls_weight: 1.0
       stage2_lm_weight: 0.1
+
+  exp04_hitanet:
+    model:
+      type: "hitanet"
+      num_classes: 2
+      hidden_dim: 256
+      time_hidden_dim: 64
+      key_hidden_dim: 64
+      time_attn_dim: 64
+      num_heads: 4
+      num_layers: 1
+      ff_dim: 1024
+      dropout: 0.5
+      time_scale: 365.0
+      time_mode: "feature"
+      time_feature_name: "delta_days"
+      use_static: true
+    training:
+      epochs: 60
+      batch_size: 128
+      learning_rate: 0.0005
+      early_stopping_patience: 8
+      weight_decay: 0.00001
+      grad_clip: 1.0
+    loss:
+      classification_loss: "focal"
+      focal_gamma: 2.0

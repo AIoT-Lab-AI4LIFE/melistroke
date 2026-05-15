@@ -715,11 +715,37 @@ class CARERBenchmarkTrainer:
             T_max=self.epochs,
             eta_min=1e-6,
         )
-        self.criterion = CARERLoss(gamma=float(train_cfg.get("gamma", 0.1))).to(self.device)
+
+        # pos_weight: explicit value > "auto" computed from train labels > none.
+        pos_weight_cfg = train_cfg.get("pos_weight")
+        pos_weight_value: float | None = None
+        if pos_weight_cfg is not None:
+            if isinstance(pos_weight_cfg, str) and pos_weight_cfg.lower() == "auto":
+                labels = np.asarray(train_ds.labels, dtype=np.int64)
+                n_pos = int((labels == 1).sum())
+                n_neg = int((labels == 0).sum())
+                if n_pos > 0:
+                    pos_weight_value = float(n_neg) / float(n_pos)
+            else:
+                try:
+                    pos_weight_value = float(pos_weight_cfg)
+                except (TypeError, ValueError):
+                    pos_weight_value = None
+        if pos_weight_value is not None:
+            self.logger.info(
+                f"BCE pos_weight={pos_weight_value:.4f} (positives weighted up for class imbalance)"
+            )
+        self.criterion = CARERLoss(
+            gamma=float(train_cfg.get("gamma", 0.1)),
+            pos_weight=pos_weight_value,
+        ).to(self.device)
 
         self.best_auc = -1.0
         self.best_state = None
         self.history = []
+        self.start_epoch = 0
+        self.patience_counter = 0
+        self.resume_path = train_cfg.get("resume_path")
 
     def _compute_loss(self, out: dict, batch: dict) -> dict[str, torch.Tensor]:
         loss = self.criterion(out["logits"], batch["targets"], out["z_e"], out["z_r"])
@@ -752,6 +778,100 @@ class CARERBenchmarkTrainer:
             for key, value in batch.items()
         }
 
+    def _resolve_resume_path(self) -> str | None:
+        """Pick a checkpoint to resume from.
+
+        Priority: explicit `resume_path` (if it equals 'auto', auto-detect) >
+        `<model_dir>/carer_fold_<id>_last.pth` > `<model_dir>/carer_fold_<id>_best.pth`.
+        Returns None if no checkpoint should be loaded.
+        """
+        explicit = self.resume_path
+        if explicit and explicit != "auto":
+            return explicit if os.path.exists(explicit) else None
+        if explicit is None:
+            return None
+        # explicit == 'auto' => prefer last.pth, else best.pth
+        last_path = os.path.join(self.model_dir, f"carer_fold_{self.fold_id}_last.pth")
+        best_path = os.path.join(self.model_dir, f"carer_fold_{self.fold_id}_best.pth")
+        if os.path.exists(last_path):
+            return last_path
+        if os.path.exists(best_path):
+            return best_path
+        return None
+
+    def _try_resume(self) -> None:
+        path = self._resolve_resume_path()
+        if not path:
+            return
+        # Checkpoints are saved by this trainer (trusted) and contain numpy
+        # arrays from sklearn metrics (e.g. ConfusionMatrix), so weights_only
+        # restricted unpickling cannot load them. Force the legacy mode.
+        ckpt = torch.load(path, map_location=self.device, weights_only=False)
+        if "model" not in ckpt:
+            self.logger.warning(f"Checkpoint at {path} has no 'model' key — skipping resume.")
+            return
+        # Allow resuming across small model surgery (e.g. new heads added).
+        missing, unexpected = self.model.load_state_dict(ckpt["model"], strict=False)
+        if missing:
+            self.logger.warning(f"Resume: missing keys ({len(missing)}) — first 3: {missing[:3]}")
+        if unexpected:
+            self.logger.warning(f"Resume: unexpected keys ({len(unexpected)}) — first 3: {unexpected[:3]}")
+
+        # Optimizer / scheduler may not be present in older "best.pth" snapshots.
+        if "optimizer" in ckpt:
+            try:
+                self.optimizer.load_state_dict(ckpt["optimizer"])
+                self.logger.info("Resume: optimizer state restored.")
+            except Exception as exc:
+                self.logger.warning(f"Resume: failed to load optimizer state ({exc}); continuing fresh.")
+        if "scheduler" in ckpt:
+            try:
+                self.scheduler.load_state_dict(ckpt["scheduler"])
+                self.logger.info("Resume: scheduler state restored.")
+            except Exception as exc:
+                self.logger.warning(f"Resume: failed to load scheduler state ({exc}); continuing fresh.")
+
+        last_epoch = int(ckpt.get("epoch", -1))
+        self.start_epoch = last_epoch + 1
+        # Track best AUC + best snapshot so resume runs do not overwrite a
+        # better checkpoint with worse later epochs.
+        ckpt_metrics = ckpt.get("metrics") or {}
+        self.best_auc = float(
+            ckpt.get("best_auc", ckpt_metrics.get("AUC", -1.0))
+        )
+        self.best_state = ckpt.get("best_state") or {
+            "epoch": last_epoch,
+            "model": ckpt["model"],
+            "metrics": ckpt_metrics,
+        }
+        self.history = list(ckpt.get("history") or [])
+        self.patience_counter = int(ckpt.get("patience_counter", 0))
+        self.logger.info(
+            f"Resumed from {path} | next_epoch={self.start_epoch} | "
+            f"best_auc={self.best_auc:.4f} | history_len={len(self.history)}"
+        )
+
+    def _save_last_checkpoint(self, epoch: int, val_metrics: dict, patience_counter: int) -> None:
+        """Persist a 'last' checkpoint after every epoch so we can resume cleanly."""
+        last_path = os.path.join(self.model_dir, f"carer_fold_{self.fold_id}_last.pth")
+        try:
+            torch.save(
+                {
+                    "epoch": epoch,
+                    "model": self.model.state_dict(),
+                    "optimizer": self.optimizer.state_dict(),
+                    "scheduler": self.scheduler.state_dict(),
+                    "best_auc": self.best_auc,
+                    "best_state": self.best_state,
+                    "history": self.history,
+                    "patience_counter": patience_counter,
+                    "metrics": val_metrics,
+                },
+                last_path,
+            )
+        except Exception as exc:  # disk full / permission etc.
+            self.logger.warning(f"Failed to save last checkpoint at {last_path}: {exc}")
+
     def train(self):
         train_loader = self._get_loader(self.train_ds, shuffle=True)
         val_loader = self._get_loader(self.val_ds, shuffle=False)
@@ -760,15 +880,16 @@ class CARERBenchmarkTrainer:
             f"Fold {self.fold_id} | device={self.device} | train={len(self.train_ds)} | val={len(self.val_ds)}"
         )
 
-        patience_counter = 0
-        for epoch in range(self.epochs):
+        self._try_resume()
+        patience_counter = self.patience_counter
+        for epoch in range(self.start_epoch, self.epochs):
             self.model.train()
             total = cls = align = aux = 0.0
             num_batches = 0
 
             for batch in train_loader:
                 batch = self._move_batch(batch)
-                if epoch == 0 and num_batches == 0:
+                if epoch == self.start_epoch and num_batches == 0:
                     msg = [
                         f"First batch shapes | icd_seq={tuple(batch['icd_seq'].shape)}",
                         f"lab_seq={tuple(batch['lab_seq'].shape)}",
@@ -829,11 +950,16 @@ class CARERBenchmarkTrainer:
                 patience_counter = 0
             else:
                 patience_counter += 1
-                if patience_counter >= self.patience:
-                    self.logger.info(
-                        f"Early stopping at epoch {epoch + 1} (patience={self.patience})"
-                    )
-                    break
+
+            # Always save a 'last' checkpoint so a crash or preemption can be
+            # resumed without losing optimizer/scheduler state.
+            self._save_last_checkpoint(epoch, val_metrics, patience_counter)
+
+            if patience_counter >= self.patience:
+                self.logger.info(
+                    f"Early stopping at epoch {epoch + 1} (patience={self.patience})"
+                )
+                break
 
             self.scheduler.step()
 
@@ -1003,8 +1129,12 @@ def build_carer_model(config: dict, num_icd_codes: int, num_lab_items: int, demo
             time_attn_dim=int(model_cfg.get("time_attn_dim", common_kwargs["embed_dim"])),
             transformer_heads=int(model_cfg.get("transformer_heads", 4)),
             transformer_layers=int(model_cfg.get("transformer_layers", 1)),
+            use_rationale=bool(config.get("rationale", {}).get("enabled", True)),
         )
-    return CARERModel(**common_kwargs)
+    return CARERModel(
+        **common_kwargs,
+        use_rationale=bool(config.get("rationale", {}).get("enabled", True)),
+    )
 
 
 def _build_demo_vector(visit: dict) -> np.ndarray:

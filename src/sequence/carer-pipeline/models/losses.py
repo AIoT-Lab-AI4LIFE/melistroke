@@ -23,11 +23,16 @@ class CrossViewAlignmentLoss(nn.Module):
 
 
 class CARERLoss(nn.Module):
-    def __init__(self, gamma: float = 0.1):
+    def __init__(self, gamma: float = 0.1, pos_weight: float | None = None):
         super().__init__()
         self.gamma = gamma
         self.align = CrossViewAlignmentLoss()
-        self.cls = nn.BCEWithLogitsLoss()
+        if pos_weight is not None and float(pos_weight) > 0:
+            self.cls = nn.BCEWithLogitsLoss(
+                pos_weight=torch.tensor(float(pos_weight), dtype=torch.float32)
+            )
+        else:
+            self.cls = nn.BCEWithLogitsLoss()
 
     def forward(self, logits, targets, z_e, z_r):
         l_cls = self.cls(logits, targets.float())

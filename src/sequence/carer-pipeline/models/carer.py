@@ -91,12 +91,14 @@ class CARERModel(nn.Module):
                  longformer_name: str = "yikuan8/Clinical-Longformer",
                  use_notes: bool = False, max_visits: int = 50,
                  freeze_reason_layers: int = 9,
+                 use_rationale: bool = True,
                  pretrained_kwargs: dict | None = None):
         super().__init__()
         from transformers import AutoModel
         pretrained_kwargs = pretrained_kwargs or {}
 
         self.use_notes = use_notes
+        self.use_rationale = bool(use_rationale)
         self.embed_dim = embed_dim  # all structured encoders output this dim
 
         # --- Multimodal encoders (all output embed_dim=64 per paper) ---
@@ -124,49 +126,55 @@ class CARERModel(nn.Module):
         self.struct_proj = nn.Linear(embed_dim, hidden_dim)
 
         # --- Reasoning encoder (ClinicalLongformer, fine-tuned) ---
-        self.reason_model = AutoModel.from_pretrained(longformer_name, **pretrained_kwargs)
-        self.reason_hidden = self.reason_model.config.hidden_size   # 768
+        if self.use_rationale:
+            self.reason_model = AutoModel.from_pretrained(longformer_name, **pretrained_kwargs)
+            self.reason_hidden = self.reason_model.config.hidden_size   # 768
 
-        # Paper Appendix F: "freeze the 9 first encoder layers during training"
-        if freeze_reason_layers > 0:
-            # Freeze embeddings
-            for p in self.reason_model.embeddings.parameters():
-                p.requires_grad = False
-            # Freeze first N encoder layers
-            for i in range(min(freeze_reason_layers,
-                               len(self.reason_model.encoder.layer))):
-                for p in self.reason_model.encoder.layer[i].parameters():
+            # Paper Appendix F: "freeze the 9 first encoder layers during training"
+            if freeze_reason_layers > 0:
+                for p in self.reason_model.embeddings.parameters():
                     p.requires_grad = False
+                for i in range(min(freeze_reason_layers,
+                                   len(self.reason_model.encoder.layer))):
+                    for p in self.reason_model.encoder.layer[i].parameters():
+                        p.requires_grad = False
 
-        self.reason_cls_proj = nn.Linear(self.reason_hidden, hidden_dim)
+            self.reason_cls_proj = nn.Linear(self.reason_hidden, hidden_dim)
+            self.attn_pool = _AttentionPooling(hidden_dim, self.reason_hidden, hidden_dim)
+            self.fusion = nn.Sequential(
+                nn.Linear(hidden_dim * 2, hidden_dim), nn.ReLU(), nn.Dropout(dropout),
+                nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+            )
+        else:
+            # No-rationale mode: skip Longformer entirely.
+            self.reason_model = None
+            self.reason_hidden = hidden_dim
+            self.reason_cls_proj = None
+            self.attn_pool = None
+            self.fusion = nn.Sequential(
+                nn.Linear(hidden_dim, hidden_dim), nn.ReLU(), nn.Dropout(dropout),
+                nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+            )
 
-        # --- Attention pooling: zE queries reasoning tokens ---
-        self.attn_pool = _AttentionPooling(hidden_dim, self.reason_hidden, hidden_dim)
-
-        # --- Fusion + classifier ---
-        self.fusion = nn.Sequential(
-            nn.Linear(hidden_dim * 2, hidden_dim), nn.ReLU(), nn.Dropout(dropout),
-            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
-        )
         self.classifier = nn.Linear(hidden_dim, num_classes)
 
     def forward(self, batch: dict, return_explanations: bool = False) -> dict:
         # 1. Structured modalities (paper: zS = zI + zV + zD, elementwise sum)
-        #    ICD encoder uses reverse time intervals (HiTANet, paper Appendix A)
-        #    Lab encoder uses forward elapsed time (T-LSTM, paper Appendix A)
         z_i = self.icd_enc(batch["icd_seq"], batch["time_intervals"], batch["visit_mask"])
         z_v = self.lab_enc(batch["lab_seq"], batch["elapsed_time"], batch["visit_mask"],
                            batch.get("lab_mask"))
         z_d = self.demo_enc(batch["demo"])
 
-        z_s = z_i + z_v + z_d  # (B, embed_dim=64), elementwise sum per paper
+        z_s = z_i + z_v + z_d  # (B, embed_dim=64)
 
-        # 2. Notes fusion (paper Appendix A: zE = zS + MLP(zfN))
+        # 2. Notes fusion
+        note_attn = None
         if self.use_notes and "note_ids" in batch:
-            note_out = self.note_enc.model(
-                input_ids=batch["note_ids"],
-                attention_mask=batch["note_mask"],
-            )
+            with torch.no_grad():
+                note_out = self.note_enc.model(
+                    input_ids=batch["note_ids"],
+                    attention_mask=batch["note_mask"],
+                )
             if return_explanations:
                 z_fn, note_attn = self.note_attn_pool(
                     z_s,
@@ -178,36 +186,37 @@ class CARERModel(nn.Module):
                 z_fn = self.note_attn_pool(z_s, note_out.last_hidden_state, batch["note_mask"])
             z_s = z_s + self.note_proj(z_fn)
 
-        # Project to hidden_dim for alignment
-        z_e = self.struct_proj(z_s)  # (B, hidden_dim=256)
+        z_e = self.struct_proj(z_s)  # (B, hidden_dim)
 
-        # 3. Reasoning encoder
-        r_out = self.reason_model(
-            input_ids=batch["reason_ids"],
-            attention_mask=batch["reason_mask"],
-        )
-        r_hidden = r_out.last_hidden_state          # (B, S, 768)
-        z_r_cls = self.reason_cls_proj(r_hidden[:, 0])  # (B, hidden_dim)
-
-        # 4. Attention-pooled reasoning fusion
-        if return_explanations:
-            z_fr, reason_attn = self.attn_pool(
-                z_e,
-                r_hidden,
-                batch["reason_mask"],
-                return_weights=True,
+        # 3 & 4. Reasoning + fusion (rationale branch)
+        reason_attn = None
+        if self.use_rationale and self.reason_model is not None:
+            r_out = self.reason_model(
+                input_ids=batch["reason_ids"],
+                attention_mask=batch["reason_mask"],
             )
+            r_hidden = r_out.last_hidden_state
+            z_r_cls = self.reason_cls_proj(r_hidden[:, 0])
+            if return_explanations:
+                z_fr, reason_attn = self.attn_pool(
+                    z_e, r_hidden, batch["reason_mask"], return_weights=True,
+                )
+            else:
+                z_fr = self.attn_pool(z_e, r_hidden, batch["reason_mask"])
+            z = self.fusion(torch.cat([z_e, z_fr], dim=-1))
         else:
-            z_fr = self.attn_pool(z_e, r_hidden, batch["reason_mask"])
+            # When rationale is disabled: z_r mirrors z_e so the alignment loss
+            # collapses (caller is expected to set gamma=0 in this case).
+            z_r_cls = z_e
+            z = self.fusion(z_e)
 
-        # 5. Final fusion & classifier
-        z = self.fusion(torch.cat([z_e, z_fr], dim=-1))
         logits = self.classifier(z)
 
         out = {"logits": logits, "z_e": z_e, "z_r": z_r_cls}
         if return_explanations:
-            out["reason_attention"] = reason_attn
-            if self.use_notes and "note_ids" in batch:
+            if reason_attn is not None:
+                out["reason_attention"] = reason_attn
+            if self.use_notes and note_attn is not None:
                 out["note_attention"] = note_attn
         return out
 
@@ -238,6 +247,7 @@ class TimeAwareGroundedCARERModel(nn.Module):
         time_attn_dim: int = 64,
         transformer_heads: int = 4,
         transformer_layers: int = 1,
+        use_rationale: bool = True,
         pretrained_kwargs: dict | None = None,
     ):
         super().__init__()
@@ -245,6 +255,7 @@ class TimeAwareGroundedCARERModel(nn.Module):
         pretrained_kwargs = pretrained_kwargs or {}
 
         self.use_notes = use_notes
+        self.use_rationale = bool(use_rationale)
         self.embed_dim = embed_dim
         self.hidden_dim = hidden_dim
 
@@ -277,25 +288,33 @@ class TimeAwareGroundedCARERModel(nn.Module):
 
         self.visit_struct_proj = nn.Linear(embed_dim, hidden_dim)
 
-        self.reason_model = AutoModel.from_pretrained(longformer_name, **pretrained_kwargs)
-        self.reason_hidden = self.reason_model.config.hidden_size
+        if self.use_rationale:
+            self.reason_model = AutoModel.from_pretrained(longformer_name, **pretrained_kwargs)
+            self.reason_hidden = self.reason_model.config.hidden_size
 
-        if freeze_reason_layers > 0:
-            for p in self.reason_model.embeddings.parameters():
-                p.requires_grad = False
-            for i in range(min(freeze_reason_layers, len(self.reason_model.encoder.layer))):
-                for p in self.reason_model.encoder.layer[i].parameters():
+            if freeze_reason_layers > 0:
+                for p in self.reason_model.embeddings.parameters():
                     p.requires_grad = False
+                for i in range(min(freeze_reason_layers, len(self.reason_model.encoder.layer))):
+                    for p in self.reason_model.encoder.layer[i].parameters():
+                        p.requires_grad = False
 
-        self.reason_cls_proj = nn.Linear(self.reason_hidden, hidden_dim)
-        self.visit_reason_attn = _AttentionPooling(hidden_dim, self.reason_hidden, hidden_dim)
-        self.visit_reason_fusion = nn.Sequential(
-            nn.Linear(hidden_dim * 2, hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-        )
+            self.reason_cls_proj = nn.Linear(self.reason_hidden, hidden_dim)
+            self.visit_reason_attn = _AttentionPooling(hidden_dim, self.reason_hidden, hidden_dim)
+            self.visit_reason_fusion = nn.Sequential(
+                nn.Linear(hidden_dim * 2, hidden_dim),
+                nn.ReLU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim, hidden_dim),
+                nn.ReLU(),
+            )
+        else:
+            self.reason_model = None
+            self.reason_hidden = hidden_dim
+            self.reason_cls_proj = None
+            self.visit_reason_attn = None
+            self.visit_reason_fusion = None
+
         self.patient_head = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU(),
@@ -316,7 +335,10 @@ class TimeAwareGroundedCARERModel(nn.Module):
             dtype=self.note_enc.model.embeddings.word_embeddings.weight.dtype,
         )
         if valid.any():
-            out = self.note_enc.model(input_ids=flat_ids[valid], attention_mask=flat_mask[valid])
+            with torch.no_grad():
+                out = self.note_enc.model(
+                    input_ids=flat_ids[valid], attention_mask=flat_mask[valid]
+                )
             note_hidden[valid] = out.last_hidden_state
         return note_hidden.reshape(bsz, num_visits, seq_len, -1)
 
@@ -347,29 +369,38 @@ class TimeAwareGroundedCARERModel(nn.Module):
 
         visit_struct = self.visit_struct_proj(visit_states)  # (B,T,H)
 
-        r_out = self.reason_model(
-            input_ids=batch["reason_ids"],
-            attention_mask=batch["reason_mask"],
-        )
-        r_hidden = r_out.last_hidden_state
-        z_r_cls = self.reason_cls_proj(r_hidden[:, 0])
-
-        if return_explanations:
-            reason_ctx, reason_attn = self.visit_reason_attn(
-                visit_struct,
-                r_hidden,
-                batch["reason_mask"],
-                return_weights=True,
+        reason_attn = None
+        if self.use_rationale and self.reason_model is not None:
+            r_out = self.reason_model(
+                input_ids=batch["reason_ids"],
+                attention_mask=batch["reason_mask"],
             )
+            r_hidden = r_out.last_hidden_state
+            z_r_cls = self.reason_cls_proj(r_hidden[:, 0])
+
+            if return_explanations:
+                reason_ctx, reason_attn = self.visit_reason_attn(
+                    visit_struct,
+                    r_hidden,
+                    batch["reason_mask"],
+                    return_weights=True,
+                )
+            else:
+                reason_ctx = self.visit_reason_attn(visit_struct, r_hidden, batch["reason_mask"])
+            visit_fused = self.visit_reason_fusion(torch.cat([visit_struct, reason_ctx], dim=-1))
         else:
-            reason_ctx = self.visit_reason_attn(visit_struct, r_hidden, batch["reason_mask"])
-        visit_fused = self.visit_reason_fusion(torch.cat([visit_struct, reason_ctx], dim=-1))
+            visit_fused = visit_struct
+            z_r_cls = None  # filled below from z_e
 
         visit_weights = struct_out["fused_attention"].unsqueeze(-1) * batch["visit_mask"].unsqueeze(-1).float()
         z_e = torch.sum(visit_fused * visit_weights, dim=1)
 
         patient_hidden = self.patient_head(z_e)
         logits = self.classifier(patient_hidden)
+
+        if z_r_cls is None:
+            z_r_cls = z_e
+
         out = {
             "logits": logits,
             "z_e": z_e,
@@ -383,7 +414,8 @@ class TimeAwareGroundedCARERModel(nn.Module):
             out["visit_states"] = visit_states
             out["visit_struct"] = visit_struct
             out["visit_fused"] = visit_fused
-            out["reason_attention"] = reason_attn
+            if reason_attn is not None:
+                out["reason_attention"] = reason_attn
             if self.use_notes and "note_ids" in batch:
                 out["note_attention"] = note_attn
         return out

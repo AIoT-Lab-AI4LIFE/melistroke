@@ -283,7 +283,10 @@ class ChronoConceptCARERModel(nn.Module):
             dtype=self.note_enc.model.embeddings.word_embeddings.weight.dtype,
         )
         if valid.any():
-            out = self.note_enc.model(input_ids=flat_ids[valid], attention_mask=flat_mask[valid])
+            with torch.no_grad():
+                out = self.note_enc.model(
+                    input_ids=flat_ids[valid], attention_mask=flat_mask[valid]
+                )
             note_hidden[valid] = out.last_hidden_state
         return note_hidden.reshape(bsz, num_visits, seq_len, -1)
 

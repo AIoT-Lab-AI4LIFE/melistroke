@@ -78,6 +78,7 @@ def main(
     experiment=None,
     start_fold: int = 1,
     end_fold: int | None = None,
+    resume: str | None = None,
 ):
     with open(config_path, "r") as f:
         config = yaml.safe_load(f)
@@ -91,6 +92,10 @@ def main(
     exp_cfg = config["experiments"][exp_name]
     config["model"] = exp_cfg["model"]
     config["training"] = exp_cfg["training"]
+    if resume is not None:
+        # CLI flag wins over any config-level resume_path; "auto" => let the
+        # trainer pick last.pth or best.pth in the model_dir.
+        config["training"]["resume_path"] = resume
     config["rationale"] = {
         **config.get("rationale", {}),
         **exp_cfg.get("rationale", {}),
@@ -175,6 +180,7 @@ def main(
         val_ratio=val_ratio,
         random_state=random_state,
         strategy=str(config["cv"].get("strategy", "grouped")),
+        split_path=config["cv"].get("split_path"),
     ):
         if fold.fold_id < start_fold or fold.fold_id > end_fold:
             logger.info(
@@ -315,10 +321,22 @@ if __name__ == "__main__":
     parser.add_argument("--experiment", type=str, default=None)
     parser.add_argument("--start-fold", type=int, default=1)
     parser.add_argument("--end-fold", type=int, default=None)
+    parser.add_argument(
+        "--resume",
+        nargs="?",
+        const="auto",
+        default=None,
+        help=(
+            "Resume training from a checkpoint. Bare --resume (no value) auto-detects "
+            "<model_dir>/carer_fold_<id>_last.pth, falling back to ..._best.pth. "
+            "Pass an explicit .pth path to load that file."
+        ),
+    )
     args = parser.parse_args()
     main(
         args.config,
         experiment=args.experiment,
         start_fold=args.start_fold,
         end_fold=args.end_fold,
+        resume=args.resume,
     )

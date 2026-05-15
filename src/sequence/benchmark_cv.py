@@ -32,11 +32,50 @@ def iter_grouped_cv_splits(
     val_ratio: float,
     random_state: int,
     strategy: str = "grouped",
+    split_path: str | None = None,
 ):
     y = np.asarray(y)
     groups = np.asarray(groups)
     x_dummy = np.zeros((len(y), 1), dtype=np.float32)
     strategy = str(strategy).lower().strip()
+
+    if strategy in {"fixed_split", "fixed", "predefined"}:
+        if not split_path:
+            raise ValueError(
+                "strategy='fixed_split' requires cv.split_path pointing at a JSON file "
+                "with {'train': [...], 'val': [...], 'test': [...]} of patient ids."
+            )
+        with open(split_path) as f:
+            splits = json.load(f)
+        for key in ("train", "val", "test"):
+            if key not in splits:
+                raise ValueError(f"split file {split_path} missing required key '{key}'.")
+
+        idx_lookup: dict[int, int] = {}
+        for idx, patient_id in enumerate(groups.tolist()):
+            idx_lookup[int(patient_id)] = idx
+
+        def _resolve(name: str) -> np.ndarray:
+            ids = [int(p) for p in splits[name]]
+            mapped = [idx_lookup[p] for p in ids if p in idx_lookup]
+            return np.asarray(mapped, dtype=np.int64)
+
+        train_idx = _resolve("train")
+        val_idx = _resolve("val")
+        test_idx = _resolve("test")
+        if len(train_idx) == 0 or len(val_idx) == 0 or len(test_idx) == 0:
+            raise ValueError(
+                f"fixed_split produced empty partition: "
+                f"train={len(train_idx)} val={len(val_idx)} test={len(test_idx)} "
+                f"(check that patient_ids in {split_path} match groups in the loaded benchmark)."
+            )
+        yield BenchmarkFold(
+            fold_id=1,
+            train_idx=train_idx,
+            val_idx=val_idx,
+            test_idx=test_idx,
+        )
+        return
 
     if strategy == "grouped":
         outer = GroupKFold(n_splits=int(n_folds))
