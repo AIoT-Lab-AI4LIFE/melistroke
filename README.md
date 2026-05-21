@@ -365,57 +365,164 @@ Runbook chi tiết:
 
 Script này dùng cho các checkpoint CARER đã train xong, không train lại model.
 
-Hiện tại hỗ trợ tốt nhất cho:
-1. `exp03_carer_rationale_rawtext_cv`
-2. `exp04_timeaware_grounded_carer_hitanet_cv`
+Với full cohort hiện tại, dùng config:
 
-Chạy toàn bộ fold và tổng hợp cohort-level:
+- `configs/sequence_stroke_prediction_standard_carer_full_config.yaml`
+
+Các experiment chính:
+
+1. `exp02_carer_no_rationale`
+2. `exp04_timeaware_grounded_no_rationale`
+3. `exp05a_chrono_concept_no_rationale`
+4. `exp06_lteg`
+
+Các model CARER + notes thường có score rất thấp nên không nên mặc định dùng
+threshold `0.5` để định nghĩa TP/FP/FN/TN. Khi phân tích XAI, nên chọn
+operating threshold bằng `--threshold-strategy fpr --target-fpr 0.10` hoặc
+`--threshold-strategy top_pct --top-risk-fraction 0.05`.
+
+Nếu đang ở conda env `(mimiciv)`, chạy trực tiếp bằng `python`.
+
+Chạy toàn bộ test fold, chia thành đủ 4 bucket `tp/fp/fn/tn`:
 
 ```bash
 python run_carer_xai.py \
-  --config configs/sequence_stroke_prediction_standard_carer_balanced_config.yaml \
-  --experiment exp03_carer_rationale_rawtext_cv \
-  --fold all \
-  --selection all \
-  --max-samples 0
-
-python run_carer_xai.py \
-  --config configs/sequence_stroke_prediction_standard_carer_balanced_config.yaml \
-  --experiment exp04_timeaware_grounded_carer_hitanet_cv \
-  --fold all \
-  --selection all \
-  --max-samples 0
+  --config configs/sequence_stroke_prediction_standard_carer_full_config.yaml \
+  --experiment exp06_lteg \
+  --fold 1 \
+  --selection-suite buckets \
+  --max-samples 0 \
+  --threshold-strategy fpr \
+  --target-fpr 0.10 \
+  --disable-visit-ablation
 ```
 
-Chạy 1 fold hoặc 1 ca cụ thể:
+`--max-samples 0` nghĩa là lấy toàn bộ sample thuộc selection đó. Với
+`--selection-suite buckets`, script chạy `tp`, `fp`, `fn`, `tn`, nên phủ toàn bộ
+test set trong fold và tự tách output vào subfolder:
+
+- `xai/fold_1/tp_fpr10/`
+- `xai/fold_1/fp_fpr10/`
+- `xai/fold_1/fn_fpr10/`
+- `xai/fold_1/tn_fpr10/`
+
+Chạy bộ view quan trọng hơn cho phân tích lỗi/risk ranking:
 
 ```bash
 python run_carer_xai.py \
-  --experiment exp04_timeaware_grounded_carer_hitanet_cv \
+  --config configs/sequence_stroke_prediction_standard_carer_full_config.yaml \
+  --experiment exp06_lteg \
   --fold 1 \
-  --selection tp \
-  --max-samples 20
+  --selection-suite important \
+  --max-samples 200 \
+  --threshold-strategy fpr \
+  --target-fpr 0.10
+```
+
+`important` = `top_risk`, `fn`, `fp`, `borderline`. Không nên dùng
+`--max-samples 0` với suite này vì `top_risk` và `borderline` có thể quét gần
+toàn bộ test set và bị trùng nhiều với các bucket khác.
+
+Chạy toàn bộ bucket cho cả 4 experiment:
+
+```bash
+python run_carer_xai.py \
+  --config configs/sequence_stroke_prediction_standard_carer_full_config.yaml \
+  --experiment exp02_carer_no_rationale \
+  --fold 1 \
+  --selection-suite buckets \
+  --max-samples 0 \
+  --threshold-strategy fpr \
+  --target-fpr 0.10 \
+  --disable-visit-ablation
 
 python run_carer_xai.py \
-  --experiment exp04_timeaware_grounded_carer_hitanet_cv \
+  --config configs/sequence_stroke_prediction_standard_carer_full_config.yaml \
+  --experiment exp04_timeaware_grounded_no_rationale \
   --fold 1 \
-  --sample-idx 0
+  --selection-suite buckets \
+  --max-samples 0 \
+  --threshold-strategy fpr \
+  --target-fpr 0.10 \
+  --disable-visit-ablation
+
+python run_carer_xai.py \
+  --config configs/sequence_stroke_prediction_standard_carer_full_config.yaml \
+  --experiment exp05a_chrono_concept_no_rationale \
+  --fold 1 \
+  --selection-suite buckets \
+  --max-samples 0 \
+  --threshold-strategy fpr \
+  --target-fpr 0.10 \
+  --disable-visit-ablation
+
+python run_carer_xai.py \
+  --config configs/sequence_stroke_prediction_standard_carer_full_config.yaml \
+  --experiment exp06_lteg \
+  --fold 1 \
+  --selection-suite buckets \
+  --max-samples 0 \
+  --threshold-strategy fpr \
+  --target-fpr 0.10 \
+  --disable-visit-ablation
+```
+
+Chạy sâu visit ablation cho một nhóm lỗi cụ thể:
+
+```bash
+python run_carer_xai.py \
+  --config configs/sequence_stroke_prediction_standard_carer_full_config.yaml \
+  --experiment exp06_lteg \
+  --fold 1 \
+  --selection fn \
+  --max-samples 100 \
+  --threshold-strategy fpr \
+  --target-fpr 0.10
+```
+
+Visit ablation sẽ lần lượt xóa từng visit trong chuỗi lịch sử và đo mức thay đổi
+`pred_prob_stroke`. Nó giúp biết visit nào thật sự làm output đổi, nhưng rất
+chậm nếu chạy toàn bộ test set, đặc biệt với model dùng ClinicalLongformer notes.
+Vì vậy full sweep nên dùng `--disable-visit-ablation`, sau đó bật visit ablation
+cho các nhóm nhỏ như `fn`, `fp`, `top_risk`, `borderline`.
+
+Chạy 1 ca cụ thể:
+
+```bash
+python run_carer_xai.py \
+  --config configs/sequence_stroke_prediction_standard_carer_full_config.yaml \
+  --experiment exp06_lteg \
+  --fold 1 \
+  --sample-idx 125 \
+  --threshold-strategy fpr \
+  --target-fpr 0.10
+
+python run_carer_xai.py \
+  --config configs/sequence_stroke_prediction_standard_carer_full_config.yaml \
+  --experiment exp06_lteg \
+  --fold 1 \
+  --patient-id 10013310 \
+  --threshold-strategy fpr \
+  --target-fpr 0.10
 ```
 
 Output:
-- `results/sequence_stroke_prediction_standard_carer_balanced/<experiment>/xai/fold_<k>/`
-- `results/sequence_stroke_prediction_standard_carer_balanced/<experiment>/xai/all_folds/`
+
+- Single selection: `results/sequence_stroke_prediction_standard_carer_full/<experiment>/xai/fold_<k>/`
+- Suite mode: `results/sequence_stroke_prediction_standard_carer_full/<experiment>/xai/fold_<k>/<selection>_<threshold_tag>/`
+- Fold aggregate: `results/sequence_stroke_prediction_standard_carer_full/<experiment>/xai/all_folds/`
 
 Các file chính:
+
+- `threshold_summary.csv`
+- `selected_cases.csv`
+- `explained_cases.csv`
 - `summary.json`
 - `local_explanations.jsonl`
 - `modality_summary.csv`
 - `structured_group_summary.csv`
 - `visit_summary.csv`
 - `fold_summary.csv` (chỉ có ở `all_folds`)
-
-Runbook chi tiết:
-- `docs/carer_xai_module.md`
 
 ### 4.10 ChronoConcept-CARER
 

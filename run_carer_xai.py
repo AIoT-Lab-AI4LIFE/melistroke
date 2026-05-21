@@ -5,6 +5,46 @@ import argparse
 from src.sequence.carer_xai import run_carer_xai
 
 
+VALID_SELECTIONS = {
+    "all",
+    "tp",
+    "fp",
+    "fn",
+    "tn",
+    "top_risk",
+    "borderline",
+    "errors",
+    "high_conf_errors",
+}
+
+SELECTION_SUITES = {
+    "important": ["top_risk", "fn", "fp", "borderline"],
+    "buckets": ["tp", "fp", "fn", "tn"],
+    "comprehensive": ["top_risk", "tp", "fp", "fn", "borderline"],
+}
+
+
+def _parse_suite_selections(value: str | None) -> list[str] | None:
+    if value is None:
+        return None
+    selections = [part.strip().lower() for part in value.split(",") if part.strip()]
+    return selections or None
+
+
+def _threshold_tag(strategy: str, decision_threshold: float | None, target_fpr: float, top_risk_fraction: float) -> str:
+    strategy = str(strategy).lower().strip()
+    if strategy == "fpr":
+        return f"fpr{int(round(float(target_fpr) * 100))}"
+    if strategy == "top_pct":
+        return f"top{int(round(float(top_risk_fraction) * 100))}pct"
+    threshold = 0.5 if decision_threshold is None else float(decision_threshold)
+    return "thr" + str(threshold).replace(".", "p")
+
+
+def _default_output_tag(selection: str, args: argparse.Namespace) -> str:
+    return f"{selection}_{_threshold_tag(args.threshold_strategy, args.decision_threshold, args.target_fpr, args.top_risk_fraction)}"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Run XAI analysis for trained CARER-based stroke experiments."
@@ -27,8 +67,42 @@ def main() -> None:
     parser.add_argument(
         "--selection",
         default="all",
-        choices=["all", "tp", "fp", "fn", "tn"],
-        help="Which prediction subset to analyze.",
+        choices=[
+            "all",
+            "tp",
+            "fp",
+            "fn",
+            "tn",
+            "top_risk",
+            "borderline",
+            "errors",
+            "high_conf_errors",
+        ],
+        help=(
+            "Which prediction subset to analyze. TP/FP/FN/TN are computed with "
+            "the XAI decision threshold, not necessarily 0.5."
+        ),
+    )
+    parser.add_argument(
+        "--selection-suite",
+        default="none",
+        choices=["none", "important", "buckets", "comprehensive"],
+        help=(
+            "Run several useful selections in one command. important=top_risk,fn,fp,borderline; "
+            "buckets=tp,fp,fn,tn; comprehensive=top_risk,tp,fp,fn,borderline."
+        ),
+    )
+    parser.add_argument(
+        "--suite-selections",
+        type=str,
+        default=None,
+        help="Comma-separated custom suite, e.g. top_risk,fn,fp,borderline.",
+    )
+    parser.add_argument(
+        "--output-tag",
+        type=str,
+        default=None,
+        help="Optional output subfolder under xai/fold_<k>. Suite mode auto-tags each selection.",
     )
     parser.add_argument(
         "--max-samples",
@@ -53,6 +127,34 @@ def main() -> None:
         help="Allow Hugging Face from_pretrained calls to reach the network instead of forcing local cache.",
     )
     parser.add_argument(
+        "--threshold-strategy",
+        default="fixed",
+        choices=["fixed", "fpr", "top_pct"],
+        help=(
+            "How to define the XAI decision threshold for TP/FP/FN/TN. "
+            "Use fixed for --decision-threshold, fpr for --target-fpr, "
+            "or top_pct for --top-risk-fraction."
+        ),
+    )
+    parser.add_argument(
+        "--decision-threshold",
+        type=float,
+        default=None,
+        help="Fixed decision threshold. Defaults to 0.5 when --threshold-strategy fixed.",
+    )
+    parser.add_argument(
+        "--target-fpr",
+        type=float,
+        default=0.10,
+        help="Target false-positive rate when --threshold-strategy fpr.",
+    )
+    parser.add_argument(
+        "--top-risk-fraction",
+        type=float,
+        default=0.05,
+        help="Top-risk fraction when --threshold-strategy top_pct, e.g. 0.05 for top 5%%.",
+    )
+    parser.add_argument(
         "--sample-idx",
         type=int,
         help="Analyze a specific dataset idx from the fold instead of using selection buckets.",
@@ -64,18 +166,41 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    run_carer_xai(
-        config_path=args.config,
-        experiment=args.experiment,
-        fold_id=args.fold,
-        selection=args.selection,
-        max_samples=args.max_samples,
-        enable_visit_ablation=not args.disable_visit_ablation,
-        top_k_tokens=args.top_k_tokens,
-        prefer_local_hf_cache=not args.allow_hf_network,
-        sample_idx=args.sample_idx,
-        patient_id=args.patient_id,
-    )
+    custom_suite = _parse_suite_selections(args.suite_selections)
+    if custom_suite is not None:
+        selections = custom_suite
+    elif args.selection_suite != "none":
+        selections = SELECTION_SUITES[args.selection_suite]
+    else:
+        selections = [args.selection]
+
+    invalid = sorted(set(selections).difference(VALID_SELECTIONS))
+    if invalid:
+        parser.error(f"Unsupported suite selection(s): {', '.join(invalid)}")
+
+    for selection in selections:
+        output_tag = args.output_tag
+        if len(selections) > 1:
+            default_tag = _default_output_tag(selection, args)
+            output_tag = default_tag if output_tag is None else f"{output_tag}_{default_tag}"
+
+        run_carer_xai(
+            config_path=args.config,
+            experiment=args.experiment,
+            fold_id=args.fold,
+            selection=selection,
+            max_samples=args.max_samples,
+            enable_visit_ablation=not args.disable_visit_ablation,
+            top_k_tokens=args.top_k_tokens,
+            prefer_local_hf_cache=not args.allow_hf_network,
+            threshold_strategy=args.threshold_strategy,
+            decision_threshold=args.decision_threshold,
+            target_fpr=args.target_fpr,
+            top_risk_fraction=args.top_risk_fraction,
+            output_tag=output_tag,
+            sample_idx=args.sample_idx,
+            patient_id=args.patient_id,
+        )
 
 
 if __name__ == "__main__":
