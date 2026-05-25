@@ -30,6 +30,7 @@ logs/
 *.err
 *.tmp
 logs_*/
+cache/
 
 # =====================
 # Data & experiments
@@ -50,7 +51,6 @@ processed_data/
 # Model checkpoints
 # =====================
 checkpoints/
-models/
 *.pt
 *.pth
 *.ckpt
@@ -113,3 +113,7 @@ mimic-iv/
 *.tar.gz
 *.7z
 tests/
+docs/
+tmp/
+.env
+TEE4EHR/

@@ -41,19 +41,19 @@ class ModelFactory:
         # Trainer chỉ cần gọi model_cls(**optuna_params) là xong.
         
         if model_name == "XGBoost": 
-            return partial(xgb.XGBClassifier, n_jobs=8, scale_pos_weight=2.0, eval_metric='logloss', random_state=42)
+            return partial(xgb.XGBClassifier, n_jobs=8, objective='multi:softprob', eval_metric='mlogloss', random_state=42)
         
         if model_name == "LightGBM": 
-            return partial(lgb.LGBMClassifier, n_jobs=8, class_weight='balanced', verbose=-1, random_state=42)
+            return partial(lgb.LGBMClassifier, n_jobs=8, objective='multiclass', class_weight='balanced', verbose=-1, random_state=42)
         
         if model_name == "CatBoost": 
-            return partial(cb.CatBoostClassifier, allow_writing_files=False, verbose=0, auto_class_weights='Balanced', random_state=42)
+            return partial(cb.CatBoostClassifier, loss_function='MultiClass', allow_writing_files=False, verbose=0, auto_class_weights='Balanced', random_state=42)
         
         if model_name == "RandomForest": 
             return partial(RandomForestClassifier, n_jobs=8, class_weight='balanced', random_state=42)
         
         if model_name == "LogisticRegression": 
-            return partial(LogisticRegression, solver='liblinear', class_weight='balanced', random_state=42)
+            return partial(LogisticRegression, solver='lbfgs', class_weight='balanced', random_state=42, max_iter=1000)
         
         if model_name == "SVM": 
             # ✅ FIX LỖI TẠI ĐÂY: Luôn bật probability=True

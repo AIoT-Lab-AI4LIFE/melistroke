@@ -56,11 +56,15 @@ class OOFGenerator:
                 
                 if os.path.exists(model_path):
                     pipeline = joblib.load(model_path)
-                    # Predict xác suất lớp 1
+                    # Predict xác suất cả 3 lớp (N_samples, 3)
                     if hasattr(pipeline, "predict_proba"):
-                        probs = pipeline.predict_proba(X_test_fold)[:, 1]
+                        probs = pipeline.predict_proba(X_test_fold) # Giữ nguyên shape (N, 3)
                     else:
-                        probs = pipeline.predict(X_test_fold)
+                        # Fallback nếu model không có predict_proba (ít khi xảy ra)
+                        # Tạo one-hot dummy
+                        preds = pipeline.predict(X_test_fold)
+                        n_classes = 3
+                        probs = np.eye(n_classes)[preds]
                     
                     fold_results[model_name] = probs
                 else:
@@ -71,19 +75,31 @@ class OOFGenerator:
         return all_folds_data
 
     def get_full_oof_matrix(self, all_folds_data):
-        """Gộp 5 folds lại thành 1 ma trận duy nhất cho toàn bộ dataset để train Stacking/Weighted"""
-        full_oof = pd.DataFrame()
+        """
+        Gộp 5 folds lại.
+        Trả về:
+            full_oof_dict: Dict[model_name] -> np.ndarray (N_samples, n_classes)
+            y_ordered: np.ndarray (N_samples,)
+        """
+        full_oof_dict = {}
         y_ordered = []
 
+        # 1. Gộp y_true trước để lấy thứ tự chuẩn
+        y_ordered = np.concatenate([f['y_true'] for f in all_folds_data])
+        
+        # 2. Gộp predictions cho từng model
         for model_name in self.models_to_use:
             model_preds = []
+            valid_model = True
             for fold_data in all_folds_data:
                 if model_name in fold_data:
                     model_preds.append(fold_data[model_name])
-            if model_preds:
-                full_oof[model_name] = np.concatenate(model_preds)
+                else:
+                    valid_model = False
+                    break
+            
+            if valid_model and model_preds:
+                # Concatenate dọc (axis 0) -> (N_total, 3)
+                full_oof_dict[model_name] = np.concatenate(model_preds, axis=0)
         
-        # Gộp nhãn thật theo đúng thứ tự concatenation của các fold
-        y_ordered = np.concatenate([f['y_true'] for f in all_folds_data])
-        
-        return full_oof, y_ordered
+        return full_oof_dict, y_ordered

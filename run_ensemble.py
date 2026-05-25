@@ -47,43 +47,24 @@ def main():
     logger.info("🚀 ENSEMBLE BENCHMARK - SOTA VERSION")
     logger.info("="*80)
     
-    # 1. Load Data
+    # 1. Load Data (Multiclass)
     loader = DataLoader(config)
-    X_base, y_base = loader.load_data()
-    folds = None
+    X, y = loader.load_data()
     
-    # === FAIRNESS FIX: align với text folds snapshot nếu có ===
-    SNAPSHOT_PATH = "configs/text_folds_snapshot.csv"
-    if os.path.exists(SNAPSHOT_PATH):
-        df_snapshot = pd.read_csv(SNAPSHOT_PATH)
-        logger.info(f"   📖 Loaded snapshot folds: {len(df_snapshot)} rows")
-        
-        # Đọc lại data gốc để lấy hadm_id và ghép fold_id
-        df_full = pd.read_csv(loader.data_path)
-        df_full.replace([np.inf, -np.inf], np.nan, inplace=True)
-        
-        df_merged = df_full.merge(df_snapshot[['hadm_id', 'fold_id']], on='hadm_id', how='inner')
-        logger.info(f"   ✅ Aligned ensemble dataset size: {len(df_merged)}")
-        
-        folds = df_merged['fold_id'].values
-        cols_to_drop = loader.drop_cols + ['fold_id', 'hadm_id', loader.target_col]
-        X = df_merged.drop(columns=[c for c in cols_to_drop if c in df_merged.columns], errors='ignore')
-        y = df_merged[loader.target_col]
-        
-        # Cho phép override model_dir để dùng models train trên snapshot
-        default_model_dir = config['ensemble'].get('model_dir') or "./results_tabular_filter_data/models"
-        config['ensemble']['model_dir'] = default_model_dir
-        logger.info(f"   📦 Using base models from: {config['ensemble']['model_dir']}")
-    else:
-        logger.warning(f"Snapshot not found at {SNAPSHOT_PATH}, falling back to standard StratifiedKFold.")
-        X, y = X_base, y_base
-        default_model_dir = config['ensemble'].get('model_dir') or os.path.join(config['output']['result_dir'], 'models')
-        config['ensemble']['model_dir'] = default_model_dir
-        logger.info(f"   📦 Using base models from: {config['ensemble']['model_dir']}")
+    # Không dùng snapshot nữa, để OOFGenerator tự split StratifiedKFold
+    folds = None 
+    
+    # Thiết lập đường dẫn model mặc định
+    default_model_dir = config['ensemble'].get('model_dir') or os.path.join(config['output']['result_dir'], 'models')
+    config['ensemble']['model_dir'] = default_model_dir
+    
+    logger.info(f"   📦 Data Loaded: {len(X)} samples. Classes: {np.unique(y)}")
+    logger.info(f"   📦 Using base models from: {config['ensemble']['model_dir']}")
     
     # 2. Generate OOF predictions
     oof_gen = OOFGenerator(X, y, logger, config, folds=folds)
     all_folds_data = oof_gen.get_fold_predictions()
+    full_oof_dict, full_y = oof_gen.get_full_oof_matrix(all_folds_data)
     
     # ============================================
     # DIVERSITY ANALYSIS
@@ -94,17 +75,20 @@ def main():
         logger.info("="*80)
         
         # Gộp OOF để tính diversity
-        models = [k for k in all_folds_data[0].keys() if k != 'y_true']
-        full_oof = pd.DataFrame({
-            m: np.concatenate([f[m] for f in all_folds_data]) 
-            for m in models
-        })
-        full_y = np.concatenate([f['y_true'] for f in all_folds_data])
+        models = list(full_oof_dict.keys())
         
-        # Import diversity calculator
+        # Flatten predictions để tính correlation
+        flat_data = {m: full_oof_dict[m].flatten() for m in models}
+        full_oof_flat_df = pd.DataFrame(flat_data)
+        
+        # Lưu ý: Q-Statistic/Disagreement trong code cũ được thiết kế cho Binary (0/1).
+        # Với Multiclass, ta chỉ nên quan tâm Correlation Matrix.
+        
         from src.ensemble.strategies import EnsembleStrategy
         diversity_calc = EnsembleStrategy(logger, config)
-        div_metrics = diversity_calc.calculate_diversity_metrics(full_oof, full_y)
+        
+        # Truyền DataFrame đã flatten vào
+        div_metrics = diversity_calc.calculate_diversity_metrics(full_oof_dict, full_y)
         
         logger.info(f"   Average Correlation: {div_metrics['avg_correlation']:.4f}")
         logger.info(f"   Average Q-Statistic: {div_metrics['avg_q_statistic']:.4f}")
@@ -134,8 +118,8 @@ def main():
             for j in range(i+1, len(models)):
                 if corr_matrix.iloc[i, j] > corr_threshold:
                     # Loại model có AUC thấp hơn
-                    auc_i = roc_auc_score(full_y, full_oof[models[i]])
-                    auc_j = roc_auc_score(full_y, full_oof[models[j]])
+                    auc_i = roc_auc_score(full_y, full_oof_dict[models[i]], multi_class='ovr', average='macro')
+                    auc_j = roc_auc_score(full_y, full_oof_dict[models[j]], multi_class='ovr', average='macro')
                     if auc_i < auc_j:
                         to_remove.add(models[i])
                     else:
@@ -184,16 +168,19 @@ def main():
         calibrated_folds_data = []
         
         for fold_id, fold_data in enumerate(all_folds_data):
+            # Tạo Dict chứa các ma trận dự đoán
             models = [k for k in fold_data.keys() if k != 'y_true']
-            oof_df = pd.DataFrame({m: fold_data[m] for m in models})
+            fold_preds_dict = {m: fold_data[m] for m in models}
             y_true = fold_data['y_true']
             
             calibrator = CalibratedEnsemble(logger, method=method)
-            calibrator.fit(oof_df, y_true)
-            calibrated_df = calibrator.transform(oof_df)
+            # Truyền Dict trực tiếp
+            calibrator.fit(fold_preds_dict, y_true)
+            # Nhận về Dict đã calibrate
+            calibrated_dict = calibrator.transform(fold_preds_dict)
             
-            # Reconstruct fold_data với predictions đã calibrate
-            new_fold_data = {m: calibrated_df[m].values for m in models}
+            # Reconstruct fold_data
+            new_fold_data = calibrated_dict.copy()
             new_fold_data['y_true'] = y_true
             calibrated_folds_data.append(new_fold_data)
         
@@ -218,11 +205,15 @@ def main():
             we_metrics_list = []
             for fold_id, fold_data in enumerate(calibrated_folds_data):
                 models = config['ensemble']['selected_models']
-                fold_df = pd.DataFrame({m: fold_data[m] for m in models if m in fold_data})
+                # Tạo Dict
+                fold_dict = {m: fold_data[m] for m in models if m in fold_data}
                 y_fold_true = fold_data['y_true']
                 
-                y_prob = we.predict(fold_df, averaging=avg_method)
-                y_pred = (y_prob >= 0.5).astype(int)
+                # Predict (trả về N x 3)
+                y_prob = we.predict(fold_dict, averaging=avg_method)
+                
+                # Sửa logic lấy nhãn Multiclass
+                y_pred = np.argmax(y_prob, axis=1)
                 
                 metrics = calculate_metrics(y_fold_true, y_pred, y_prob)
                 we_metrics_list.append(metrics)
@@ -259,11 +250,12 @@ def main():
         st_metrics_list = []
         for fold_id, fold_data in enumerate(calibrated_folds_data):
             models = config['ensemble']['selected_models']
-            fold_df = pd.DataFrame({m: fold_data[m] for m in models if m in fold_data})
+            # Tạo Dict
+            fold_dict = {m: fold_data[m] for m in models if m in fold_data}
             y_fold_true = fold_data['y_true']
             
-            y_prob = stacker.predict(fold_df)
-            y_pred = (y_prob >= 0.5).astype(int)
+            y_prob = stacker.predict(fold_dict)
+            y_pred = np.argmax(y_prob, axis=1) # Multiclass logic
             
             metrics = calculate_metrics(y_fold_true, y_pred, y_prob)
             st_metrics_list.append(metrics)
@@ -305,7 +297,7 @@ def main():
             if model_name in fold_data:
                 y_true = fold_data['y_true']
                 y_prob = fold_data[model_name]
-                y_pred = (y_prob >= 0.5).astype(int)
+                y_pred = np.argmax(y_prob, axis=1) # Multiclass logic
                 metrics = calculate_metrics(y_true, y_pred, y_prob)
                 metrics_list.append(metrics)
         
@@ -427,6 +419,7 @@ def main():
         logger.info(f"\n   💾 Saving OOF predictions for {best_ensemble_name}...")
         
         # Recreate predictions
+        # Recreate predictions
         we = WeightedEnsemble(logger, config)
         we.fit(calibrated_folds_data)
         
@@ -437,21 +430,28 @@ def main():
         idx_offset = 0
         for fold_id, fold_data in enumerate(calibrated_folds_data):
             models = config['ensemble']['selected_models']
-            fold_df = pd.DataFrame({m: fold_data[m] for m in models if m in fold_data})
+            # Dùng Dict
+            fold_dict = {m: fold_data[m] for m in models if m in fold_data}
             y_fold_true = fold_data['y_true']
             
-            y_prob = we.predict(fold_df, averaging='arithmetic')
+            y_prob = we.predict(fold_dict, averaging='arithmetic')
             
-            oof_predictions.extend(y_prob)
+            oof_predictions.append(y_prob) # Append cả cục (N, 3)
             oof_true_labels.extend(y_fold_true)
             oof_indices.extend(range(idx_offset, idx_offset + len(y_fold_true)))
             idx_offset += len(y_fold_true)
         
+        # Gộp list các array thành 1 array lớn (Total, 3)
+        oof_probs_arr = np.concatenate(oof_predictions, axis=0)
+        
+        # Tạo DataFrame đúng chuẩn Multiclass
         oof_df = pd.DataFrame({
             'index': oof_indices,
             'y_true': oof_true_labels,
-            'y_prob': oof_predictions,
-            'y_pred': (np.array(oof_predictions) >= we.optimal_threshold).astype(int)
+            'y_pred': np.argmax(oof_probs_arr, axis=1),
+            'prob_0': oof_probs_arr[:, 0],
+            'prob_1': oof_probs_arr[:, 1],
+            'prob_2': oof_probs_arr[:, 2]
         })
         
         oof_path = os.path.join(ensemble_dir, f'{best_ensemble_name}_oof_predictions.csv')

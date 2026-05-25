@@ -129,7 +129,7 @@ class PyTorchTabularWrapper(BaseEstimator, ClassifierMixin):
                 n_heads=self.heads,
                 attention_dropout=self.attn_dropout,
                 ffn_dropout=self.ff_dropout,
-                d_out=1
+                d_out=self.n_classes_
             )
 
         elif self.model_name == "TabTransformer":
@@ -215,22 +215,19 @@ class PyTorchTabularWrapper(BaseEstimator, ClassifierMixin):
         )
 
         # Loss Function Setup
-        neg = (y_t == 0).sum()
-        pos = (y_t == 1).sum()
-        
-        if self.model_name == "StrokeFormer":
-            # Explicitly cast to float32
-            pos_weight = torch.tensor([neg / pos], device=self.device, dtype=torch.float32) if pos > 0 else None
-            criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
-        else:
-            # Explicitly cast to float32
-            weight = torch.tensor([1.0, neg/pos], device=self.device, dtype=torch.float32) if pos > 0 else None
-            criterion = nn.CrossEntropyLoss(weight=weight)
+        class_counts = np.bincount(y_t.astype(int))
+        total_samples = len(y_t)
+        # Công thức: w_i = Total / (n_classes * count_i)
+        weights = total_samples / (len(class_counts) * class_counts)
+        class_weights = torch.tensor(weights, device=self.device, dtype=torch.float32)
+
+        # Với Multiclass, LUÔN dùng CrossEntropyLoss (kể cả StrokeFormer đã sửa d_out > 1)
+        criterion = nn.CrossEntropyLoss(weight=class_weights)
 
         optimizer = optim.AdamW(self.model_.parameters(), lr=self.learning_rate, weight_decay=1e-5)
         
         # 4. DataLoader
-        label_type = torch.float32 if self.model_name == "StrokeFormer" else torch.long
+        label_type = torch.long 
         
         # Explicitly create tensors with correct types
         train_ds = TensorDataset(
@@ -263,7 +260,7 @@ class PyTorchTabularWrapper(BaseEstimator, ClassifierMixin):
                 
                 if self.model_name == "StrokeFormer":
                     output = self.model_(x_cont_b, x_cat_b)
-                    loss = criterion(output.squeeze(), y_b)
+                    loss = criterion(output, y_b)
                 else:
                     output = self.model_(x_cat_b, x_cont_b)
                     loss = criterion(output, y_b)
@@ -279,7 +276,7 @@ class PyTorchTabularWrapper(BaseEstimator, ClassifierMixin):
                     x_cat_b, x_cont_b, y_b = x_cat_b.to(self.device), x_cont_b.to(self.device), y_b.to(self.device)
                     if self.model_name == "StrokeFormer":
                         out = self.model_(x_cont_b, x_cat_b)
-                        val_loss += criterion(out.squeeze(), y_b).item() * len(y_b)
+                        val_loss += criterion(out, y_b).item() * len(y_b)
                     else:
                         out = self.model_(x_cat_b, x_cont_b)
                         val_loss += criterion(out, y_b).item() * len(y_b)
@@ -318,12 +315,13 @@ class PyTorchTabularWrapper(BaseEstimator, ClassifierMixin):
                 x_cat_b, x_cont_b = x_cat_b.to(self.device), x_cont_b.to(self.device)
                 
                 if self.model_name == "StrokeFormer":
+                    # StrokeFormer giờ output ra 3 logits
                     output = self.model_(x_cont_b, x_cat_b)
-                    prob = torch.sigmoid(output)
-                    prob = torch.cat([1-prob, prob], dim=1)
                 else:
                     output = self.model_(x_cat_b, x_cont_b)
-                    prob = torch.softmax(output, dim=1)
+                
+                # Multiclass: Luôn dùng Softmax cho mọi model
+                prob = torch.softmax(output, dim=1)
                     
                 probs.append(prob.cpu().numpy())
         

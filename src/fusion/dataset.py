@@ -7,14 +7,22 @@ from sklearn.model_selection import StratifiedKFold
 from src.text.preprocessor import TextPreprocessor
 
 class FusionProbDataset(Dataset):
-    """Dataset cho late fusion: tabular prob (scalar) + text inputs."""
+    """
+    ✅ SỬA: Dataset cho MULTICLASS late fusion.
+    """
     def __init__(self, df, tokenizer, max_length):
         self.df = df.reset_index(drop=True)
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.texts = df['combined_text'].tolist()
-        self.tab_prob = df['tab_prob'].values.astype(np.float32)
-        self.labels = df['stroke_label'].values.astype(np.float32)
+        
+        # ✅ SỬA: Load 3 cột xác suất
+        self.tab_prob_0 = df['tab_prob_0'].values.astype(np.float32)
+        self.tab_prob_1 = df['tab_prob_1'].values.astype(np.float32)
+        self.tab_prob_2 = df['tab_prob_2'].values.astype(np.float32)
+        
+        # ✅ SỬA: Labels là integer (0, 1, 2)
+        self.labels = df['stroke_label'].values.astype(np.int64)
 
     def __len__(self):
         return len(self.df)
@@ -29,10 +37,12 @@ class FusionProbDataset(Dataset):
             return_tensors='pt'
         )
         return {
-            'tab_prob': torch.tensor(self.tab_prob[idx], dtype=torch.float32),
+            'tab_prob_0': torch.tensor(self.tab_prob_0[idx], dtype=torch.float32),
+            'tab_prob_1': torch.tensor(self.tab_prob_1[idx], dtype=torch.float32),
+            'tab_prob_2': torch.tensor(self.tab_prob_2[idx], dtype=torch.float32),
             'text_input_ids': encoding['input_ids'].flatten(),
             'text_attention_mask': encoding['attention_mask'].flatten(),
-            'label': torch.tensor(self.labels[idx], dtype=torch.float32)
+            'label': torch.tensor(self.labels[idx], dtype=torch.long)  # ← int64 for CE loss
         }
 
 
@@ -52,7 +62,7 @@ class FusionLeafDataset(Dataset):
         self.texts = df['combined_text'].tolist()
 
         # Labels
-        self.labels = df['stroke_label'].values.astype(np.float32)
+        self.labels = df['stroke_label'].values.astype(np.int64)
 
     def __len__(self):
         return len(self.df)
@@ -70,7 +80,7 @@ class FusionLeafDataset(Dataset):
             'leaf_indices': torch.tensor(self.leaf_indices[idx], dtype=torch.long),
             'text_input_ids': encoding['input_ids'].flatten(),
             'text_attention_mask': encoding['attention_mask'].flatten(),
-            'label': torch.tensor(self.labels[idx], dtype=torch.float32)
+            'label': torch.tensor(self.labels[idx], dtype=torch.long)
         }
 
 class FusionDataset(Dataset):
@@ -101,7 +111,7 @@ class FusionDataset(Dataset):
         self.texts = df['combined_text'].tolist()
         
         # 3. Label
-        self.labels = df['stroke_label'].values
+        self.labels = df['stroke_label'].values.astype(np.int64)
 
     def __len__(self):
         return len(self.df)
@@ -126,45 +136,41 @@ class FusionDataset(Dataset):
             'tab_cat': x_cat,
             'text_input_ids': encoding['input_ids'].flatten(),
             'text_attention_mask': encoding['attention_mask'].flatten(),
-            'label': torch.tensor(self.labels[idx], dtype=torch.float32)
+            'label': torch.tensor(self.labels[idx], dtype=torch.long)
         }
 
 def load_and_merge_data(config):
     """
-    Load data aligned with Snapshot logic.
+    Load data từ file gộp duy nhất và tạo fold mới bằng StratifiedKFold.
     """
-    # 1. Load Tabular & Text
-    df_tab = pd.read_csv(config['paths']['tabular_path'])
-    df_tab.replace([np.inf, -np.inf], np.nan, inplace=True)
-    df_note = pd.read_csv(config['paths']['note_path'])
+    # ✅ SỬA: Load file gộp
+    data_path = config['paths']['data_path']
+    df = pd.read_csv(data_path)
     
-    # 2. MERGE LOGIC: ưu tiên snapshot nếu có
-    snapshot_path = "configs/text_folds_snapshot.csv"
-    if os.path.exists(snapshot_path):
-        print(f"   📖 Loading Snapshot: {snapshot_path}")
-        df_snapshot = pd.read_csv(snapshot_path)
-        df_main = df_tab.merge(df_snapshot[['hadm_id', 'fold_id']], on='hadm_id', how='inner')
-        df_merged = df_main.merge(df_note, on=config['paths']['id_col'], how='inner')
-    else:
-        print(f"   ⚠️ Snapshot not found at {snapshot_path}; falling back to fresh StratifiedKFold.")
-        df_merged = df_tab.merge(df_note, on=config['paths']['id_col'], how='inner')
-        # Tạo fold_id mới theo label
-        target_col = config['paths']['target_col']
-        skf = StratifiedKFold(n_splits=config['cv']['n_folds'], shuffle=True, random_state=config['cv']['random_state'])
-        df_merged['fold_id'] = -1
-        for fold, (_, val_idx) in enumerate(skf.split(df_merged, df_merged[target_col])):
-            df_merged.loc[df_merged.index[val_idx], 'fold_id'] = fold + 1
+    # ✅ SỬA: Xử lý NaN/Inf
+    df.replace([np.inf, -np.inf], np.nan, inplace=True)
     
-    # 3. Text Processing
+    # ✅ SỬA: Tạo fold mới theo StratifiedKFold (MULTICLASS)
+    target_col = config['paths']['target_col']
+    n_folds = config['cv']['n_folds']
+    random_state = config['cv']['random_state']
+    
+    skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=random_state)
+    df['fold_id'] = -1
+    
+    for fold, (_, val_idx) in enumerate(skf.split(df, df[target_col])):
+        df.loc[df.index[val_idx], 'fold_id'] = fold + 1
+    
+    # ✅ GIỮ NGUYÊN: Text Processing
     cli_col = config['paths']['text_col_clinical']
     rad_col = config['paths']['text_col_radiology']
-    df_merged[cli_col] = df_merged[cli_col].fillna("no clinical history")
-    df_merged[rad_col] = df_merged[rad_col].fillna("no radiology report")
+    df[cli_col] = df[cli_col].fillna("no clinical history")
+    df[rad_col] = df[rad_col].fillna("no radiology report")
     
     prep = TextPreprocessor()
-    df_merged['combined_text'] = df_merged.apply(
+    df['combined_text'] = df.apply(
         lambda x: prep.combine_notes(x[cli_col], x[rad_col]), axis=1
     )
     
-    print(f"   📊 Final Aligned Dataset Size: {len(df_merged)} (Should be 18172 if using snapshot)")
-    return df_merged
+    print(f"   📊 Final Dataset Size: {len(df)} | Classes: {df[target_col].value_counts().to_dict()}")
+    return df

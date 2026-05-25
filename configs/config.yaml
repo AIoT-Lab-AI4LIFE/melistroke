@@ -4,10 +4,9 @@ current_dataset: "mimic_stroke"
 
 datasets:
   mimic_stroke:
-    path: "/mnt/disk1/aiotlab/minhnn225043/Stroke/datasets/mimic-iv/final_dataset_for_ml/stroke_triage_binary_golden.csv"
+    path: "data/stroke_multimodal_golden.csv" 
     target_col: "stroke_label"
-    drop_cols: ["subject_id", "hadm_id", "detailed_label", "target_label"]
-    # Định nghĩa cứng các cột Category để Preprocessor không bị nhầm
+    drop_cols: ["subject_id", "hadm_id", "clinical_text", "rad_text"] 
     categorical_columns: 
       - "race"
       - "gender"
@@ -38,12 +37,12 @@ ml_tuning:
 # 5. Danh sách Model chạy
 models_to_run:
   # ML
-  # - "XGBoost"
-  # - "LightGBM"
-  # - "CatBoost"
-  # - "RandomForest"
-  # - "LogisticRegression"
-  # - "SVM"
+  - "XGBoost"
+  - "LightGBM"
+  - "CatBoost"
+  - "RandomForest"
+  - "LogisticRegression"
+  - "SVM"
   
   # DL
   - "StrokeFormer"
@@ -87,5 +86,5 @@ dl_params:
 
 # 7. Cấu hình đầu ra
 output:
-  result_dir: "./results_tabular_filter_data"
-  log_dir: "./results_tabular_filter_data/logs"
+  result_dir: "./results_tabular_multiclass"
+  log_dir: "./results_tabular_multiclass/logs"

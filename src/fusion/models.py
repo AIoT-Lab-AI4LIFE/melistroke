@@ -46,8 +46,16 @@ class FusionClassifier(nn.Module):
             nn.LayerNorm(dim_fusion),
             nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Linear(dim_fusion, 1)
+            nn.Linear(dim_fusion, 3)
         )
+
+        total_params = sum(p.numel() for p in self.parameters())
+        trainable_params = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        frozen_params = total_params - trainable_params
+        
+        print(f"   📊 Total params: {total_params:,}")
+        print(f"   🔓 Trainable params: {trainable_params:,}")
+        print(f"   🔒 Frozen params: {frozen_params:,}")
 
     def forward(self, batch):
         v_tab = self.tab(batch['tab_cont'], batch['tab_cat'])
@@ -83,7 +91,7 @@ class FusionClassifier(nn.Module):
 
 class FusionProbClassifier(nn.Module):
     """
-    Late fusion: concatenate tabular probability (scalar) with text embedding.
+    ✅ SỬA: Late fusion với MULTICLASS tabular probabilities (3 classes).
     """
     def __init__(self, text_backbone, config):
         super().__init__()
@@ -93,19 +101,28 @@ class FusionProbClassifier(nn.Module):
         dropout = config['fusion']['dropout']
 
         self.proj_text = nn.Linear(dim_text, dim_fusion)
+        
+        # ✅ SỬA: Input là dim_fusion + 3 (3 tabular probs)
         self.head = nn.Sequential(
-            nn.LayerNorm(dim_fusion + 1),
+            nn.LayerNorm(dim_fusion + 3),  # ← +3 for multiclass probs
             nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Linear(dim_fusion + 1, 1)
+            nn.Linear(dim_fusion + 3, 3)  # ← Output 3 classes
         )
 
     def forward(self, batch):
         v_text = self.text(batch['text_input_ids'], batch['text_attention_mask'])
         t = self.proj_text(v_text)
-        tab_p = batch['tab_prob'].unsqueeze(1)
-        combined = torch.cat([t, tab_p], dim=1)
-        logits = self.head(combined)
+        
+        # ✅ SỬA: Concat 3 tabular probs
+        tab_probs = torch.stack([
+            batch['tab_prob_0'],
+            batch['tab_prob_1'],
+            batch['tab_prob_2']
+        ], dim=1)  # [B, 3]
+        
+        combined = torch.cat([t, tab_probs], dim=1)  # [B, dim_fusion + 3]
+        logits = self.head(combined)  # [B, 3]
         return logits
 
 
@@ -143,7 +160,7 @@ class FusionLeafClassifier(nn.Module):
             nn.LayerNorm(dim_fusion),
             nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Linear(dim_fusion, 1)
+            nn.Linear(dim_fusion, 3)
         )
 
     def forward(self, batch):
