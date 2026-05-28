@@ -47,17 +47,28 @@ def iter_grouped_cv_splits(
             )
         with open(split_path) as f:
             splits = json.load(f)
+        if not all(key in splits for key in ("train", "val", "test")):
+            if "patients" in splits and all(
+                key in splits["patients"] for key in ("train", "val", "test")
+            ):
+                splits = splits["patients"]
+            elif "samples" in splits and all(
+                key in splits["samples"] for key in ("train", "val", "test")
+            ):
+                splits = splits["samples"]
         for key in ("train", "val", "test"):
             if key not in splits:
                 raise ValueError(f"split file {split_path} missing required key '{key}'.")
 
-        idx_lookup: dict[int, int] = {}
+        idx_lookup: dict[int, list[int]] = {}
         for idx, patient_id in enumerate(groups.tolist()):
-            idx_lookup[int(patient_id)] = idx
+            idx_lookup.setdefault(int(patient_id), []).append(idx)
 
         def _resolve(name: str) -> np.ndarray:
             ids = [int(p) for p in splits[name]]
-            mapped = [idx_lookup[p] for p in ids if p in idx_lookup]
+            mapped: list[int] = []
+            for patient_id in ids:
+                mapped.extend(idx_lookup.get(patient_id, []))
             return np.asarray(mapped, dtype=np.int64)
 
         train_idx = _resolve("train")

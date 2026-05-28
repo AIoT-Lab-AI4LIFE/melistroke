@@ -150,6 +150,11 @@ def build_model(
             ff_mult=int(tr_cfg.get("ff_mult", 4)),
             dropout=float(tr_cfg.get("dropout", 0.1)),
             tie_weights=bool(tr_cfg.get("tie_weights", True)),
+            num_horizons=(
+                int(model_cfg["num_horizons"])
+                if model_cfg.get("num_horizons") is not None
+                else None
+            ),
         )
 
     if model_type == "hitanet":

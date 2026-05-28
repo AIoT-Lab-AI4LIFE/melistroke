@@ -20,6 +20,16 @@ from src.sequence.benchmark_loader import (
     resolve_lab_names,
     truncate_visits,
 )
+from src.sequence.multihorizon import (
+    MaskedMultiHorizonBCELoss,
+    build_prediction_frame,
+    compute_multihorizon_metrics,
+    compute_pos_weight,
+    is_multihorizon_config,
+    metrics_for_selection,
+    resolve_horizon_keys,
+    save_multihorizon_metrics,
+)
 from src.sequence.classification_utils import (
     class_labels,
     compute_classification_metrics,
@@ -55,6 +65,8 @@ class LoadedCarerBenchmarkBundle:
     y_raw: np.ndarray
     groups: np.ndarray
     label_key: str
+    y_masks: np.ndarray | None
+    label_keys: list[str]
     lab_names: list[str]
     icd_codes: list[str]
     include_icd_other_bucket: bool
@@ -227,6 +239,11 @@ def load_carer_benchmark_bundle(config: dict) -> LoadedCarerBenchmarkBundle:
     data_cfg = dict(config.get("data", {}))
     patients_path = resolve_carer_patients_path(config)
     label_key = str(data_cfg.get("label_key", config.get("training", {}).get("task", "stroke")))
+    multihorizon = is_multihorizon_config(config)
+    label_keys = resolve_horizon_keys(config) if multihorizon else [label_key]
+    drop_all_zero_mask = bool(data_cfg.get("drop_all_zero_mask", multihorizon))
+    max_samples = data_cfg.get("max_samples")
+    max_samples = None if max_samples in (None, 0) else int(max_samples)
 
     max_visits = data_cfg.get("max_visits")
     if max_visits is None:
@@ -261,7 +278,8 @@ def load_carer_benchmark_bundle(config: dict) -> LoadedCarerBenchmarkBundle:
 
     records: list[dict] = []
     meta_rows: list[dict] = []
-    y_values: list[int] = []
+    y_values: list = []
+    y_mask_values: list = []
     groups: list[int] = []
 
     with Path(patients_path).open() as f:
@@ -270,11 +288,26 @@ def load_carer_benchmark_bundle(config: dict) -> LoadedCarerBenchmarkBundle:
             if not raw:
                 continue
             rec = json.loads(raw)
-            label_value = rec.get("labels", {}).get(label_key)
-            if label_value is None:
-                raise ValueError(
-                    f"Missing labels.{label_key} in {patients_path} at line {line_no}"
-                )
+            labels_obj = rec.get("labels", {}) or {}
+            if multihorizon:
+                missing = [key for key in label_keys if key not in labels_obj]
+                if missing:
+                    raise ValueError(
+                        f"Missing labels {missing} in {patients_path} at line {line_no}"
+                    )
+                mask_obj = rec.get("label_masks", {}) or {}
+                label_value = [int(labels_obj[key]) for key in label_keys]
+                mask_value = [int(mask_obj.get(key, 1)) for key in label_keys]
+                if drop_all_zero_mask and sum(mask_value) == 0:
+                    continue
+            else:
+                label_value = labels_obj.get(label_key)
+                if label_value is None:
+                    raise ValueError(
+                        f"Missing labels.{label_key} in {patients_path} at line {line_no}"
+                    )
+                label_value = int(label_value)
+                mask_value = None
             visits_all = list(rec.get("input_visits", []))
             visits = truncate_visits(visits_all, max_visits=max_visits, mode=visit_truncation)
             if not visits:
@@ -282,7 +315,7 @@ def load_carer_benchmark_bundle(config: dict) -> LoadedCarerBenchmarkBundle:
 
             row_idx = len(records)
             patient_id = int(rec["patient_id"])
-            label_visit = dict(rec.get("label_visit", {}))
+            index_visit = dict(rec.get("index_visit") or rec.get("label_visit") or {})
 
             rec_copy = dict(rec)
             rec_copy["__input_visits_truncated__"] = visits
@@ -293,18 +326,30 @@ def load_carer_benchmark_bundle(config: dict) -> LoadedCarerBenchmarkBundle:
             meta_rows.append(
                 {
                     "idx": row_idx,
+                    "sample_id": str(rec.get("sample_id") or f"{patient_id}_{index_visit.get('visit_id', -1)}"),
                     "patient_id": patient_id,
                     "subject_id": patient_id,
-                    "hadm_id": int(label_visit.get("visit_id", -1) or -1),
-                    "admittime": label_visit.get("admit_time"),
-                    "subset_split": rec.get("subset_split"),
+                    "hadm_id": int(index_visit.get("visit_id", rec.get("index_visit_id", -1)) or -1),
+                    "admittime": index_visit.get("admit_time", rec.get("index_time")),
+                    "subset_split": rec.get("subset_split", rec.get("split")),
                     "history_length": int(len(visits)),
                     "history_length_full": int(len(visits_all)),
-                    f"label_{label_key}": int(label_value),
                 }
             )
-            y_values.append(int(label_value))
+            if multihorizon:
+                for h_idx, key in enumerate(label_keys):
+                    meta_rows[-1][f"label_{key}"] = int(label_value[h_idx])
+                    meta_rows[-1][f"mask_{key}"] = int(mask_value[h_idx])
+            else:
+                meta_rows[-1][f"label_{label_key}"] = int(label_value)
+            for tag_name, tag_value in (rec.get("hard_negative_tags", {}) or {}).items():
+                meta_rows[-1][f"tag_{tag_name}"] = bool(tag_value)
+            y_values.append(label_value)
+            if multihorizon:
+                y_mask_values.append(mask_value)
             groups.append(patient_id)
+            if max_samples is not None and len(records) >= max_samples:
+                break
 
     if not records:
         raise ValueError(f"No usable records found in: {patients_path}")
@@ -318,6 +363,8 @@ def load_carer_benchmark_bundle(config: dict) -> LoadedCarerBenchmarkBundle:
         y_raw=np.asarray(y_values, dtype=np.int64),
         groups=np.asarray(groups, dtype=np.int64),
         label_key=label_key,
+        y_masks=(np.asarray(y_mask_values, dtype=np.int64) if multihorizon else None),
+        label_keys=label_keys,
         lab_names=lab_names,
         icd_codes=icd_codes,
         include_icd_other_bucket=include_icd_other_bucket,
@@ -392,6 +439,7 @@ class CARERBenchmarkDataset(Dataset):
         rationale_map: dict[str, str],
         max_visits: int,
         use_rationale: bool,
+        label_masks: np.ndarray | None = None,
         lab_mean: np.ndarray | None = None,
         lab_std: np.ndarray | None = None,
         lab_value_key: str = "value",
@@ -402,7 +450,12 @@ class CARERBenchmarkDataset(Dataset):
         note_mode: str = "patient",
     ):
         self.records = records
-        self.labels = np.asarray(labels, dtype=np.int64)
+        self.labels = np.asarray(labels)
+        if self.labels.ndim == 1:
+            self.labels = self.labels.astype(np.int64)
+        else:
+            self.labels = self.labels.astype(np.float32)
+        self.label_masks = None if label_masks is None else np.asarray(label_masks).astype(np.float32)
         self.meta_idx = np.asarray(meta_idx, dtype=np.int64)
         self.icd_name_to_idx = {code: i for i, code in enumerate(icd_codes)}
         self.include_icd_other_bucket = bool(include_icd_other_bucket)
@@ -533,7 +586,15 @@ class CARERBenchmarkDataset(Dataset):
                     dt_reverse[i, 0] = float(30 * (nv - 1 - i))
 
         demo = _build_demo_vector(visits[-1] if visits else {})
-        target = np.array([self.labels[idx]], dtype=np.float32)
+        if self.labels.ndim == 1:
+            target = np.array([self.labels[idx]], dtype=np.float32)
+            target_mask = np.ones_like(target, dtype=np.float32)
+        else:
+            target = np.asarray(self.labels[idx], dtype=np.float32)
+            if self.label_masks is None:
+                target_mask = np.ones_like(target, dtype=np.float32)
+            else:
+                target_mask = np.asarray(self.label_masks[idx], dtype=np.float32)
         patient_id = str(p["patient_id"])
         rationale = (
             self.rationale_map.get(patient_id, DUMMY_RATIONALE)
@@ -550,6 +611,7 @@ class CARERBenchmarkDataset(Dataset):
             "visit_mask": torch.from_numpy(visit_mask),
             "demo": torch.from_numpy(demo),
             "targets": torch.from_numpy(target),
+            "target_masks": torch.from_numpy(target_mask),
             "rationale_text": rationale,
         }
         aux = self.auxiliary_targets[idx]
@@ -593,6 +655,7 @@ def make_collate(
             "visit_mask": torch.stack([sample["visit_mask"] for sample in batch]),
             "demo": torch.stack([sample["demo"] for sample in batch]),
             "targets": torch.stack([sample["targets"] for sample in batch]),
+            "target_masks": torch.stack([sample["target_masks"] for sample in batch]),
             "concept_targets": torch.stack([sample["concept_targets"] for sample in batch]),
             "concept_mask": torch.stack([sample["concept_mask"] for sample in batch]),
             "prior_targets": torch.stack([sample["prior_targets"] for sample in batch]),
@@ -1065,7 +1128,248 @@ class CARERBenchmarkTrainer:
         plt.close()
 
 
-def build_carer_model(config: dict, num_icd_codes: int, num_lab_items: int, demo_input_dim: int):
+
+class CARERMultiHorizonTrainer:
+    def __init__(
+        self,
+        model,
+        train_ds,
+        val_ds,
+        config,
+        logger,
+        fold_id,
+        output_dir,
+        tokenizer,
+        horizon_keys: list[str],
+        model_name: str = "carer",
+    ):
+        self.model = model
+        self.train_ds = train_ds
+        self.val_ds = val_ds
+        self.cfg = config
+        self.logger = logger
+        self.fold_id = int(fold_id)
+        self.output_dir = output_dir
+        self.tokenizer = tokenizer
+        self.horizon_keys = list(horizon_keys)
+        self.model_name = model_name
+
+        train_cfg = config["training"]
+        requested_device = str(train_cfg.get("device", "cuda")).lower()
+        self.device = torch.device("cuda" if requested_device == "cuda" and torch.cuda.is_available() else "cpu")
+        self.model.to(self.device)
+
+        self.model_dir = os.path.join(output_dir, "models")
+        self.pred_dir = os.path.join(output_dir, "predictions")
+        self.res_dir = os.path.join(output_dir, "results")
+        os.makedirs(self.model_dir, exist_ok=True)
+        os.makedirs(self.pred_dir, exist_ok=True)
+        os.makedirs(self.res_dir, exist_ok=True)
+
+        self.batch_size = int(train_cfg["batch_size"])
+        self.epochs = int(train_cfg["epochs"])
+        self.patience = int(train_cfg.get("early_stopping_patience", train_cfg.get("patience", 5)))
+        self.grad_clip = float(train_cfg.get("grad_clip", 1.0))
+        self.num_workers = int(train_cfg.get("num_workers", 0))
+        self.max_reason_tokens = int(train_cfg.get("max_reason_tokens", 8))
+        self.max_note_tokens = int(train_cfg.get("max_note_tokens", 384))
+        self.use_notes = bool(config["model"].get("use_notes", False))
+        self.note_mode = str(config["model"].get("note_mode", "patient")).strip().lower()
+        self.selection_metric = str(train_cfg.get("selection_metric", "macro_AUPRC"))
+        self.threshold = float(train_cfg.get("threshold", 0.5))
+        self.gamma = float(train_cfg.get("gamma", 0.0))
+        self.collate_fn = make_collate(
+            tokenizer,
+            max_reason_len=self.max_reason_tokens,
+            use_notes=self.use_notes,
+            max_note_len=self.max_note_tokens,
+            note_mode=self.note_mode,
+        )
+
+        pos_weight = None
+        pos_weight_cfg = train_cfg.get("pos_weight", "auto")
+        if isinstance(pos_weight_cfg, str) and pos_weight_cfg.lower() == "auto":
+            pos_weight = compute_pos_weight(train_ds.labels, train_ds.label_masks)
+            self.logger.info(f"Multi-horizon BCE pos_weight={pos_weight.round(4).tolist()}")
+        elif pos_weight_cfg is not None:
+            pos_weight = np.asarray(pos_weight_cfg, dtype=np.float32)
+        self.criterion = MaskedMultiHorizonBCELoss(
+            pos_weight=pos_weight,
+            monotonic_weight=float(config.get("loss", {}).get("monotonic_weight", train_cfg.get("monotonic_weight", 0.0))),
+        ).to(self.device)
+        self.optimizer = AdamW(
+            self.model.parameters(),
+            lr=float(train_cfg["learning_rate"]),
+            weight_decay=float(train_cfg.get("weight_decay", 1e-5)),
+        )
+        self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            self.optimizer,
+            T_max=max(int(self.epochs), 1),
+            eta_min=float(train_cfg.get("eta_min", 1e-6)),
+        )
+        self.best_score = -1.0
+        self.best_state = None
+        self.history = []
+
+    def _get_loader(self, dataset, shuffle: bool = False):
+        return DataLoader(
+            dataset,
+            batch_size=self.batch_size,
+            shuffle=shuffle,
+            num_workers=self.num_workers,
+            pin_memory=torch.cuda.is_available(),
+            collate_fn=self.collate_fn,
+        )
+
+    def _move_batch(self, batch: dict) -> dict:
+        return {key: value.to(self.device) if isinstance(value, torch.Tensor) else value for key, value in batch.items()}
+
+    def _compute_loss(self, out: dict, batch: dict) -> dict[str, torch.Tensor]:
+        cls_loss = self.criterion(out["logits"], batch["targets"].float(), batch["target_masks"].float())
+        align_loss = cls_loss.new_zeros(())
+        if self.gamma > 0 and "z_e" in out and "z_r" in out:
+            align_loss = torch.mean(torch.square(out["z_e"] - out["z_r"]))
+        aux_total = cls_loss.new_zeros(())
+        loss = {"cls": cls_loss, "align": self.gamma * align_loss}
+        for name, raw_value in (out.get("aux_loss_terms", {}) or {}).items():
+            if raw_value is None:
+                continue
+            weighted = raw_value * float((out.get("aux_loss_weights", {}) or {}).get(name, 1.0))
+            loss[f"aux_{name}"] = weighted
+            aux_total = aux_total + weighted
+        loss["aux"] = aux_total
+        loss["total"] = cls_loss + self.gamma * align_loss + aux_total
+        return loss
+
+    def train(self):
+        train_loader = self._get_loader(self.train_ds, shuffle=True)
+        val_loader = self._get_loader(self.val_ds, shuffle=False)
+        self.logger.info(
+            f"Fold {self.fold_id} | device={self.device} | train={len(self.train_ds)} | "
+            f"val={len(self.val_ds)} | selection={self.selection_metric}"
+        )
+        patience_counter = 0
+        for epoch in range(self.epochs):
+            self.model.train()
+            total = cls = aux = align = 0.0
+            num_batches = 0
+            for batch in train_loader:
+                batch = self._move_batch(batch)
+                if epoch == 0 and num_batches == 0:
+                    msg = [
+                        f"First batch shapes | icd_seq={tuple(batch['icd_seq'].shape)}",
+                        f"targets={tuple(batch['targets'].shape)}",
+                    ]
+                    if "note_ids" in batch:
+                        msg.append(f"note_ids={tuple(batch['note_ids'].shape)}")
+                    self.logger.info(" | ".join(msg))
+                self.optimizer.zero_grad()
+                out = self.model(batch)
+                losses = self._compute_loss(out, batch)
+                losses["total"].backward()
+                if self.grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+                self.optimizer.step()
+                total += float(losses["total"].item())
+                cls += float(losses["cls"].item())
+                align += float(losses["align"].item())
+                aux += float(losses["aux"].item())
+                num_batches += 1
+            self.scheduler.step()
+            train_loss = total / max(num_batches, 1)
+            val_metrics, val_loss = self.evaluate(val_loader)
+            score = metrics_for_selection(val_metrics, self.selection_metric)
+            self.history.append(
+                {
+                    "epoch": epoch,
+                    "train_loss": train_loss,
+                    "train_cls": cls / max(num_batches, 1),
+                    "train_align": align / max(num_batches, 1),
+                    "train_aux": aux / max(num_batches, 1),
+                    "val_loss": val_loss,
+                    **val_metrics["macro"],
+                }
+            )
+            self.logger.info(
+                f"[Fold {self.fold_id}][Ep {epoch:02d}] train={train_loss:.4f} "
+                f"val={val_loss:.4f} macro_AUPRC={val_metrics['macro']['macro_AUPRC']:.4f} "
+                f"macro_AUC={val_metrics['macro']['macro_AUC']:.4f}"
+            )
+            if score > self.best_score:
+                self.best_score = score
+                self.best_state = {"epoch": epoch, "model": self.model.state_dict(), "metrics": val_metrics}
+                self._save_checkpoint()
+                patience_counter = 0
+            else:
+                patience_counter += 1
+                if patience_counter >= self.patience:
+                    self.logger.info(f"Early stopping at epoch {epoch + 1} (patience={self.patience})")
+                    break
+        if self.best_state:
+            self.model.load_state_dict(self.best_state["model"])
+        self._save_history()
+        return self.best_score
+
+    @torch.no_grad()
+    def evaluate(self, loader):
+        self.model.eval()
+        total_loss = 0.0
+        all_scores, all_labels, all_masks = [], [], []
+        for batch in loader:
+            batch = self._move_batch(batch)
+            out = self.model(batch)
+            loss = self._compute_loss(out, batch)
+            total_loss += float(loss["total"].item())
+            all_scores.append(torch.sigmoid(out["logits"]).cpu().numpy())
+            all_labels.append(batch["targets"].cpu().numpy())
+            all_masks.append(batch["target_masks"].cpu().numpy())
+        scores = np.vstack(all_scores) if all_scores else np.zeros((0, len(self.horizon_keys)), dtype=np.float32)
+        labels = np.vstack(all_labels) if all_labels else np.zeros_like(scores)
+        masks = np.vstack(all_masks) if all_masks else np.zeros_like(scores)
+        metrics = compute_multihorizon_metrics(labels, masks, scores, self.horizon_keys, threshold=self.threshold)
+        return metrics, total_loss / max(len(loader), 1)
+
+    @torch.no_grad()
+    def save_predictions(self, loader, meta_df: pd.DataFrame):
+        self.model.eval()
+        all_scores, all_labels, all_masks, all_idxs = [], [], [], []
+        for batch in loader:
+            batch = self._move_batch(batch)
+            out = self.model(batch)
+            all_scores.append(torch.sigmoid(out["logits"]).cpu().numpy())
+            all_labels.append(batch["targets"].cpu().numpy())
+            all_masks.append(batch["target_masks"].cpu().numpy())
+            all_idxs.extend(batch["idx"].cpu().numpy().astype(np.int64).tolist())
+        if not all_scores:
+            return
+        df = build_prediction_frame(
+            idxs=np.asarray(all_idxs, dtype=np.int64),
+            labels=np.vstack(all_labels),
+            masks=np.vstack(all_masks),
+            scores=np.vstack(all_scores),
+            horizon_keys=self.horizon_keys,
+            meta_df=meta_df,
+            threshold=self.threshold,
+        )
+        df.to_csv(os.path.join(self.pred_dir, f"preds_fold_{self.fold_id}.csv"), index=False)
+
+    def _save_checkpoint(self):
+        path = os.path.join(self.model_dir, f"{self.model_name}_fold_{self.fold_id}_best.pth")
+        torch.save(self.best_state, path)
+        self.logger.info(f"Saved best checkpoint to: {path}")
+
+    def _save_history(self):
+        pd.DataFrame(self.history).to_csv(os.path.join(self.res_dir, f"history_fold_{self.fold_id}.csv"), index=False)
+        if self.best_state:
+            save_multihorizon_metrics(self.best_state["metrics"], self.res_dir, prefix="val", fold_id=self.fold_id)
+
+def build_carer_model(
+    config: dict,
+    num_icd_codes: int,
+    num_lab_items: int,
+    demo_input_dim: int,
+    output_dim: int | None = None,
+):
     model_cfg = config["model"]
     model_type = str(model_cfg.get("type", "carer")).strip().lower()
     pretrained_kwargs = dict(model_cfg.get("pretrained_kwargs", {}) or {})
@@ -1073,7 +1377,7 @@ def build_carer_model(config: dict, num_icd_codes: int, num_lab_items: int, demo
         num_icd_codes=num_icd_codes,
         num_lab_items=num_lab_items,
         demo_input_dim=demo_input_dim,
-        num_classes=1,
+        num_classes=int(output_dim if output_dim is not None else model_cfg.get("output_dim", 1)),
         embed_dim=int(model_cfg.get("icd_embed_dim", 64)),
         hidden_dim=int(model_cfg.get("hidden_dim", 256)),
         dropout=float(model_cfg.get("dropout", 0.3)),
@@ -1122,6 +1426,8 @@ def build_carer_model(config: dict, num_icd_codes: int, num_lab_items: int, demo
                 config["training"].get("contrastive_temperature", 0.10)
             ),
             timeline_margin=float(config["training"].get("timeline_margin", 0.10)),
+            use_horizon_conditioned_gate=bool(model_cfg.get("use_horizon_conditioned_gate", False)),
+            horizon_days=list(config.get("task", {}).get("horizons_days", [])),
         )
     if model_type == "timeaware_grounded_carer":
         return TimeAwareGroundedCARERModel(

@@ -46,6 +46,8 @@ class PersistentEpisodicEvidenceModule(nn.Module):
         dropout: float = 0.3,
         use_persistent_stream: bool = True,
         use_episodic_stream: bool = True,
+        num_horizons: int = 1,
+        use_horizon_conditioned_gate: bool = False,
     ):
         super().__init__()
         if not (use_persistent_stream or use_episodic_stream):
@@ -53,6 +55,8 @@ class PersistentEpisodicEvidenceModule(nn.Module):
         self.hidden_dim = hidden_dim
         self.use_persistent_stream = use_persistent_stream
         self.use_episodic_stream = use_episodic_stream
+        self.num_horizons = max(1, int(num_horizons))
+        self.use_horizon_conditioned_gate = bool(use_horizon_conditioned_gate and self.num_horizons > 1)
 
         self.persistent_gru = nn.GRU(
             input_size=hidden_dim,
@@ -73,6 +77,17 @@ class PersistentEpisodicEvidenceModule(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(hidden_dim, 1),
         )
+        if self.use_horizon_conditioned_gate:
+            self.horizon_embed = nn.Embedding(self.num_horizons, hidden_dim)
+            self.horizon_gate = nn.Sequential(
+                nn.Linear(hidden_dim * 4 + 3, hidden_dim),
+                nn.ReLU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim, 1),
+            )
+        else:
+            self.horizon_embed = None
+            self.horizon_gate = None
 
         # Patient head consumes [fused_state, persistent_state, episodic_state]
         self.patient_head = nn.Sequential(
@@ -136,31 +151,66 @@ class PersistentEpisodicEvidenceModule(nn.Module):
 
         # ---- Adaptive evidence gate ---------------------------------------------
         time_summary = self._time_summary(recency_days, visit_mask)
-        gate_logit = self.gate(
-            torch.cat([overall_state, persistent_state, episodic_state, time_summary], dim=-1)
+        base_gate_input = torch.cat(
+            [overall_state, persistent_state, episodic_state, time_summary], dim=-1
         )
-        if not self.use_episodic_stream:
-            gate_value = torch.ones_like(gate_logit)
-        elif not self.use_persistent_stream:
-            gate_value = torch.zeros_like(gate_logit)
+        if self.use_horizon_conditioned_gate and self.horizon_gate is not None:
+            bsz = visit_states.size(0)
+            horizon_ids = torch.arange(self.num_horizons, device=visit_states.device)
+            horizon_emb = self.horizon_embed(horizon_ids).unsqueeze(0).expand(bsz, -1, -1)
+            base = base_gate_input.unsqueeze(1).expand(-1, self.num_horizons, -1)
+            gate_logit = self.horizon_gate(torch.cat([base, horizon_emb], dim=-1)).squeeze(-1)
+            if not self.use_episodic_stream:
+                gate_value = torch.ones_like(gate_logit)
+            elif not self.use_persistent_stream:
+                gate_value = torch.zeros_like(gate_logit)
+            else:
+                gate_value = torch.sigmoid(gate_logit)
+
+            gate_exp = gate_value.unsqueeze(-1)
+            fused_attention = (
+                gate_exp * persistent_attention.unsqueeze(1)
+                + (1.0 - gate_exp) * episodic_attention.unsqueeze(1)
+            )
+            fused_attention = fused_attention * visit_mask.unsqueeze(1).float()
+            fused_attention = fused_attention / fused_attention.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            fused_state = torch.einsum("bht,btd->bhd", fused_attention, visit_states)
+
+            persistent_for_head = persistent_state
+            episodic_for_head = episodic_state
+            if not self.use_persistent_stream:
+                persistent_for_head = torch.zeros_like(persistent_for_head)
+            if not self.use_episodic_stream:
+                episodic_for_head = torch.zeros_like(episodic_for_head)
+            persistent_h = persistent_for_head.unsqueeze(1).expand(-1, self.num_horizons, -1)
+            episodic_h = episodic_for_head.unsqueeze(1).expand(-1, self.num_horizons, -1)
+            patient_hidden = self.patient_head(
+                torch.cat([fused_state, persistent_h, episodic_h], dim=-1)
+            )
         else:
-            gate_value = torch.sigmoid(gate_logit)
+            gate_logit = self.gate(base_gate_input)
+            if not self.use_episodic_stream:
+                gate_value = torch.ones_like(gate_logit)
+            elif not self.use_persistent_stream:
+                gate_value = torch.zeros_like(gate_logit)
+            else:
+                gate_value = torch.sigmoid(gate_logit)
 
-        fused_attention = gate_value * persistent_attention + (1.0 - gate_value) * episodic_attention
-        fused_attention = fused_attention * visit_mask.float()
-        fused_attention = fused_attention / fused_attention.sum(dim=-1, keepdim=True).clamp_min(1e-6)
-        fused_state = torch.sum(fused_attention.unsqueeze(-1) * visit_states, dim=1)
+            fused_attention = gate_value * persistent_attention + (1.0 - gate_value) * episodic_attention
+            fused_attention = fused_attention * visit_mask.float()
+            fused_attention = fused_attention / fused_attention.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            fused_state = torch.sum(fused_attention.unsqueeze(-1) * visit_states, dim=1)
 
-        # When a stream is ablated, zero the corresponding pooled state so it
-        # contributes neither through the gate nor through the patient head.
-        if not self.use_persistent_stream:
-            persistent_state = torch.zeros_like(persistent_state)
-        if not self.use_episodic_stream:
-            episodic_state = torch.zeros_like(episodic_state)
+            # When a stream is ablated, zero the corresponding pooled state so it
+            # contributes neither through the gate nor through the patient head.
+            if not self.use_persistent_stream:
+                persistent_state = torch.zeros_like(persistent_state)
+            if not self.use_episodic_stream:
+                episodic_state = torch.zeros_like(episodic_state)
 
-        patient_hidden = self.patient_head(
-            torch.cat([fused_state, persistent_state, episodic_state], dim=-1)
-        )
+            patient_hidden = self.patient_head(
+                torch.cat([fused_state, persistent_state, episodic_state], dim=-1)
+            )
         return {
             "persistent_seq": persistent_seq,
             "residual_states": residual_states,
@@ -205,6 +255,8 @@ class LatentTemporalEvidenceCARERModel(nn.Module):
         decorrelation_weight: float = 0.01,
         contrastive_temperature: float = 0.10,
         timeline_margin: float = 0.10,
+        use_horizon_conditioned_gate: bool = False,
+        horizon_days: list[int] | None = None,
         pretrained_kwargs: dict | None = None,
     ):
         super().__init__()
@@ -222,6 +274,9 @@ class LatentTemporalEvidenceCARERModel(nn.Module):
         self.decorrelation_weight = float(decorrelation_weight)
         self.contrastive_temperature = float(contrastive_temperature)
         self.timeline_margin = float(timeline_margin)
+        self.num_classes = int(num_classes)
+        self.use_horizon_conditioned_gate = bool(use_horizon_conditioned_gate and self.num_classes > 1)
+        self.horizon_days = list(horizon_days or [])
 
         self.struct_enc = HiTANetStructuredEncoder(
             num_icd_codes=num_icd_codes,
@@ -287,9 +342,11 @@ class LatentTemporalEvidenceCARERModel(nn.Module):
             dropout=dropout,
             use_persistent_stream=self.use_persistent_stream,
             use_episodic_stream=self.use_episodic_stream,
+            num_horizons=self.num_classes,
+            use_horizon_conditioned_gate=self.use_horizon_conditioned_gate,
         )
         self.consistency_head = nn.Linear(hidden_dim, 1)
-        self.classifier = nn.Linear(hidden_dim, num_classes)
+        self.classifier = nn.Linear(hidden_dim, 1 if self.use_horizon_conditioned_gate else num_classes)
 
     # ------------------------------------------------------------------
     # Helpers
@@ -502,10 +559,15 @@ class LatentTemporalEvidenceCARERModel(nn.Module):
             recency_days=recency_days,
         )
         patient_hidden = evidence_out["patient_hidden"]
-        logits = self.classifier(patient_hidden)
+        if self.use_horizon_conditioned_gate:
+            logits = self.classifier(patient_hidden).squeeze(-1)
+            z_e_for_alignment = patient_hidden.mean(dim=1)
+        else:
+            logits = self.classifier(patient_hidden)
+            z_e_for_alignment = patient_hidden
         if not self.use_rationale:
             # Without a rationale branch the alignment loss collapses by design.
-            z_r_cls = patient_hidden
+            z_r_cls = z_e_for_alignment
 
         raw_aux_losses, aux_loss_weights = self._compute_auxiliary_losses(
             contrastive_visit_states=structured_visit_states,
@@ -522,11 +584,15 @@ class LatentTemporalEvidenceCARERModel(nn.Module):
         # CARER variants: index 0 = episodic (acute/local), index 1 = persistent
         # (chronic/global).  evidence_gate is the persistent share g.
         evidence_gate = evidence_out["evidence_gate"]
-        visit_attention_gate = torch.cat([1.0 - evidence_gate, evidence_gate], dim=-1)
+        if evidence_gate.dim() == 2:
+            gate_for_display = evidence_gate.mean(dim=1, keepdim=True)
+        else:
+            gate_for_display = evidence_gate
+        visit_attention_gate = torch.cat([1.0 - gate_for_display, gate_for_display], dim=-1)
 
         out = {
             "logits": logits,
-            "z_e": patient_hidden,
+            "z_e": z_e_for_alignment,
             "z_r": z_r_cls,
             "visit_attention_local": evidence_out["episodic_attention"],
             "visit_attention_global": evidence_out["persistent_attention"],
