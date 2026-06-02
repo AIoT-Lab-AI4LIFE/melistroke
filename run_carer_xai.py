@@ -15,12 +15,14 @@ VALID_SELECTIONS = {
     "borderline",
     "errors",
     "high_conf_errors",
+    "hard_negative_fp",
+    "hard_negative_top_risk",
 }
 
 SELECTION_SUITES = {
-    "important": ["top_risk", "fn", "fp", "borderline"],
+    "important": ["top_risk", "fn", "fp", "borderline", "hard_negative_fp"],
     "buckets": ["tp", "fp", "fn", "tn"],
-    "comprehensive": ["top_risk", "tp", "fp", "fn", "borderline"],
+    "comprehensive": ["top_risk", "tp", "fp", "fn", "borderline", "hard_negative_fp", "hard_negative_top_risk"],
 }
 
 
@@ -77,6 +79,8 @@ def main() -> None:
             "borderline",
             "errors",
             "high_conf_errors",
+            "hard_negative_fp",
+            "hard_negative_top_risk",
         ],
         help=(
             "Which prediction subset to analyze. TP/FP/FN/TN are computed with "
@@ -88,21 +92,27 @@ def main() -> None:
         default="none",
         choices=["none", "important", "buckets", "comprehensive"],
         help=(
-            "Run several useful selections in one command. important=top_risk,fn,fp,borderline; "
-            "buckets=tp,fp,fn,tn; comprehensive=top_risk,tp,fp,fn,borderline."
+            "Run several useful selections in one command. important=top_risk,fn,fp,borderline,hard_negative_fp; "
+            "buckets=tp,fp,fn,tn; comprehensive adds hard_negative_fp and hard_negative_top_risk."
         ),
     )
     parser.add_argument(
         "--suite-selections",
         type=str,
         default=None,
-        help="Comma-separated custom suite, e.g. top_risk,fn,fp,borderline.",
+        help="Comma-separated custom suite, e.g. top_risk,fn,fp,borderline,hard_negative_fp.",
     )
     parser.add_argument(
         "--output-tag",
         type=str,
         default=None,
-        help="Optional output subfolder under xai/fold_<k>. Suite mode auto-tags each selection.",
+        help="Optional output subfolder under xai/fold_<k>/<horizon>. Suite mode auto-tags each selection.",
+    )
+    parser.add_argument(
+        "--horizon",
+        type=str,
+        default="auto",
+        help="Multi-horizon key to explain, e.g. stroke_30d or 30d. Use all for every horizon.",
     )
     parser.add_argument(
         "--max-samples",
@@ -200,6 +210,7 @@ def main() -> None:
             output_tag=output_tag,
             sample_idx=args.sample_idx,
             patient_id=args.patient_id,
+            horizon=args.horizon,
         )
 
 

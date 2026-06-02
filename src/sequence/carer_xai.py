@@ -17,6 +17,7 @@ from src.sequence.benchmark_cv import iter_grouped_cv_splits
 from src.sequence.carer_benchmark import (
     CANONICAL_RACE_CATEGORIES,
     CARERBenchmarkDataset,
+    HARD_NEGATIVE_TAG_NAMES,
     build_carer_model,
     compute_lab_stats,
     load_carer_benchmark_bundle,
@@ -29,6 +30,7 @@ from src.sequence.classification_utils import (
     resolve_positive_labels,
     resolve_task_num_classes,
 )
+from src.sequence.multihorizon import is_multihorizon_config, resolve_horizon_keys
 from src.utils import set_seed, setup_logger
 
 
@@ -49,6 +51,8 @@ class XAISelection:
     output_tag: str | None
     sample_idx: int | None
     patient_id: int | None
+    horizon_key: str | None
+    horizon_index: int | None
 
 
 @dataclass(frozen=True)
@@ -83,6 +87,7 @@ def run_carer_xai(
     output_tag: str | None = None,
     sample_idx: int | None = None,
     patient_id: int | None = None,
+    horizon: str = "auto",
 ) -> dict:
     with open(config_path, "r") as handle:
         config = yaml.safe_load(handle)
@@ -97,11 +102,17 @@ def run_carer_xai(
         **config.get("rationale", {}),
         **exp_cfg.get("rationale", {}),
     }
-    task_num_classes = resolve_task_num_classes(
-        config, fallback=int(config["model"].get("num_classes", 2))
-    )
-    if task_num_classes != 2:
-        raise ValueError("CARER XAI currently supports only binary classification.")
+    multihorizon = is_multihorizon_config(config)
+    horizon_keys = resolve_horizon_keys(config) if multihorizon else []
+    if multihorizon:
+        config["model"]["num_classes"] = len(horizon_keys)
+        config["model"]["num_horizons"] = len(horizon_keys)
+    else:
+        task_num_classes = resolve_task_num_classes(
+            config, fallback=int(config["model"].get("num_classes", 2))
+        )
+        if task_num_classes != 2:
+            raise ValueError("CARER XAI currently supports binary classification or multi-horizon binary tasks.")
 
     set_seed(int(config["cv"]["random_state"]))
 
@@ -113,40 +124,134 @@ def run_carer_xai(
         model_pretrained_kwargs.setdefault("local_files_only", True)
         config["model"]["pretrained_kwargs"] = model_pretrained_kwargs
 
-    selection_cfg = XAISelection(
-        selection=str(selection).lower().strip(),
-        max_samples=int(max_samples),
-        enable_visit_ablation=bool(enable_visit_ablation),
-        top_k_tokens=int(top_k_tokens),
-        prefer_local_hf_cache=bool(prefer_local_hf_cache),
-        threshold_strategy=str(threshold_strategy).lower().strip(),
-        decision_threshold=(
-            None if decision_threshold is None else float(decision_threshold)
-        ),
-        target_fpr=float(target_fpr),
-        top_risk_fraction=float(top_risk_fraction),
-        output_tag=_normalize_output_tag(output_tag),
-        sample_idx=None if sample_idx is None else int(sample_idx),
-        patient_id=None if patient_id is None else int(patient_id),
+    base_selection = {
+        "selection": str(selection).lower().strip(),
+        "max_samples": int(max_samples),
+        "enable_visit_ablation": bool(enable_visit_ablation),
+        "top_k_tokens": int(top_k_tokens),
+        "prefer_local_hf_cache": bool(prefer_local_hf_cache),
+        "threshold_strategy": str(threshold_strategy).lower().strip(),
+        "decision_threshold": None if decision_threshold is None else float(decision_threshold),
+        "target_fpr": float(target_fpr),
+        "top_risk_fraction": float(top_risk_fraction),
+        "output_tag": _normalize_output_tag(output_tag),
+        "sample_idx": None if sample_idx is None else int(sample_idx),
+        "patient_id": None if patient_id is None else int(patient_id),
+    }
+    requested_horizons = _resolve_requested_horizons(
+        horizon=horizon,
+        horizon_keys=horizon_keys,
+        multihorizon=multihorizon,
     )
     fold_token = str(fold_id).strip().lower()
-    if fold_token == "all":
-        return _run_all_folds_xai(
-            config=config,
-            config_path=config_path,
-            experiment=experiment,
-            selection=selection_cfg,
+    summaries: dict[str, dict] = {}
+    for horizon_key, horizon_index in requested_horizons:
+        selection_cfg = XAISelection(
+            **base_selection,
+            horizon_key=horizon_key,
+            horizon_index=horizon_index,
         )
+        if fold_token == "all":
+            summary = _run_all_folds_xai(
+                config=config,
+                config_path=config_path,
+                experiment=experiment,
+                selection=selection_cfg,
+            )
+        else:
+            result = _run_single_fold_xai(
+                config=config,
+                config_path=config_path,
+                experiment=experiment,
+                fold_id=int(fold_id),
+                selection=selection_cfg,
+            )
+            summary = result.summary
+        summaries[horizon_key or "binary"] = summary
 
-    result = _run_single_fold_xai(
+    if len(summaries) == 1:
+        return next(iter(summaries.values()))
+    aggregate = {
+        "experiment": experiment,
+        "fold": fold_token,
+        "selection": base_selection["selection"],
+        "output_tag": base_selection["output_tag"],
+        "num_horizons": len(summaries),
+        "horizons": summaries,
+    }
+    _write_horizon_bundle_summary(
         config=config,
-        config_path=config_path,
         experiment=experiment,
-        fold_id=int(fold_id),
-        selection=selection_cfg,
+        fold_token=fold_token,
+        output_tag=base_selection["output_tag"],
+        summary=aggregate,
     )
-    return result.summary
+    return aggregate
 
+
+def _resolve_requested_horizons(
+    horizon: str,
+    horizon_keys: list[str],
+    multihorizon: bool,
+) -> list[tuple[str | None, int | None]]:
+    if not multihorizon:
+        return [(None, None)]
+    if not horizon_keys:
+        raise ValueError("Multi-horizon XAI requires non-empty horizon keys.")
+    raw = str(horizon or "auto").strip().lower()
+    if raw in {"all", "*"}:
+        return [(key, idx) for idx, key in enumerate(horizon_keys)]
+    if raw in {"auto", "default"}:
+        preferred = "stroke_30d"
+        if preferred in horizon_keys:
+            return [(preferred, horizon_keys.index(preferred))]
+        return [(horizon_keys[0], 0)]
+
+    aliases = {key.lower(): key for key in horizon_keys}
+    for key in horizon_keys:
+        suffix = key.lower().replace("stroke_", "")
+        aliases[suffix] = key
+        aliases[suffix.replace("d", "")] = key
+    if raw not in aliases:
+        raise ValueError(
+            f"Unsupported horizon='{horizon}'. Choose one of {horizon_keys}, "
+            "short aliases like 30d, or all."
+        )
+    key = aliases[raw]
+    return [(key, horizon_keys.index(key))]
+
+
+def _write_horizon_bundle_summary(
+    config: dict,
+    experiment: str,
+    fold_token: str,
+    output_tag: str | None,
+    summary: dict,
+) -> None:
+    output_dir = Path(config["paths"]["root_output_dir"]) / experiment
+    scope = "all_folds" if str(fold_token).lower() == "all" else f"fold_{int(fold_token)}"
+    out_dir = output_dir / "xai" / scope / "all_horizons"
+    if output_tag:
+        out_dir = out_dir / output_tag
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(out_dir / "summary.json", summary)
+    rows = []
+    for horizon_key, payload in (summary.get("horizons") or {}).items():
+        operating = payload.get("operating_context", {}) if isinstance(payload, dict) else {}
+        score = payload.get("score_summary", {}) if isinstance(payload, dict) else {}
+        rows.append({
+            "horizon_key": horizon_key,
+            "num_samples": payload.get("num_samples") if isinstance(payload, dict) else None,
+            "threshold": operating.get("threshold"),
+            "prevalence": operating.get("prevalence"),
+            "positive_precision": operating.get("positive_precision"),
+            "positive_recall": operating.get("positive_recall"),
+            "false_positive_rate": operating.get("false_positive_rate"),
+            "score_median": score.get("median"),
+            "score_p75": score.get("p75"),
+            "score_max": score.get("max"),
+        })
+    _write_dataframe(out_dir / "horizon_summary.csv", pd.DataFrame(rows))
 
 def _run_all_folds_xai(
     config: dict,
@@ -156,6 +261,8 @@ def _run_all_folds_xai(
 ) -> dict:
     output_dir = Path(config["paths"]["root_output_dir"]) / experiment
     aggregate_dir = output_dir / "xai" / "all_folds"
+    if selection.horizon_key:
+        aggregate_dir = aggregate_dir / selection.horizon_key
     if selection.output_tag:
         aggregate_dir = aggregate_dir / selection.output_tag
     aggregate_dir.mkdir(parents=True, exist_ok=True)
@@ -164,7 +271,11 @@ def _run_all_folds_xai(
         f"carer_xai_{experiment}_all_folds",
     )
     logger.info("Loaded config: %s", config_path)
-    logger.info("Running aggregate XAI for experiment=%s across all folds", experiment)
+    logger.info(
+        "Running aggregate XAI for experiment=%s horizon=%s across all folds",
+        experiment,
+        selection.horizon_key or "binary",
+    )
 
     completed: list[FoldXAIResult] = []
     total_folds = int(config["cv"]["n_folds"])
@@ -216,23 +327,41 @@ def _run_single_fold_xai(
 ) -> FoldXAIResult:
     output_dir = Path(config["paths"]["root_output_dir"]) / experiment
     xai_dir = output_dir / "xai" / f"fold_{int(fold_id)}"
+    if selection.horizon_key:
+        xai_dir = xai_dir / selection.horizon_key
     if selection.output_tag:
         xai_dir = xai_dir / selection.output_tag
     xai_dir.mkdir(parents=True, exist_ok=True)
     logger = setup_logger(str(xai_dir / "logs"), f"carer_xai_{experiment}_fold_{fold_id}")
     logger.info("Loaded config: %s", config_path)
-    logger.info("Running XAI for experiment=%s fold=%s", experiment, fold_id)
+    logger.info(
+        "Running XAI for experiment=%s fold=%s horizon=%s",
+        experiment,
+        fold_id,
+        selection.horizon_key or "binary",
+    )
 
     bundle = load_carer_benchmark_bundle(config)
-    positive_labels = resolve_positive_labels(config)
-    y = remap_stroke_labels(
-        bundle.y_raw,
-        resolve_task_num_classes(config, fallback=int(config["model"].get("num_classes", 2))),
-        positive_labels=positive_labels,
-    )
-    _ = _align_meta_with_task_labels(bundle.meta_df, bundle.y_raw, y)
+    multihorizon = is_multihorizon_config(config)
+    horizon_keys = resolve_horizon_keys(config) if multihorizon else []
+    if multihorizon:
+        if bundle.y_masks is None:
+            raise ValueError("Multi-horizon CARER XAI requires bundle.y_masks.")
+        y = bundle.y_raw.astype(np.float32)
+        y_masks = bundle.y_masks.astype(np.float32)
+        split_y = y[:, -1].astype(np.int64)
+    else:
+        positive_labels = resolve_positive_labels(config)
+        y = remap_stroke_labels(
+            bundle.y_raw,
+            resolve_task_num_classes(config, fallback=int(config["model"].get("num_classes", 2))),
+            positive_labels=positive_labels,
+        )
+        y_masks = None
+        split_y = y
+        _ = _align_meta_with_task_labels(bundle.meta_df, bundle.y_raw, y)
 
-    split = _resolve_fold_split(config, y, bundle.groups, fold_id=int(fold_id))
+    split = _resolve_fold_split(config, split_y, bundle.groups, fold_id=int(fold_id))
     train_records = _select_records(bundle.records, split.train_idx)
     test_records = _select_records(bundle.records, split.test_idx)
 
@@ -265,6 +394,7 @@ def _run_single_fold_xai(
     test_ds = CARERBenchmarkDataset(
         records=test_records,
         labels=y[split.test_idx],
+        label_masks=None if y_masks is None else y_masks[split.test_idx],
         meta_idx=split.test_idx,
         icd_codes=bundle.icd_codes,
         include_icd_other_bucket=bundle.include_icd_other_bucket,
@@ -280,6 +410,7 @@ def _run_single_fold_xai(
         note_sources=note_sources,
         note_char_per_visit=note_char_per_visit,
         note_mode=note_mode,
+        horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
     )
     collate_fn = make_collate(
         tokenizer,
@@ -294,6 +425,7 @@ def _run_single_fold_xai(
         num_icd_codes=len(bundle.icd_codes) + int(bundle.include_icd_other_bucket),
         num_lab_items=len(bundle.lab_names),
         demo_input_dim=1 + 2 + len(CANONICAL_RACE_CATEGORIES),
+        output_dim=len(horizon_keys) if multihorizon else None,
     )
     checkpoint_path = output_dir / "models" / f"carer_fold_{int(fold_id)}_best.pth"
     if not checkpoint_path.exists():
@@ -381,6 +513,10 @@ class CARERXAIAnalyzer:
         self.operating_context = dict(operating_context or {})
         self.model_type = str(config.get("model", {}).get("type", "carer")).strip().lower()
         self.use_rationale = bool(config.get("rationale", {}).get("enabled", True))
+        self.multihorizon = is_multihorizon_config(config)
+        self.horizon_keys = resolve_horizon_keys(config) if self.multihorizon else []
+        self.horizon_key = selection.horizon_key
+        self.horizon_index = selection.horizon_index
         requested_device = str(config["training"].get("device", "cuda")).lower()
         if requested_device == "cuda" and torch.cuda.is_available():
             self.device = torch.device("cuda")
@@ -400,7 +536,7 @@ class CARERXAIAnalyzer:
     def explain_sample(self, batch: dict, record: dict, meta_idx: int) -> dict:
         batch = self._move_batch(batch)
         full_prob, full_out = self._forward_prob(batch, return_explanations=True)
-        y_true = int(batch["targets"].view(-1)[0].item())
+        y_true, target_mask = self._target_for_horizon(batch)
         y_pred = int(full_prob >= self.decision_threshold)
         y_pred_at_0_5 = int(full_prob >= 0.5)
 
@@ -421,7 +557,13 @@ class CARERXAIAnalyzer:
             "y_pred_at_0_5": y_pred_at_0_5,
             "decision_threshold": float(self.decision_threshold),
             "prediction_bucket": _prediction_bucket(y_true, y_pred),
+            "target_mask": int(target_mask),
+            "horizon_key": self.horizon_key or "binary",
+            "horizon_index": None if self.horizon_index is None else int(self.horizon_index),
             "pred_prob_stroke": float(full_prob),
+            "pred_prob_horizon": float(full_prob),
+            "risk_by_horizon": self._risk_by_horizon(full_out),
+            "hard_negative_tags": self._extract_hard_negative_tags(batch, record),
             "history_length": int(len(record.get("__input_visits_truncated__", record.get("input_visits", [])))),
             "modality_ablation": modality,
             "structured_group_ablation": structured_groups,
@@ -452,8 +594,56 @@ class CARERXAIAnalyzer:
     @torch.no_grad()
     def _forward_prob(self, batch: dict, return_explanations: bool = False) -> tuple[float, dict]:
         out = self.model(batch, return_explanations=return_explanations)
-        prob = float(torch.sigmoid(out["logits"]).view(-1)[0].item())
+        scores = out.get("probabilities")
+        if scores is None:
+            scores = torch.sigmoid(out["logits"])
+        prob = self._score_for_horizon(scores)
         return prob, out
+
+    def _score_for_horizon(self, scores: torch.Tensor) -> float:
+        scores = scores.detach()
+        if scores.dim() == 0:
+            return float(scores.item())
+        row = scores[0]
+        if row.dim() == 0:
+            return float(row.item())
+        if self.horizon_index is not None:
+            return float(row[int(self.horizon_index)].item())
+        if row.numel() == 2 and not self.multihorizon:
+            return float(row[1].item())
+        return float(row.reshape(-1)[0].item())
+
+    def _target_for_horizon(self, batch: dict) -> tuple[int, int]:
+        targets = batch["targets"]
+        masks = batch.get("target_masks")
+        if self.horizon_index is not None and targets.dim() >= 2:
+            h = int(self.horizon_index)
+            y_true = int(targets[0, h].item())
+            target_mask = int(masks[0, h].item()) if masks is not None and masks.dim() >= 2 else 1
+            return y_true, target_mask
+        y_true = int(targets.view(-1)[0].item())
+        target_mask = int(masks.view(-1)[0].item()) if masks is not None else 1
+        return y_true, target_mask
+
+    def _risk_by_horizon(self, out: dict) -> dict[str, float]:
+        if not self.multihorizon:
+            return {}
+        scores = out.get("probabilities")
+        if scores is None:
+            scores = torch.sigmoid(out["logits"])
+        if scores.dim() < 2:
+            return {}
+        row = scores[0].detach().cpu().view(-1).numpy().astype(float)
+        return {key: float(row[i]) for i, key in enumerate(self.horizon_keys[: len(row)])}
+
+    def _extract_hard_negative_tags(self, batch: dict, record: dict) -> dict[str, bool]:
+        tags = record.get("hard_negative_tags", {}) or {}
+        out = {name: bool(tags.get(name, False)) for name in HARD_NEGATIVE_TAG_NAMES}
+        tensor = batch.get("hard_negative_tags")
+        if tensor is not None and tensor.numel() >= len(HARD_NEGATIVE_TAG_NAMES):
+            values = tensor[0].detach().cpu().view(-1).tolist()
+            out.update({name: bool(values[i] >= 0.5) for i, name in enumerate(HARD_NEGATIVE_TAG_NAMES)})
+        return out
 
     def _compute_modality_ablation(self, batch: dict, full_prob: float) -> dict:
         ablations = {}
@@ -554,22 +744,78 @@ class CARERXAIAnalyzer:
             return ablated
         raise ValueError(f"Unsupported ablation target: {name}")
 
+    def _slice_visit_values(self, value: torch.Tensor, num_visits: int) -> np.ndarray:
+        row = value[0].detach()
+        if row.dim() == 2:
+            if self.horizon_index is not None and int(self.horizon_index) < row.size(0):
+                row = row[int(self.horizon_index)]
+            else:
+                row = row.mean(dim=0)
+        elif row.dim() > 2:
+            row = row.reshape(-1, row.size(-1))[0]
+        return row[:num_visits].detach().cpu().numpy().astype(float)
+
+    def _slice_gate_values(self, value: torch.Tensor) -> list[float]:
+        row = value[0].detach()
+        if row.dim() == 2:
+            if self.horizon_index is not None and int(self.horizon_index) < row.size(0):
+                row = row[int(self.horizon_index)]
+            else:
+                row = row.mean(dim=0)
+        elif row.dim() > 2:
+            row = row.reshape(-1, row.size(-1))[0]
+        return [float(v) for v in row.detach().cpu().view(-1).tolist()]
+
+    def _scalar_horizon_value(self, value: torch.Tensor) -> float:
+        row = value[0].detach().view(-1)
+        if self.horizon_index is not None and int(self.horizon_index) < row.numel():
+            return float(row[int(self.horizon_index)].item())
+        return float(row[0].item())
+
+    def _visit_weights(self, out: dict, num_visits: int) -> np.ndarray:
+        fused = out.get("visit_attention_fused")
+        if fused is not None:
+            return self._slice_visit_values(fused, num_visits)
+        return np.ones((num_visits,), dtype=np.float32) / max(num_visits, 1)
+
     def _extract_visit_attention(self, out: dict, batch: dict) -> dict | None:
-        if "visit_attention_fused" not in out:
+        if not any(name in out for name in ("visit_attention_fused", "visit_attention_local", "visit_attention_global")):
             return None
         visit_mask = batch["visit_mask"][0].bool().cpu().numpy()
         num_visits = int(visit_mask.sum())
-        result = {
-            "local": out["visit_attention_local"][0, :num_visits].detach().cpu().tolist(),
-            "global": out["visit_attention_global"][0, :num_visits].detach().cpu().tolist(),
-            "fused": out["visit_attention_fused"][0, :num_visits].detach().cpu().tolist(),
+        result: dict[str, object] = {}
+        tensor_map = {
+            "local": out.get("visit_attention_local"),
+            "global": out.get("visit_attention_global"),
+            "fused": out.get("visit_attention_fused"),
         }
+        for key, value in tensor_map.items():
+            if value is not None:
+                result[key] = self._slice_visit_values(value, num_visits).tolist()
+
+        stream_gate = out.get("stream_gate")
+        if stream_gate is not None:
+            gate_values = self._slice_gate_values(stream_gate)
+            result["gate_values"] = gate_values
+            if len(gate_values) >= 3:
+                result["gate_chronic"] = gate_values[0]
+                result["gate_acute"] = gate_values[1]
+                result["gate_historical"] = gate_values[2]
+            return result
+
+        evidence_gate = out.get("evidence_gate")
+        if evidence_gate is not None:
+            persistent = self._scalar_horizon_value(evidence_gate)
+            result["gate_values"] = [float(1.0 - persistent), float(persistent)]
+            result["gate_local"] = float(1.0 - persistent)
+            result["gate_global"] = float(persistent)
+            return result
+
         gate = out.get("visit_attention_gate")
         if gate is not None:
-            gate_values = gate[0].detach().cpu().tolist()
-            result["gate_values"] = [float(value) for value in gate_values]
+            gate_values = self._slice_gate_values(gate)
+            result["gate_values"] = gate_values
             if self.model_type == "chrono_concept_carer" and len(gate_values) >= 2:
-                # ChronoConcept emits [chronic/global, acute/local], unlike the other variants.
                 result["gate_global"] = float(gate_values[0])
                 result["gate_local"] = float(gate_values[1])
             elif len(gate_values) >= 2:
@@ -593,12 +839,7 @@ class CARERXAIAnalyzer:
 
         visit_mask = batch["visit_mask"][0].bool()
         num_visits = int(visit_mask.sum().item())
-        fused = out.get("visit_attention_fused")
-        visit_weights = (
-            fused[0, :num_visits].detach().cpu().numpy()
-            if fused is not None
-            else np.ones((num_visits,), dtype=np.float32) / max(num_visits, 1)
-        )
+        visit_weights = self._visit_weights(out, num_visits)
         entries: list[dict] = []
         for visit_idx in range(num_visits):
             ids = batch["note_ids"][0, visit_idx].detach().cpu().tolist()
@@ -627,12 +868,7 @@ class CARERXAIAnalyzer:
         else:
             visit_mask = batch["visit_mask"][0].bool()
             num_visits = int(visit_mask.sum().item())
-            fused = out.get("visit_attention_fused")
-            visit_weights = (
-                fused[0, :num_visits].detach().cpu().numpy()
-                if fused is not None
-                else np.ones((num_visits,), dtype=np.float32) / max(num_visits, 1)
-            )
+            visit_weights = self._visit_weights(out, num_visits)
             weights = (
                 reason_attention[0, :num_visits].detach().cpu().numpy() * visit_weights[:, None]
             ).sum(axis=0).tolist()
@@ -662,15 +898,38 @@ class CARERXAIAnalyzer:
                 for name, prob in ranked[:10]
             ]
 
+        stream_gate = out.get("stream_gate")
+        if stream_gate is not None:
+            values = self._slice_gate_values(stream_gate)
+            if len(values) >= 3:
+                extras["chronic_share"] = values[0]
+                extras["acute_share"] = values[1]
+                extras["historical_share"] = values[2]
+            if self.multihorizon and stream_gate.dim() == 3:
+                gates = stream_gate[0].detach().cpu().numpy().astype(float)
+                extras["stream_gate_by_horizon"] = {
+                    key: {
+                        "chronic": float(gates[i, 0]),
+                        "acute": float(gates[i, 1]),
+                        "historical": float(gates[i, 2]),
+                    }
+                    for i, key in enumerate(self.horizon_keys[: gates.shape[0]])
+                }
+
         evidence_gate = out.get("evidence_gate")
         if evidence_gate is not None:
-            persistent = float(evidence_gate.view(evidence_gate.size(0), -1)[0, 0].detach().cpu().item())
+            persistent = self._scalar_horizon_value(evidence_gate)
             extras["persistent_share"] = persistent
             extras["episodic_share"] = float(1.0 - persistent)
+            if self.multihorizon and evidence_gate.dim() == 2:
+                row = evidence_gate[0].detach().cpu().view(-1).numpy().astype(float)
+                extras["persistent_share_by_horizon"] = {
+                    key: float(row[i]) for i, key in enumerate(self.horizon_keys[: len(row)])
+                }
 
         visit_gate = out.get("visit_attention_gate")
-        if visit_gate is not None:
-            values = [float(v) for v in visit_gate[0].detach().cpu().view(-1).tolist()]
+        if visit_gate is not None and stream_gate is None and evidence_gate is None:
+            values = self._slice_gate_values(visit_gate)
             if self.model_type == "chrono_concept_carer" and len(values) >= 2:
                 extras["chronic_share"] = values[0]
                 extras["acute_share"] = values[1]
@@ -678,12 +937,12 @@ class CARERXAIAnalyzer:
                 extras["local_or_episodic_share"] = values[0]
                 extras["global_or_persistent_share"] = values[1]
 
-        for tensor_name in ("persistent_attention", "episodic_attention"):
+        visit_mask = batch["visit_mask"][0].bool()
+        num_visits = int(visit_mask.sum().item())
+        for tensor_name in ("persistent_attention", "episodic_attention", "attention_chronic", "attention_acute", "attention_historical"):
             value = out.get(tensor_name)
             if value is not None:
-                visit_mask = batch["visit_mask"][0].bool()
-                num_visits = int(visit_mask.sum().item())
-                extras[tensor_name] = value[0, :num_visits].detach().cpu().tolist()
+                extras[tensor_name] = self._slice_visit_values(value, num_visits).tolist()
 
         return extras
 
@@ -716,9 +975,12 @@ class CARERXAIAnalyzer:
                 "top_diagnoses": diagnoses,
             }
             if attention is not None:
-                summary["attention_local"] = float(attention["local"][idx - 1])
-                summary["attention_global"] = float(attention["global"][idx - 1])
-                summary["attention_fused"] = float(attention["fused"][idx - 1])
+                if "local" in attention and idx - 1 < len(attention["local"]):
+                    summary["attention_local"] = float(attention["local"][idx - 1])
+                if "global" in attention and idx - 1 < len(attention["global"]):
+                    summary["attention_global"] = float(attention["global"][idx - 1])
+                if "fused" in attention and idx - 1 < len(attention["fused"]):
+                    summary["attention_fused"] = float(attention["fused"][idx - 1])
             if visit_concept_probs is not None and concept_names is not None:
                 probs = visit_concept_probs[0, idx - 1].detach().cpu().numpy().astype(float)
                 ranked = sorted(
@@ -784,6 +1046,7 @@ def _select_candidate_indices(
             pred_df=pred_df,
             meta_idx_values=list(meta_to_local.keys()),
             threshold=threshold,
+            selection=selection,
         )
 
     if selection.sample_idx is not None:
@@ -835,6 +1098,12 @@ def _select_candidate_indices(
         df = df[df["xai_correct"] == 0].sort_values(
             ["abs_threshold_margin", "prob_1"], ascending=[False, False]
         )
+    elif sel in {"hard_negative_fp", "hard_negative_false_positive"}:
+        hard_mask = _hard_negative_prediction_mask(df)
+        df = df[hard_mask & (df["prediction_bucket"] == "fp")].sort_values("prob_1", ascending=False)
+    elif sel in {"hard_negative_top_risk", "hard_negative"}:
+        hard_mask = _hard_negative_prediction_mask(df)
+        df = df[hard_mask].sort_values("prob_1", ascending=False)
     elif sel in {"borderline", "near_threshold"}:
         df = df.sort_values(["abs_threshold_margin", "prob_1"], ascending=[True, False])
     else:
@@ -880,24 +1149,27 @@ def _resolve_operating_context(
     fixed_threshold = 0.5 if selection.decision_threshold is None else float(selection.decision_threshold)
     threshold = fixed_threshold
     note = "fixed threshold"
+    canonical = None
 
-    if pred_df is not None and not pred_df.empty and "prob_1" in pred_df.columns:
-        df = pred_df.copy()
-        y_true = df["y_true"].to_numpy(dtype=np.int64) if "y_true" in df.columns else None
-        scores = df["prob_1"].to_numpy(dtype=np.float64)
-        if strategy in {"fixed", "threshold"}:
-            threshold = fixed_threshold
-        elif strategy in {"fpr", "target_fpr"}:
-            threshold = _threshold_for_target_fpr(y_true, scores, float(selection.target_fpr))
-            note = "threshold chosen on the provided prediction file to stay under target FPR"
-        elif strategy in {"top_pct", "top_percent", "top_risk"}:
-            threshold = _threshold_for_top_fraction(scores, float(selection.top_risk_fraction))
-            note = "threshold chosen on the provided prediction file by top-risk fraction"
-        else:
-            raise ValueError(
-                f"Unsupported XAI threshold_strategy='{selection.threshold_strategy}'. "
-                "Choose from fixed, fpr, top_pct."
-            )
+    if pred_df is not None and not pred_df.empty:
+        canonical = _canonical_prediction_frame(pred_df, selection=selection)
+        canonical = canonical[canonical["xai_observed"] > 0].copy()
+        if not canonical.empty:
+            y_true = canonical["y_true"].to_numpy(dtype=np.int64)
+            scores = canonical["prob_1"].to_numpy(dtype=np.float64)
+            if strategy in {"fixed", "threshold"}:
+                threshold = fixed_threshold
+            elif strategy in {"fpr", "target_fpr"}:
+                threshold = _threshold_for_target_fpr(y_true, scores, float(selection.target_fpr))
+                note = "threshold chosen on observed rows of the prediction file to stay under target FPR"
+            elif strategy in {"top_pct", "top_percent", "top_risk"}:
+                threshold = _threshold_for_top_fraction(scores, float(selection.top_risk_fraction))
+                note = "threshold chosen on observed rows of the prediction file by top-risk fraction"
+            else:
+                raise ValueError(
+                    f"Unsupported XAI threshold_strategy='{selection.threshold_strategy}'. "
+                    "Choose from fixed, fpr, top_pct."
+                )
 
     context = {
         "strategy": strategy,
@@ -905,10 +1177,12 @@ def _resolve_operating_context(
         "fixed_threshold": float(fixed_threshold),
         "target_fpr": float(selection.target_fpr),
         "top_risk_fraction": float(selection.top_risk_fraction),
+        "horizon_key": selection.horizon_key or "binary",
+        "horizon_index": selection.horizon_index,
         "note": note,
     }
-    if pred_df is not None and not pred_df.empty and "prob_1" in pred_df.columns and "y_true" in pred_df.columns:
-        context.update(_binary_metrics_at_threshold(pred_df, float(threshold)))
+    if canonical is not None and not canonical.empty:
+        context.update(_binary_metrics_at_threshold(canonical, float(threshold)))
     return context
 
 
@@ -961,8 +1235,9 @@ def _threshold_for_top_fraction(scores: np.ndarray, top_fraction: float) -> floa
 
 
 def _binary_metrics_at_threshold(pred_df: pd.DataFrame, threshold: float) -> dict:
-    y_true = pred_df["y_true"].to_numpy(dtype=np.int64)
-    scores = pred_df["prob_1"].to_numpy(dtype=np.float64)
+    df = pred_df[pred_df.get("xai_observed", 1) > 0].copy()
+    y_true = df["y_true"].to_numpy(dtype=np.int64)
+    scores = df["prob_1"].to_numpy(dtype=np.float64)
     y_pred = (scores >= float(threshold)).astype(np.int64)
     tp = int(((y_true == 1) & (y_pred == 1)).sum())
     fp = int(((y_true == 0) & (y_pred == 1)).sum())
@@ -972,7 +1247,7 @@ def _binary_metrics_at_threshold(pred_df: pd.DataFrame, threshold: float) -> dic
     recall = tp / float(tp + fn) if (tp + fn) else 0.0
     fpr = fp / float(fp + tn) if (fp + tn) else 0.0
     return {
-        "n_samples": int(len(pred_df)),
+        "n_samples": int(len(df)),
         "prevalence": float((y_true == 1).mean()) if len(y_true) else 0.0,
         "predicted_positive_rate": float(y_pred.mean()) if len(y_pred) else 0.0,
         "positive_precision": float(precision),
@@ -985,21 +1260,60 @@ def _binary_metrics_at_threshold(pred_df: pd.DataFrame, threshold: float) -> dic
     }
 
 
+def _prediction_columns_for_horizon(pred_df: pd.DataFrame, horizon_key: str | None) -> tuple[str, str, str | None]:
+    if horizon_key and f"prob_{horizon_key}" in pred_df.columns:
+        prob_col = f"prob_{horizon_key}"
+        label_candidates = [f"y_true_{horizon_key}", f"label_{horizon_key}", f"stroke_label_{horizon_key}"]
+        mask_candidates = [
+            f"mask_{horizon_key}",
+            f"mask_{horizon_key}_x",
+            f"stroke_mask_{horizon_key}",
+            f"label_mask_{horizon_key}",
+        ]
+    else:
+        prob_col = "prob_1"
+        label_candidates = ["y_true", "label", "stroke_label"]
+        mask_candidates = ["mask", "target_mask", "label_mask"]
+    label_col = next((col for col in label_candidates if col in pred_df.columns), None)
+    mask_col = next((col for col in mask_candidates if col in pred_df.columns), None)
+    missing = []
+    if prob_col not in pred_df.columns:
+        missing.append(prob_col)
+    if label_col is None:
+        missing.append("/".join(label_candidates))
+    if missing:
+        raise ValueError(f"Prediction file is missing required XAI columns for horizon={horizon_key}: {missing}")
+    return prob_col, label_col, mask_col
+
+
+def _canonical_prediction_frame(pred_df: pd.DataFrame, selection: XAISelection) -> pd.DataFrame:
+    prob_col, label_col, mask_col = _prediction_columns_for_horizon(pred_df, selection.horizon_key)
+    df = pred_df.copy()
+    df["idx"] = df["idx"].astype(np.int64)
+    df["xai_horizon_key"] = selection.horizon_key or "binary"
+    df["xai_horizon_index"] = -1 if selection.horizon_index is None else int(selection.horizon_index)
+    df["y_true"] = df[label_col].astype(np.int64)
+    df["prob_1"] = df[prob_col].astype(float)
+    df["xai_source_prob_col"] = prob_col
+    df["xai_source_label_col"] = label_col
+    if mask_col is not None:
+        df["xai_observed"] = df[mask_col].astype(int)
+        df["xai_source_mask_col"] = mask_col
+    else:
+        df["xai_observed"] = 1
+        df["xai_source_mask_col"] = None
+    return df
+
+
 def _prepare_prediction_frame(
     pred_df: pd.DataFrame,
     meta_idx_values: list[int],
     threshold: float,
+    selection: XAISelection,
 ) -> pd.DataFrame:
-    required = {"idx", "y_true", "prob_1"}
-    missing = sorted(required.difference(pred_df.columns))
-    if missing:
-        raise ValueError(f"Prediction file is missing required XAI columns: {missing}")
-
-    df = pred_df.copy()
+    df = _canonical_prediction_frame(pred_df, selection=selection)
     df = df[df["idx"].isin(meta_idx_values)].copy()
-    df["idx"] = df["idx"].astype(np.int64)
-    df["y_true"] = df["y_true"].astype(np.int64)
-    df["prob_1"] = df["prob_1"].astype(float)
+    df = df[df["xai_observed"] > 0].copy()
     df["xai_y_pred"] = (df["prob_1"] >= float(threshold)).astype(np.int64)
     df["xai_correct"] = (df["y_true"] == df["xai_y_pred"]).astype(np.int64)
     df["prediction_bucket"] = [
@@ -1012,6 +1326,16 @@ def _prepare_prediction_frame(
     df["score_rank_desc"] = df["prob_1"].rank(method="first", ascending=False).astype(int)
     df["score_percentile_top"] = df["score_rank_desc"] / float(max(len(df), 1))
     return df
+
+
+def _hard_negative_prediction_mask(df: pd.DataFrame) -> pd.Series:
+    candidate_cols = ["hard_negative_candidate", "tag_hard_negative_candidate"]
+    candidate_cols.extend(f"tag_{name}" for name in HARD_NEGATIVE_TAG_NAMES)
+    mask = pd.Series(False, index=df.index)
+    for col in candidate_cols:
+        if col in df.columns:
+            mask = mask | df[col].fillna(False).astype(bool)
+    return mask
 
 
 def _prediction_bucket(y_true: int, y_pred: int) -> str:
@@ -1104,6 +1428,8 @@ def _build_summary(
         "structured_groups": {},
         "visit_position_summary": [],
         "visit_gate_mean": None,
+        "stream_gate_mean": {},
+        "hard_negative_tags": {},
         "top_note_tokens": [],
         "top_reason_tokens": [],
         "top_patient_concepts": [],
@@ -1137,6 +1463,7 @@ def _build_summary(
     note_counter = Counter()
     reason_counter = Counter()
     concept_counter = Counter()
+    stream_gate_values = defaultdict(list)
 
     for item in local_reports:
         visit_attention = item.get("visit_attention") or {}
@@ -1160,14 +1487,31 @@ def _build_summary(
             note_counter[token_item["token"]] += float(token_item["weight"])
         for token_item in item.get("top_reason_tokens", []):
             reason_counter[token_item["token"]] += float(token_item["weight"])
-        for concept_item in (item.get("model_extras") or {}).get("top_patient_concepts", []):
+        extras = item.get("model_extras") or {}
+        for concept_item in extras.get("top_patient_concepts", []):
             concept_counter[concept_item["concept"]] += float(concept_item["probability"])
+        for gate_name in (
+            "chronic_share",
+            "acute_share",
+            "historical_share",
+            "persistent_share",
+            "episodic_share",
+            "local_or_episodic_share",
+            "global_or_persistent_share",
+        ):
+            if gate_name in extras:
+                stream_gate_values[gate_name].append(float(extras[gate_name]))
 
     if visit_gate_local:
         summary["visit_gate_mean"] = {
             "local": float(np.mean(visit_gate_local)),
             "global": float(np.mean(visit_gate_global)),
         }
+    summary["stream_gate_mean"] = {
+        name: {"mean": _safe_mean(values), "std": _safe_std(values), "count": int(len(values))}
+        for name, values in sorted(stream_gate_values.items())
+    }
+    summary["hard_negative_tags"] = _aggregate_hard_negative_tags(local_reports)
 
     visit_summary = []
     for idx in sorted(visit_rows):
@@ -1196,6 +1540,34 @@ def _build_summary(
         for concept, weight in concept_counter.most_common(20)
     ]
     return summary
+
+
+def _aggregate_hard_negative_tags(local_reports: list[dict]) -> dict:
+    rows = {}
+    for tag_name in HARD_NEGATIVE_TAG_NAMES:
+        selected = [item for item in local_reports if (item.get("hard_negative_tags") or {}).get(tag_name)]
+        if not selected:
+            rows[tag_name] = {
+                "count": 0,
+                "mean_score": None,
+                "positive_rate": None,
+                "fp": 0,
+                "fn": 0,
+                "tp": 0,
+                "tn": 0,
+            }
+            continue
+        buckets = Counter(str(item.get("prediction_bucket", "unknown")) for item in selected)
+        rows[tag_name] = {
+            "count": int(len(selected)),
+            "mean_score": float(np.mean([float(item.get("pred_prob_horizon", item.get("pred_prob_stroke", 0.0))) for item in selected])),
+            "positive_rate": float(np.mean([int(item.get("y_true", 0)) for item in selected])),
+            "fp": int(buckets.get("fp", 0)),
+            "fn": int(buckets.get("fn", 0)),
+            "tp": int(buckets.get("tp", 0)),
+            "tn": int(buckets.get("tn", 0)),
+        }
+    return rows
 
 
 def _aggregate_ablation(local_reports: list[dict], field_name: str) -> dict:
@@ -1269,6 +1641,9 @@ def _build_explained_casebook_frame(local_reports: list[dict]) -> pd.DataFrame:
                 "pred_prob_stroke": item.get("pred_prob_stroke"),
                 "decision_threshold": item.get("decision_threshold"),
                 "history_length": item.get("history_length"),
+                "horizon_key": item.get("horizon_key"),
+                "target_mask": item.get("target_mask"),
+                "hard_negative_candidate": (item.get("hard_negative_tags") or {}).get("hard_negative_candidate"),
                 "top_modality": top_modality,
                 "top_modality_delta": _ablation_delta(modality, top_modality),
                 "top_structured_group": top_group,
@@ -1277,7 +1652,14 @@ def _build_explained_casebook_frame(local_reports: list[dict]) -> pd.DataFrame:
                 "max_visit_delta": None if max_visit is None else max_visit.get("delta"),
             }
         )
-    return pd.DataFrame(rows)
+    frame = pd.DataFrame(rows)
+    if local_reports and not frame.empty:
+        for tag_name in HARD_NEGATIVE_TAG_NAMES:
+            frame[f"tag_{tag_name}"] = [
+                bool((item.get("hard_negative_tags") or {}).get(tag_name, False))
+                for item in local_reports
+            ]
+    return frame
 
 
 def _top_ablation_name(payload: dict) -> str | None:
@@ -1350,6 +1732,14 @@ def _write_xai_outputs(
         xai_dir / "visit_summary.csv",
         pd.DataFrame(summary.get("visit_position_summary", [])),
     )
+    _write_dataframe(
+        xai_dir / "hard_negative_summary.csv",
+        _summary_table(summary.get("hard_negative_tags", {})),
+    )
+    _write_dataframe(
+        xai_dir / "stream_gate_summary.csv",
+        _summary_table(summary.get("stream_gate_mean", {})),
+    )
     _plot_modality_summary(summary.get("modality", {}), xai_dir / "modality_share_mean.png")
     _plot_visit_summary(summary.get("visit_position_summary", []), xai_dir / "visit_attention_mean.png")
 
@@ -1367,6 +1757,8 @@ def _write_manifest(
         "checkpoint_path": checkpoint_path,
         "selection": {
             "mode": selection.selection,
+            "horizon_key": selection.horizon_key,
+            "horizon_index": selection.horizon_index,
             "max_samples": selection.max_samples,
             "enable_visit_ablation": selection.enable_visit_ablation,
             "top_k_tokens": selection.top_k_tokens,
@@ -1410,6 +1802,8 @@ def _write_aggregate_manifest(
         "checkpoint_paths": [item.checkpoint_path for item in fold_results],
         "selection": {
             "mode": selection.selection,
+            "horizon_key": selection.horizon_key,
+            "horizon_index": selection.horizon_index,
             "max_samples": selection.max_samples,
             "enable_visit_ablation": selection.enable_visit_ablation,
             "top_k_tokens": selection.top_k_tokens,
