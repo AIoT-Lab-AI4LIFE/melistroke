@@ -148,6 +148,7 @@ class HACEDSurvEvidenceModule(nn.Module):
             horizon_emb = self.horizon_embed(horizon_ids).unsqueeze(0).expand(bsz, -1, -1)
             alpha = visit_states.new_zeros((bsz, self.num_horizons, 3))
             alpha[..., 0] = 1.0
+            gate_logits = visit_states.new_zeros((bsz, self.num_horizons, 3))
             z_interval = base_state.unsqueeze(1).expand(-1, self.num_horizons, -1)
             return {
                 "z_chronic": base_state,
@@ -155,6 +156,7 @@ class HACEDSurvEvidenceModule(nn.Module):
                 "z_historical": zero_state,
                 "z_interval": z_interval,
                 "stream_gate": alpha,
+                "stream_gate_logits": gate_logits,
                 "horizon_embedding": horizon_emb,
                 "attention_chronic": uniform,
                 "attention_acute": uniform,
@@ -169,7 +171,8 @@ class HACEDSurvEvidenceModule(nn.Module):
         attn_chronic = _masked_softmax(chronic_scores, visit_mask)
         z_chronic = torch.sum(attn_chronic.unsqueeze(-1) * chronic_seq, dim=1)
 
-        residual = visit_states - self.residual_proj(chronic_seq)
+        chronic_prior = torch.cat([torch.zeros_like(chronic_seq[:, :1, :]), chronic_seq[:, :-1, :]], dim=1)
+        residual = visit_states - self.residual_proj(chronic_prior)
         residual = residual * visit_mask.unsqueeze(-1).float()
         acute_scores = self.acute_attn(residual).squeeze(-1)
         acute_scores = acute_scores - F.softplus(self.acute_decay) * torch.log1p(recency_days)
@@ -190,10 +193,9 @@ class HACEDSurvEvidenceModule(nn.Module):
         hist_scores = self.historical_attn(hist_input).squeeze(-1)
         target_like_present = hist_features.abs().sum(dim=-1) > 0
         hist_mask = visit_mask & target_like_present
-        if bool(hist_mask.any()):
-            attn_historical = _masked_softmax(hist_scores, hist_mask)
-        else:
-            attn_historical = visit_mask.float() / visit_mask.float().sum(dim=-1, keepdim=True).clamp_min(1.0)
+        has_hist = hist_mask.any(dim=-1, keepdim=True)
+        hist_attention_mask = torch.where(has_hist, hist_mask, visit_mask)
+        attn_historical = _masked_softmax(hist_scores, hist_attention_mask)
         z_historical = torch.sum(attn_historical.unsqueeze(-1) * visit_states, dim=1)
 
         if not self.use_chronic_stream:
@@ -206,17 +208,18 @@ class HACEDSurvEvidenceModule(nn.Module):
             z_historical = torch.zeros_like(z_historical)
             attn_historical = torch.zeros_like(attn_historical)
 
-        hard_negative = (
-            torch.zeros((bsz, 1), device=visit_states.device, dtype=visit_states.dtype)
-            if hard_negative is None
-            else hard_negative.to(device=visit_states.device, dtype=visit_states.dtype).view(bsz, 1)
-        )
         has_any_note = (
             torch.zeros((bsz, 1), device=visit_states.device, dtype=visit_states.dtype)
             if has_any_note is None
             else has_any_note.to(device=visit_states.device, dtype=visit_states.dtype).view(bsz, 1)
         )
-        gate_summary = torch.cat([time_summary, has_any_note, hard_negative], dim=-1)
+        target_like_density = (
+            ((hist_features.abs().sum(dim=-1) > 0).float() * visit_mask.float()).sum(dim=-1, keepdim=True)
+            / visit_mask.float().sum(dim=-1, keepdim=True).clamp_min(1.0)
+        )
+        # Do not feed hard_negative_candidate into the predictor. That tag is
+        # label-derived and is only valid as training/evaluation supervision.
+        gate_summary = torch.cat([time_summary, has_any_note, target_like_density], dim=-1)
         horizon_ids = torch.arange(self.num_horizons, device=visit_states.device)
         horizon_emb = self.horizon_embed(horizon_ids).unsqueeze(0).expand(bsz, -1, -1)
 
@@ -239,6 +242,7 @@ class HACEDSurvEvidenceModule(nn.Module):
             "z_historical": z_historical,
             "z_interval": z_interval,
             "stream_gate": alpha,
+            "stream_gate_logits": gate_logits,
             "horizon_embedding": horizon_emb,
             "attention_chronic": attn_chronic,
             "attention_acute": attn_acute,
@@ -483,10 +487,10 @@ class HACEDSurvCARERModel(nn.Module):
         targets = torch.arange(logits.size(0), device=logits.device)
         return F.cross_entropy(logits, targets)
 
-    def _gate_prior_loss(self, alpha: torch.Tensor) -> torch.Tensor:
+    def _gate_prior_loss(self, gate_logits: torch.Tensor) -> torch.Tensor:
         if not self.use_evidence_decomposition:
-            return alpha.new_zeros(())
-        prior = alpha.new_tensor(
+            return gate_logits.new_zeros(())
+        prior = gate_logits.new_tensor(
             [
                 [0.20, 0.70, 0.10],
                 [0.25, 0.65, 0.10],
@@ -495,12 +499,17 @@ class HACEDSurvCARERModel(nn.Module):
                 [0.65, 0.20, 0.15],
             ]
         )
-        if prior.size(0) != alpha.size(1):
-            prior = torch.ones((alpha.size(1), 3), device=alpha.device, dtype=alpha.dtype) / 3.0
-        stream_mask = self.evidence.stream_mask.to(device=alpha.device, dtype=alpha.dtype)
-        prior = prior[: alpha.size(1)].to(device=alpha.device, dtype=alpha.dtype) * stream_mask.view(1, 3)
+        if prior.size(0) != gate_logits.size(1):
+            prior = torch.ones((gate_logits.size(1), 3), device=gate_logits.device, dtype=gate_logits.dtype) / 3.0
+        stream_mask = self.evidence.stream_mask.to(device=gate_logits.device, dtype=gate_logits.dtype)
+        prior = prior[: gate_logits.size(1)].to(device=gate_logits.device, dtype=gate_logits.dtype) * stream_mask.view(1, 3)
         prior = prior / prior.sum(dim=-1, keepdim=True).clamp_min(1e-6)
-        return (prior.unsqueeze(0) * (prior.clamp_min(1e-8).log().unsqueeze(0) - alpha.clamp_min(1e-8).log())).sum(dim=-1).mean()
+        log_probs = F.log_softmax(gate_logits, dim=-1)
+        return F.kl_div(
+            log_probs,
+            prior.unsqueeze(0).expand_as(log_probs),
+            reduction="none",
+        ).sum(dim=-1).mean()
 
     def _decorrelation_loss(self, pred: dict[str, torch.Tensor]) -> torch.Tensor:
         if not self.use_evidence_decomposition:
@@ -524,12 +533,24 @@ class HACEDSurvCARERModel(nn.Module):
                 count += 1
         return loss / max(count, 1)
 
-    def _smoothness_loss(self, chronic_seq: torch.Tensor, visit_mask: torch.Tensor) -> torch.Tensor:
-        pair_mask = visit_mask[:, 1:].bool() & visit_mask[:, :-1].bool()
-        if int(pair_mask.sum().item()) == 0 or not self.evidence.use_chronic_stream:
-            return chronic_seq.new_zeros(())
-        diffs = chronic_seq[:, 1:, :] - chronic_seq[:, :-1, :]
-        return torch.square(diffs[pair_mask]).mean()
+    def _smoothness_loss(self, pred: dict[str, torch.Tensor], visit_mask: torch.Tensor) -> torch.Tensor:
+        if not self.use_evidence_decomposition:
+            return pred["risk"].new_zeros(())
+        pair_mask = (visit_mask[:, 1:].bool() & visit_mask[:, :-1].bool()).float()
+        streams = []
+        if self.evidence.use_chronic_stream:
+            streams.append(pred["attention_chronic"])
+        if self.evidence.use_acute_stream:
+            streams.append(pred["attention_acute"])
+        if self.evidence.use_historical_stream:
+            streams.append(pred["attention_historical"])
+        if not streams:
+            return pred["risk"].new_zeros(())
+        denom = pair_mask.sum().clamp_min(1.0)
+        loss = pred["risk"].new_zeros(())
+        for attn in streams:
+            loss = loss + (torch.abs(attn[:, 1:] - attn[:, :-1]) * pair_mask).sum() / denom
+        return loss / float(len(streams))
 
     def _temporal_age_loss(
         self,
@@ -623,6 +644,9 @@ class HACEDSurvCARERModel(nn.Module):
         base_state: torch.Tensor,
         visit_mask: torch.Tensor,
         recency_days: torch.Tensor,
+        aged_visit_fused: torch.Tensor | None,
+        aged_base_state: torch.Tensor | None,
+        aged_recency_days: torch.Tensor | None,
         hist_features: torch.Tensor | None,
         target_embedding: torch.Tensor,
         batch: dict,
@@ -634,27 +658,25 @@ class HACEDSurvCARERModel(nn.Module):
                 note_mask,
                 visit_mask,
             ),
-            "gate_prior": self._gate_prior_loss(base_pred["stream_gate"]),
+            "gate_prior": self._gate_prior_loss(base_pred["stream_gate_logits"]),
             "stream_decorrelation": self._decorrelation_loss(base_pred),
-            "chronic_smoothness": self._smoothness_loss(base_pred["chronic_seq"], visit_mask),
+            "attention_smoothness": self._smoothness_loss(base_pred, visit_mask),
         }
         weights = {
             "note_contrastive": self.note_contrastive_weight,
             "gate_prior": self.gate_prior_weight,
             "stream_decorrelation": self.decorrelation_weight,
-            "chronic_smoothness": self.smoothness_weight,
+            "attention_smoothness": self.smoothness_weight,
         }
 
         hard_negative = batch.get("hard_negative")
         has_any_note = batch.get("has_any_note")
-        if self.temporal_age_weight > 0:
-            recent = (recency_days <= self.recent_window_days) & visit_mask.bool()
-            aged_recency = recency_days + recent.float() * self.age_shift_days
+        if self.temporal_age_weight > 0 and aged_visit_fused is not None and aged_base_state is not None and aged_recency_days is not None:
             aged_pred = self._predict_from_states(
-                visit_states=visit_fused,
-                base_state=base_state,
+                visit_states=aged_visit_fused,
+                base_state=aged_base_state,
                 visit_mask=visit_mask,
-                recency_days=aged_recency,
+                recency_days=aged_recency_days,
                 hist_features=hist_features,
                 target_embedding=target_embedding,
                 hard_negative=hard_negative,
@@ -685,12 +707,18 @@ class HACEDSurvCARERModel(nn.Module):
             weights["hard_negative_pair"] = self.pair_ranking_weight
         return raw, weights
 
-    def forward(self, batch: dict, return_explanations: bool = False) -> dict:
+    def _encode_patient_state(
+        self,
+        batch: dict,
+        time_intervals: torch.Tensor,
+        note_hidden: torch.Tensor | None = None,
+        return_explanations: bool = False,
+    ) -> dict:
         struct_out = self.struct_enc(
             icd_seq=batch["icd_seq"],
             lab_seq=batch["lab_seq"],
             lab_mask=batch["lab_mask"],
-            time_intervals=batch["time_intervals"],
+            time_intervals=time_intervals,
             visit_mask=batch["visit_mask"],
             demo=batch["demo"],
         )
@@ -701,7 +729,8 @@ class HACEDSurvCARERModel(nn.Module):
         note_ctx = None
         note_attn = None
         if self.use_notes and "note_ids" in batch:
-            note_hidden = self._encode_visit_notes(batch["note_ids"], batch["note_mask"])
+            if note_hidden is None:
+                note_hidden = self._encode_visit_notes(batch["note_ids"], batch["note_mask"])
             if return_explanations:
                 note_ctx, note_attn = self.note_attn_pool(
                     visit_states,
@@ -716,6 +745,32 @@ class HACEDSurvCARERModel(nn.Module):
         visit_fused = self.visit_struct_proj(visit_states)
         base_weights = struct_out["fused_attention"].unsqueeze(-1) * visit_mask.unsqueeze(-1).float()
         base_state = torch.sum(visit_fused * base_weights, dim=1)
+        return {
+            "struct_out": struct_out,
+            "visit_states": visit_states,
+            "structured_visit_states": structured_visit_states,
+            "visit_fused": visit_fused,
+            "base_state": base_state,
+            "note_ctx": note_ctx,
+            "note_attn": note_attn,
+            "note_hidden": note_hidden,
+        }
+
+    def forward(self, batch: dict, return_explanations: bool = False) -> dict:
+        visit_mask = batch["visit_mask"].bool()
+        encoded = self._encode_patient_state(
+            batch=batch,
+            time_intervals=batch["time_intervals"],
+            note_hidden=None,
+            return_explanations=return_explanations,
+        )
+        visit_states = encoded["visit_states"]
+        structured_visit_states = encoded["structured_visit_states"]
+        visit_fused = encoded["visit_fused"]
+        base_state = encoded["base_state"]
+        note_ctx = encoded["note_ctx"]
+        note_attn = encoded["note_attn"]
+        note_hidden = encoded["note_hidden"]
 
         bsz = visit_fused.size(0)
         target_ids = torch.zeros((bsz,), dtype=torch.long, device=visit_fused.device)
@@ -736,6 +791,22 @@ class HACEDSurvCARERModel(nn.Module):
             has_any_note=has_any_note,
         )
 
+        aged_visit_fused = None
+        aged_base_state = None
+        aged_recency_days = None
+        if self.temporal_age_weight > 0:
+            recent = (recency_days <= self.recent_window_days) & visit_mask
+            aged_time_intervals = batch["time_intervals"] + recent.float().unsqueeze(-1) * self.age_shift_days
+            aged_encoded = self._encode_patient_state(
+                batch=batch,
+                time_intervals=aged_time_intervals,
+                note_hidden=note_hidden,
+                return_explanations=False,
+            )
+            aged_visit_fused = aged_encoded["visit_fused"]
+            aged_base_state = aged_encoded["base_state"]
+            aged_recency_days = aged_time_intervals.squeeze(-1)
+
         raw_aux, aux_weights = self._compute_auxiliary_losses(
             base_pred=pred,
             structured_visit_states=structured_visit_states,
@@ -745,6 +816,9 @@ class HACEDSurvCARERModel(nn.Module):
             base_state=base_state,
             visit_mask=visit_mask,
             recency_days=recency_days,
+            aged_visit_fused=aged_visit_fused,
+            aged_base_state=aged_base_state,
+            aged_recency_days=aged_recency_days,
             hist_features=hist_features,
             target_embedding=target_embedding,
             batch=batch,
@@ -758,6 +832,7 @@ class HACEDSurvCARERModel(nn.Module):
             "cumulative_hazard": pred["cumulative_hazard"],
             "survival": pred["survival"],
             "stream_gate": pred["stream_gate"],
+            "stream_gate_logits": pred["stream_gate_logits"],
             "z_e": pred["z_interval"].mean(dim=1),
             "z_r": pred["z_interval"].mean(dim=1),
             "z_chronic": pred["z_chronic"],
