@@ -173,6 +173,7 @@ def main(
             note_sources=note_sources,
             note_char_per_visit=note_char_per_visit,
             note_mode=note_mode,
+            horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
         )
         train_ds = CARERBenchmarkDataset(
             records=train_records,

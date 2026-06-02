@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,7 @@ from src.sequence.benchmark_loader import (
     resolve_lab_names,
     truncate_visits,
 )
+from src.sequence.survival import PiecewiseExponentialSurvivalLoss
 from src.sequence.multihorizon import (
     MaskedMultiHorizonBCELoss,
     build_prediction_frame,
@@ -50,11 +52,59 @@ if str(_CARER_PIPELINE_DIR) not in sys.path:
 
 from models.carer import CARERModel, TimeAwareGroundedCARERModel  # noqa: E402
 from models.chrono_concept import ChronoConceptCARERModel  # noqa: E402
+from models.haced_surv import HACEDSurvCARERModel  # noqa: E402
 from models.latent_temporal_evidence import LatentTemporalEvidenceCARERModel  # noqa: E402
 from models.losses import CARERLoss  # noqa: E402
 
 
 DUMMY_RATIONALE = "No clinical reasoning available."
+
+TARGET_LIKE_FEATURE_NAMES = (
+    "target_icd_family",
+    "prior_or_sequelae_icd",
+    "traumatic_intracranial_hemorrhage",
+    "note_target_mention",
+    "note_ruleout_language",
+    "focal_neuro_symptom",
+)
+
+HARD_NEGATIVE_TAG_NAMES = (
+    "prior_stroke_or_tia",
+    "prior_intracranial_hemorrhage",
+    "prior_sah_subdural",
+    "traumatic_hemorrhage",
+    "stroke_ruleout_language",
+    "focal_neuro_symptom_without_target",
+    "note_mentions_stroke_but_no_target",
+    "high_vascular_burden",
+    "severe_renal_burden",
+    "hard_negative_candidate",
+)
+
+STROKE_MENTION_RE = re.compile(
+    r"\b("
+    r"stroke|cva|cerebrovascular accident|tia|transient ischemic attack|"
+    r"intracerebral hemorrhage|intracranial hemorrhage|subarachnoid hemorrhage|"
+    r"subdural hematoma|ischemic infarct|hemorrhagic infarct|brain bleed"
+    r")\b",
+    re.IGNORECASE,
+)
+RULEOUT_STROKE_RE = re.compile(
+    r"("
+    r"\b(r/o|rule out|ruled out|concern for|evaluate for|evaluation for|workup for)\b.{0,100}\b(stroke|cva|tia)\b"
+    r"|"
+    r"\b(stroke|cva|tia)\b.{0,100}\b(rule out|ruled out|negative|no evidence|unlikely)\b"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
+FOCAL_NEURO_RE = re.compile(
+    r"\b("
+    r"aphasia|dysarthria|facial droop|hemiparesis|hemiplegia|"
+    r"left sided weakness|right sided weakness|unilateral weakness|"
+    r"left-sided weakness|right-sided weakness|numbness|slurred speech"
+    r")\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -164,6 +214,66 @@ def _build_visit_note_texts(
         )
     return texts
 
+
+
+def _diagnosis_bool(visit: dict, key: str) -> bool:
+    for item in visit.get("diagnoses_icd", []) or []:
+        if bool(item.get(key, False)):
+            return True
+    return False
+
+
+def _diagnosis_code_prefix(visit: dict, prefixes: tuple[str, ...]) -> bool:
+    for item in visit.get("diagnoses_icd", []) or []:
+        raw = str(item.get("raw_code", item.get("code", "")) or "").upper().replace(".", "")
+        code = str(item.get("code", "") or "").upper().replace(".", "")
+        if any(raw.startswith(prefix) or code.endswith(prefix) or code.startswith(prefix) for prefix in prefixes):
+            return True
+    return False
+
+
+def _build_target_like_features(
+    visit: dict,
+    note_sources: tuple[str, ...] = ("discharge", "radiology"),
+    note_char_per_visit: int | None = None,
+) -> np.ndarray:
+    text = _visit_note_text(
+        visit,
+        note_sources=note_sources,
+        note_char_per_visit=note_char_per_visit,
+    )
+    target_icd = _diagnosis_bool(visit, "is_target_stroke")
+    prior_or_seq = _diagnosis_bool(visit, "is_tia") or _diagnosis_bool(visit, "is_prior_or_sequelae")
+    traumatic = _diagnosis_bool(visit, "is_traumatic_intracranial_hemorrhage")
+    if not target_icd:
+        target_icd = _diagnosis_code_prefix(visit, ("I60", "I61", "I62", "I63", "I64", "430", "431", "432", "433", "434", "436"))
+    return np.asarray(
+        [
+            float(target_icd),
+            float(prior_or_seq),
+            float(traumatic),
+            float(bool(STROKE_MENTION_RE.search(text))),
+            float(bool(RULEOUT_STROKE_RE.search(text))),
+            float(bool(FOCAL_NEURO_RE.search(text))),
+        ],
+        dtype=np.float32,
+    )
+
+
+def _recent_acute_indicator(
+    target_like_features: np.ndarray,
+    recency_days: np.ndarray,
+    visit_mask: np.ndarray,
+    recent_window_days: float = 90.0,
+) -> float:
+    if target_like_features.size == 0:
+        return 0.0
+    recency = recency_days.reshape(-1)
+    recent = (recency <= float(recent_window_days)) & visit_mask.astype(bool)
+    if not np.any(recent):
+        return 0.0
+    acute_cols = [0, 3, 4, 5]
+    return float(np.any(target_like_features[recent][:, acute_cols] > 0.0))
 
 def _lab_numeric_value(item: dict, value_key: str) -> float | None:
     value = item.get(value_key)
@@ -448,6 +558,7 @@ class CARERBenchmarkDataset(Dataset):
         note_sources=("discharge", "radiology"),
         note_char_per_visit: int | None = None,
         note_mode: str = "patient",
+        horizon_days: list[int] | tuple[int, ...] | None = None,
     ):
         self.records = records
         self.labels = np.asarray(labels)
@@ -487,6 +598,7 @@ class CARERBenchmarkDataset(Dataset):
             raise ValueError(
                 f"Unsupported note_mode='{self.note_mode}'. Choose from {{'patient', 'visit'}}."
             )
+        self.horizon_days = list(horizon_days or [7, 30, 90, 180, 365])
         self.concept_names = list(CHRONO_CONCEPT_NAMES)
         self.framingham = FraminghamStrokeCalculator()
         self.cha2ds2_vasc = CHA2DS2VAScCalculator()
@@ -532,6 +644,40 @@ class CARERBenchmarkDataset(Dataset):
             "prior_mask": prior_mask,
         }
 
+
+    def _build_survival_target(
+        self,
+        record: dict,
+        target: np.ndarray,
+        target_mask: np.ndarray,
+    ) -> tuple[float, float]:
+        max_horizon = float(max(self.horizon_days or [365]))
+        event_obj = record.get("event", {}) or {}
+        event_days = event_obj.get("days_to_event")
+        try:
+            event_days = None if event_days is None else float(event_days)
+        except (TypeError, ValueError):
+            event_days = None
+        has_observed_event = bool(np.any(np.asarray(target, dtype=np.float32) > 0.5))
+        if has_observed_event and event_days is not None and np.isfinite(event_days) and event_days <= max_horizon:
+            return float(max(event_days, 0.0)), 1.0
+
+        index_time = _parse_timestamp(record.get("index_time"))
+        censor_time = _parse_timestamp((record.get("followup", {}) or {}).get("censor_time"))
+        censor_days = None
+        if index_time is not None and censor_time is not None:
+            censor_days = max(0.0, float((censor_time - index_time).total_seconds() / 86400.0))
+        observed_horizons = [
+            float(day)
+            for day, mask in zip(self.horizon_days, np.asarray(target_mask, dtype=np.float32))
+            if mask > 0.0
+        ]
+        fallback = max(observed_horizons) if observed_horizons else max_horizon
+        if censor_days is None or not np.isfinite(censor_days):
+            censor_days = fallback
+        censor_days = min(max(float(censor_days), 0.0), max_horizon)
+        return censor_days, 0.0
+
     def __getitem__(self, idx):
         p = self.records[idx]
         visits = list(p.get("__input_visits_truncated__", p.get("input_visits", [])))[: self.max_visits]
@@ -545,6 +691,7 @@ class CARERBenchmarkDataset(Dataset):
         dt_reverse = np.zeros((t_max, 1), dtype=np.float32)
         visit_mask = np.zeros(t_max, dtype=bool)
         visit_mask[:nv] = True
+        target_like_features = np.zeros((t_max, len(TARGET_LIKE_FEATURE_NAMES)), dtype=np.float32)
 
         dates: list[pd.Timestamp | None] = []
         for i, visit in enumerate(visits):
@@ -570,6 +717,11 @@ class CARERBenchmarkDataset(Dataset):
                 lab[i, lab_idx] = float(value)
                 lab_mask[i, lab_idx] = 1.0
 
+            target_like_features[i] = _build_target_like_features(
+                visit,
+                note_sources=self.note_sources,
+                note_char_per_visit=self.note_char_per_visit,
+            )
             dates.append(_parse_timestamp(visit.get("admit_time")))
 
         for i in range(1, nv):
@@ -595,6 +747,25 @@ class CARERBenchmarkDataset(Dataset):
                 target_mask = np.ones_like(target, dtype=np.float32)
             else:
                 target_mask = np.asarray(self.label_masks[idx], dtype=np.float32)
+        survival_time, survival_event = self._build_survival_target(p, target, target_mask)
+        hard_tags = p.get("hard_negative_tags", {}) or {}
+        hard_negative_tags = np.asarray(
+            [float(bool(hard_tags.get(name, False))) for name in HARD_NEGATIVE_TAG_NAMES],
+            dtype=np.float32,
+        )
+        hard_negative = float(bool(hard_tags.get("hard_negative_candidate", False)))
+        has_any_note = float(
+            any(
+                _visit_note_text(
+                    visit,
+                    note_sources=self.note_sources,
+                    note_char_per_visit=self.note_char_per_visit,
+                ).strip()
+                for visit in visits
+            )
+        )
+        recent_acute = _recent_acute_indicator(target_like_features, dt_reverse, visit_mask)
+
         patient_id = str(p["patient_id"])
         rationale = (
             self.rationale_map.get(patient_id, DUMMY_RATIONALE)
@@ -612,6 +783,13 @@ class CARERBenchmarkDataset(Dataset):
             "demo": torch.from_numpy(demo),
             "targets": torch.from_numpy(target),
             "target_masks": torch.from_numpy(target_mask),
+            "survival_time": torch.tensor(survival_time, dtype=torch.float32),
+            "survival_event": torch.tensor(survival_event, dtype=torch.float32),
+            "hard_negative": torch.tensor(hard_negative, dtype=torch.float32),
+            "hard_negative_tags": torch.from_numpy(hard_negative_tags),
+            "target_like_features": torch.from_numpy(target_like_features),
+            "recent_acute_indicator": torch.tensor(recent_acute, dtype=torch.float32),
+            "has_any_note": torch.tensor(has_any_note, dtype=torch.float32),
             "rationale_text": rationale,
         }
         aux = self.auxiliary_targets[idx]
@@ -656,6 +834,13 @@ def make_collate(
             "demo": torch.stack([sample["demo"] for sample in batch]),
             "targets": torch.stack([sample["targets"] for sample in batch]),
             "target_masks": torch.stack([sample["target_masks"] for sample in batch]),
+            "survival_time": torch.stack([sample["survival_time"] for sample in batch]),
+            "survival_event": torch.stack([sample["survival_event"] for sample in batch]),
+            "hard_negative": torch.stack([sample["hard_negative"] for sample in batch]),
+            "hard_negative_tags": torch.stack([sample["hard_negative_tags"] for sample in batch]),
+            "target_like_features": torch.stack([sample["target_like_features"] for sample in batch]),
+            "recent_acute_indicator": torch.stack([sample["recent_acute_indicator"] for sample in batch]),
+            "has_any_note": torch.stack([sample["has_any_note"] for sample in batch]),
             "concept_targets": torch.stack([sample["concept_targets"] for sample in batch]),
             "concept_mask": torch.stack([sample["concept_mask"] for sample in batch]),
             "prior_targets": torch.stack([sample["prior_targets"] for sample in batch]),
@@ -1178,6 +1363,19 @@ class CARERMultiHorizonTrainer:
         self.selection_metric = str(train_cfg.get("selection_metric", "macro_AUPRC"))
         self.threshold = float(train_cfg.get("threshold", 0.5))
         self.gamma = float(train_cfg.get("gamma", 0.0))
+        loss_cfg = dict(config.get("loss", {}) or {})
+        model_cfg = dict(config.get("model", {}) or {})
+        objective = str(loss_cfg.get("objective", "bce")).strip().lower()
+        model_type = str(model_cfg.get("type", "")).strip().lower()
+        head_type = str(model_cfg.get("prediction_head", "survival")).strip().lower()
+        self.use_survival_loss = objective in {"survival", "piecewise_exponential"} or (
+            model_type == "haced_surv_carer" and head_type == "survival" and objective != "bce"
+        )
+        self.horizon_loss_weight = float(
+            loss_cfg.get("horizon_loss_weight", train_cfg.get("horizon_loss_weight", 0.10 if self.use_survival_loss else 1.0))
+        )
+        horizon_days = list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365]))
+        self.survival_criterion = PiecewiseExponentialSurvivalLoss(horizon_days).to(self.device)
         self.collate_fn = make_collate(
             tokenizer,
             max_reason_len=self.max_reason_tokens,
@@ -1225,12 +1423,27 @@ class CARERMultiHorizonTrainer:
         return {key: value.to(self.device) if isinstance(value, torch.Tensor) else value for key, value in batch.items()}
 
     def _compute_loss(self, out: dict, batch: dict) -> dict[str, torch.Tensor]:
-        cls_loss = self.criterion(out["logits"], batch["targets"].float(), batch["target_masks"].float())
+        horizon_loss = self.criterion(out["logits"], batch["targets"].float(), batch["target_masks"].float())
+        survival_loss = horizon_loss.new_zeros(())
+        if self.use_survival_loss and "interval_hazard" in out:
+            survival_loss = self.survival_criterion(
+                out["interval_hazard"],
+                batch["survival_time"].float(),
+                batch["survival_event"].float(),
+            )
+            cls_loss = survival_loss + self.horizon_loss_weight * horizon_loss
+        else:
+            cls_loss = horizon_loss
         align_loss = cls_loss.new_zeros(())
         if self.gamma > 0 and "z_e" in out and "z_r" in out:
             align_loss = torch.mean(torch.square(out["z_e"] - out["z_r"]))
         aux_total = cls_loss.new_zeros(())
-        loss = {"cls": cls_loss, "align": self.gamma * align_loss}
+        loss = {
+            "cls": cls_loss,
+            "survival": survival_loss,
+            "horizon": horizon_loss,
+            "align": self.gamma * align_loss,
+        }
         for name, raw_value in (out.get("aux_loss_terms", {}) or {}).items():
             if raw_value is None:
                 continue
@@ -1320,7 +1533,10 @@ class CARERMultiHorizonTrainer:
             out = self.model(batch)
             loss = self._compute_loss(out, batch)
             total_loss += float(loss["total"].item())
-            all_scores.append(torch.sigmoid(out["logits"]).cpu().numpy())
+            probs = out.get("probabilities")
+            if probs is None:
+                probs = torch.sigmoid(out["logits"])
+            all_scores.append(probs.cpu().numpy())
             all_labels.append(batch["targets"].cpu().numpy())
             all_masks.append(batch["target_masks"].cpu().numpy())
         scores = np.vstack(all_scores) if all_scores else np.zeros((0, len(self.horizon_keys)), dtype=np.float32)
@@ -1333,13 +1549,21 @@ class CARERMultiHorizonTrainer:
     def save_predictions(self, loader, meta_df: pd.DataFrame):
         self.model.eval()
         all_scores, all_labels, all_masks, all_idxs = [], [], [], []
+        all_hazards, all_gates = [], []
         for batch in loader:
             batch = self._move_batch(batch)
             out = self.model(batch)
-            all_scores.append(torch.sigmoid(out["logits"]).cpu().numpy())
+            probs = out.get("probabilities")
+            if probs is None:
+                probs = torch.sigmoid(out["logits"])
+            all_scores.append(probs.cpu().numpy())
             all_labels.append(batch["targets"].cpu().numpy())
             all_masks.append(batch["target_masks"].cpu().numpy())
             all_idxs.extend(batch["idx"].cpu().numpy().astype(np.int64).tolist())
+            if "interval_hazard" in out:
+                all_hazards.append(out["interval_hazard"].cpu().numpy())
+            if "stream_gate" in out:
+                all_gates.append(out["stream_gate"].cpu().numpy())
         if not all_scores:
             return
         df = build_prediction_frame(
@@ -1351,6 +1575,16 @@ class CARERMultiHorizonTrainer:
             meta_df=meta_df,
             threshold=self.threshold,
         )
+        if all_hazards:
+            hazards = np.vstack(all_hazards)
+            for h, key in enumerate(self.horizon_keys):
+                df[f"hazard_{key}"] = hazards[:, h].astype(np.float32)
+        if all_gates:
+            gates = np.vstack(all_gates)
+            for h, key in enumerate(self.horizon_keys):
+                df[f"gate_chronic_{key}"] = gates[:, h, 0].astype(np.float32)
+                df[f"gate_acute_{key}"] = gates[:, h, 1].astype(np.float32)
+                df[f"gate_historical_{key}"] = gates[:, h, 2].astype(np.float32)
         df.to_csv(os.path.join(self.pred_dir, f"preds_fold_{self.fold_id}.csv"), index=False)
 
     def _save_checkpoint(self):
@@ -1387,6 +1621,38 @@ def build_carer_model(
         freeze_reason_layers=int(model_cfg.get("freeze_reason_layers", 9)),
         pretrained_kwargs=pretrained_kwargs,
     )
+    if model_type == "haced_surv_carer":
+        return HACEDSurvCARERModel(
+            **common_kwargs,
+            time_attn_dim=int(model_cfg.get("time_attn_dim", common_kwargs["embed_dim"])),
+            transformer_heads=int(model_cfg.get("transformer_heads", 4)),
+            transformer_layers=int(model_cfg.get("transformer_layers", 1)),
+            use_rationale=bool(config.get("rationale", {}).get("enabled", False)),
+            horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
+            prediction_head=str(model_cfg.get("prediction_head", "survival")),
+            hist_feature_dim=int(model_cfg.get("hist_feature_dim", len(TARGET_LIKE_FEATURE_NAMES))),
+            use_evidence_decomposition=bool(model_cfg.get("use_evidence_decomposition", True)),
+            use_chronic_stream=bool(model_cfg.get("use_chronic_stream", True)),
+            use_acute_stream=bool(model_cfg.get("use_acute_stream", True)),
+            use_historical_stream=bool(model_cfg.get("use_historical_stream", True)),
+            note_contrastive_weight=float(config["training"].get("note_contrastive_weight", 0.05)),
+            temporal_age_weight=float(config["training"].get("temporal_age_weight", 0.05)),
+            historical_cf_weight=float(config["training"].get("historical_cf_weight", 0.05)),
+            pair_ranking_weight=float(config["training"].get("pair_ranking_weight", 0.05)),
+            gate_prior_weight=float(config["training"].get("gate_prior_weight", 0.01)),
+            decorrelation_weight=float(config["training"].get("decorrelation_weight", 0.01)),
+            smoothness_weight=float(config["training"].get("smoothness_weight", 0.001)),
+            contrastive_temperature=float(config["training"].get("contrastive_temperature", 0.10)),
+            recent_window_days=float(config["training"].get("recent_window_days", 90.0)),
+            age_shift_days=float(config["training"].get("age_shift_days", 180.0)),
+            age_margin=float(config["training"].get("age_margin", 0.01)),
+            short_margin=float(config["training"].get("short_margin", 0.01)),
+            hist_neg_tau=float(config["training"].get("hist_neg_tau", 0.05)),
+            hist_inv_weight=float(config["training"].get("hist_inv_weight", 0.25)),
+            hist_pos_weight=float(config["training"].get("hist_pos_weight", 0.25)),
+            pair_margin=float(config["training"].get("pair_margin", 0.02)),
+            initial_hazard_bias=float(config["training"].get("initial_hazard_bias", -8.0)),
+        )
     if model_type == "chrono_concept_carer":
         return ChronoConceptCARERModel(
             **common_kwargs,
