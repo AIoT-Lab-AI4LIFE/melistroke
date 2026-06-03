@@ -12,6 +12,7 @@ from torch.utils.data import DataLoader
 
 from src.sequence.dataset import sequence_collate
 from src.sequence.ethos_dataset import ethos_collate
+from src.sequence.gt_behrt_dataset import gt_behrt_collate
 from src.sequence.multihorizon import (
     MaskedMultiHorizonBCELoss,
     build_prediction_frame,
@@ -340,3 +341,32 @@ class MultiHorizonEthosTrainer(MultiHorizonSequenceTrainer):
         if best_state is not None:
             self.model.load_state_dict(best_state)
         return super().train()
+
+
+class MultiHorizonGTBEHRTTrainer(MultiHorizonSequenceTrainer):
+    def _get_loader(self, dataset, shuffle: bool = False):
+        return DataLoader(
+            dataset,
+            batch_size=self.batch_size,
+            shuffle=shuffle,
+            num_workers=0,
+            pin_memory=torch.cuda.is_available(),
+            collate_fn=gt_behrt_collate,
+        )
+
+    def _forward_batch(self, batch):
+        labels = batch["label"].to(self.device).float()
+        label_mask = batch["label_mask"].to(self.device).float()
+        outputs = self.model(
+            node_ids=batch["node_ids"].to(self.device),
+            node_type_ids=batch["node_type_ids"].to(self.device),
+            node_mask=batch["node_mask"].to(self.device),
+            visit_mask=batch["visit_mask"].to(self.device),
+            age_ids=batch["age_ids"].to(self.device),
+            time_ids=batch["time_ids"].to(self.device),
+            type_ids=batch["type_ids"].to(self.device),
+            pos_ids=batch["pos_ids"].to(self.device),
+        )
+        logits, _ = self._extract_logits_and_aux(outputs)
+        loss = self.criterion(logits, labels, label_mask)
+        return logits, loss

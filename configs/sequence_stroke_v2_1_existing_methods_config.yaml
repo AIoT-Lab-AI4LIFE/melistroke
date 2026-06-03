@@ -177,3 +177,44 @@ experiments:
       selection_metric: "macro_AUPRC"
     loss:
       monotonic_weight: 0.01
+
+  exp05_gt_behrt:
+    model:
+      type: "gt_behrt"
+      num_classes: 5
+      num_horizons: 5
+      time_mode: "feature"
+      time_feature_name: "delta_days"
+      time_scale: 365.0
+      tokenizer:
+        max_nodes_per_visit: 32
+        num_value_bins: 10
+        min_values_for_bins: 8
+        include_icd: true
+        include_lab_bins: true
+        include_omr_bins: true
+      graph:
+        embed_dim: 108
+        num_layers: 3
+        num_heads: 2
+        dropout: 0.2
+      temporal:
+        hidden_size: 540
+        num_layers: 6
+        num_heads: 12
+        intermediate_size: 512
+        dropout: 0.2
+        age_vocab_size: 103
+        time_vocab_size: 367
+        type_vocab_size: 11
+    training:
+      epochs: 50
+      batch_size: 32
+      learning_rate: 0.00003
+      early_stopping_patience: 10
+      weight_decay: 0.01
+      grad_clip: 1.0
+      pos_weight: "auto"
+      selection_metric: "macro_AUPRC"
+    loss:
+      monotonic_weight: 0.01

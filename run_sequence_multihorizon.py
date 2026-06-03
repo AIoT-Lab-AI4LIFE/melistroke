@@ -21,6 +21,7 @@ from src.sequence.benchmark_loader import load_sequence_benchmark
 from src.sequence.dataset import SequenceDataset
 from src.sequence.ethos_dataset import EthosSequenceDataset
 from src.sequence.ethos_tokenizer import EthosSequenceTokenizer
+from src.sequence.gt_behrt_dataset import GTBEHRTDataset, GTBEHRTVisitTokenizer
 from src.sequence.graph_builder import build_adjacency_matrix_from_sequences
 from src.sequence.multihorizon import (
     compute_pos_weight,
@@ -28,7 +29,11 @@ from src.sequence.multihorizon import (
     save_multihorizon_metrics,
     save_multihorizon_summary,
 )
-from src.sequence.multihorizon_trainer import MultiHorizonEthosTrainer, MultiHorizonSequenceTrainer
+from src.sequence.multihorizon_trainer import (
+    MultiHorizonEthosTrainer,
+    MultiHorizonGTBEHRTTrainer,
+    MultiHorizonSequenceTrainer,
+)
 from src.utils import set_seed, setup_logger
 
 
@@ -158,7 +163,72 @@ def main(
         times_val = build_times_from_raw(X_seq_val_raw, lengths_val, time_index, time_scale)
         times_test = build_times_from_raw(X_seq_test_raw, lengths_test, time_index, time_scale)
 
-        if model_type == "ethos_transformer":
+        if model_type == "gt_behrt":
+            tok_cfg = model_cfg.get("tokenizer", {})
+            tokenizer = GTBEHRTVisitTokenizer(
+                feature_names=list((feature_meta or {}).get("dyn_feature_names", [])),
+                static_feature_names=list((feature_meta or {}).get("static_feature_names", [])),
+                max_nodes_per_visit=int(tok_cfg.get("max_nodes_per_visit", 32)),
+                num_value_bins=int(tok_cfg.get("num_value_bins", 10)),
+                include_icd=bool(tok_cfg.get("include_icd", True)),
+                include_lab_bins=bool(tok_cfg.get("include_lab_bins", True)),
+                include_omr_bins=bool(tok_cfg.get("include_omr_bins", True)),
+                min_values_for_bins=int(tok_cfg.get("min_values_for_bins", 8)),
+            ).fit(X_seq_train_raw, lengths_train)
+            tok_dir = os.path.join(output_dir, "tokenizers")
+            os.makedirs(tok_dir, exist_ok=True)
+            tokenizer.dump_metadata(os.path.join(tok_dir, f"gt_behrt_tokenizer_fold_{fold.fold_id}.json"))
+            logger.info(
+                f"GT-BEHRT tokenizer | vocab={tokenizer.vocab_size} | "
+                f"max_nodes_per_visit={tokenizer.max_nodes_per_visit} | bins={tokenizer.num_value_bins}"
+            )
+
+            times_train_days = build_times_from_raw(X_seq_train_raw, lengths_train, time_index, 1.0)
+            times_val_days = build_times_from_raw(X_seq_val_raw, lengths_val, time_index, 1.0)
+            times_test_days = build_times_from_raw(X_seq_test_raw, lengths_test, time_index, 1.0)
+            train_ds = GTBEHRTDataset(
+                X_seq_train_raw,
+                lengths_train,
+                y[fold.train_idx],
+                y_masks[fold.train_idx],
+                tokenizer=tokenizer,
+                X_static=X_static_train,
+                times_days=times_train_days,
+                meta_idx=fold.train_idx,
+            )
+            val_ds = GTBEHRTDataset(
+                X_seq_val_raw,
+                lengths_val,
+                y[fold.val_idx],
+                y_masks[fold.val_idx],
+                tokenizer=tokenizer,
+                X_static=X_static_val,
+                times_days=times_val_days,
+                meta_idx=fold.val_idx,
+            )
+            test_ds = GTBEHRTDataset(
+                X_seq_test_raw,
+                lengths_test,
+                y[fold.test_idx],
+                y_masks[fold.test_idx],
+                tokenizer=tokenizer,
+                X_static=X_static_test,
+                times_days=times_test_days,
+                meta_idx=fold.test_idx,
+            )
+            static_dim = X_static.shape[1] if X_static is not None else 0
+            model = build_model(
+                model_cfg,
+                input_dim=X_seq.shape[2],
+                static_dim=static_dim,
+                vocab_size=tokenizer.vocab_size,
+                max_visits=X_seq.shape[1],
+                time_feature_index=time_index,
+            )
+            trainer = MultiHorizonGTBEHRTTrainer(
+                model, train_ds, val_ds, config, logger, fold.fold_id, output_dir, horizon_keys, model_name=model_type
+            )
+        elif model_type == "ethos_transformer":
             tok_cfg = model_cfg.get("tokenizer", {})
             tokenizer = EthosSequenceTokenizer(
                 n_quantiles=int(tok_cfg.get("n_quantiles", 10)),

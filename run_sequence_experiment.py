@@ -26,6 +26,7 @@ from src.sequence.ethos_dataset import EthosSequenceDataset
 from src.sequence.ethos_model import EthosTransformerLM
 from src.sequence.ethos_trainer import EthosSequenceTrainer
 from src.sequence.ethos_tokenizer import EthosSequenceTokenizer
+from src.sequence.gt_behrt import GTBEHRTClassifier
 from src.utils import setup_logger, set_seed
 
 
@@ -155,6 +156,31 @@ def build_model(
                 if model_cfg.get("num_horizons") is not None
                 else None
             ),
+        )
+
+    if model_type == "gt_behrt":
+        if vocab_size is None:
+            raise ValueError("vocab_size is required for gt_behrt.")
+        tok_cfg = model_cfg.get("tokenizer", {})
+        graph_cfg = model_cfg.get("graph", {})
+        temporal_cfg = model_cfg.get("temporal", {})
+        graph_embed_dim = int(graph_cfg.get("embed_dim", model_cfg.get("graph_embed_dim", 108)))
+        return GTBEHRTClassifier(
+            vocab_size=int(vocab_size),
+            num_horizons=int(model_cfg.get("num_horizons", model_cfg["num_classes"])),
+            max_visits=int(tok_cfg.get("max_visits", max_visits or 50)),
+            graph_embed_dim=graph_embed_dim,
+            graph_layers=int(graph_cfg.get("num_layers", 3)),
+            graph_heads=int(graph_cfg.get("num_heads", 2)),
+            graph_dropout=float(graph_cfg.get("dropout", model_cfg.get("graph_dropout_prob", 0.2))),
+            hidden_size=int(temporal_cfg.get("hidden_size", graph_embed_dim * 5)),
+            temporal_layers=int(temporal_cfg.get("num_layers", model_cfg.get("num_hidden_layers", 6))),
+            temporal_heads=int(temporal_cfg.get("num_heads", model_cfg.get("num_attention_heads", 12))),
+            intermediate_size=int(temporal_cfg.get("intermediate_size", model_cfg.get("intermediate_size", 512))),
+            dropout=float(temporal_cfg.get("dropout", model_cfg.get("hidden_dropout_prob", 0.2))),
+            age_vocab_size=int(temporal_cfg.get("age_vocab_size", 103)),
+            time_vocab_size=int(temporal_cfg.get("time_vocab_size", 367)),
+            type_vocab_size=int(temporal_cfg.get("type_vocab_size", 11)),
         )
 
     if model_type == "hitanet":
