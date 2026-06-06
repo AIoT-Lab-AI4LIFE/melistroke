@@ -13,6 +13,7 @@ from torch.utils.data import DataLoader
 from src.sequence.dataset import sequence_collate
 from src.sequence.ethos_dataset import ethos_collate
 from src.sequence.gt_behrt_dataset import gt_behrt_collate
+from src.sequence.kedgn_dataset import kedgn_collate
 from src.sequence.multihorizon import (
     MaskedMultiHorizonBCELoss,
     build_prediction_frame,
@@ -370,3 +371,32 @@ class MultiHorizonGTBEHRTTrainer(MultiHorizonSequenceTrainer):
         logits, _ = self._extract_logits_and_aux(outputs)
         loss = self.criterion(logits, labels, label_mask)
         return logits, loss
+
+class MultiHorizonKEDGNTrainer(MultiHorizonSequenceTrainer):
+    def _get_loader(self, dataset, shuffle: bool = False):
+        return DataLoader(
+            dataset,
+            batch_size=self.batch_size,
+            shuffle=shuffle,
+            num_workers=0,
+            pin_memory=torch.cuda.is_available(),
+            collate_fn=kedgn_collate,
+        )
+
+    def _forward_batch(self, batch):
+        labels = batch["label"].to(self.device).float()
+        label_mask = batch["label_mask"].to(self.device).float()
+        static = batch.get("static")
+        if static is not None:
+            static = static.to(self.device)
+        logits = self.model(
+            values=batch["values"].to(self.device),
+            observed_mask=batch["observed_mask"].to(self.device),
+            lengths=batch["lengths"].to(self.device),
+            avg_interval=batch["avg_interval"].to(self.device),
+            times=batch["times"].to(self.device),
+            static=static,
+        )
+        loss = self.criterion(logits, labels, label_mask)
+        return logits, loss
+

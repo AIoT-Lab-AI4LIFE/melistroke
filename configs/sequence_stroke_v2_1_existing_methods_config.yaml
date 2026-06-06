@@ -218,3 +218,45 @@ experiments:
       selection_metric: "macro_AUPRC"
     loss:
       monotonic_weight: 0.01
+
+  exp06_kedgn:
+    model:
+      type: "kedgn"
+      num_classes: 5
+      num_horizons: 5
+      hidden_dim: 12
+      query_vector_dim: 5
+      node_emb_dim: 16
+      classifier_hidden: 200
+      rarity_alpha: 1.0
+      plm_rep_dim: 768
+      time_mode: "feature"
+      time_feature_name: "delta_days"
+      time_scale: 365.0
+      use_static: true
+      variables:
+        include_icd: true
+        include_labs: true
+        include_omr: true
+        normalize_continuous: true
+      semantic:
+        source: "template"
+        encoder: "plm"
+        model_name: "yikuan8/Clinical-Longformer"
+        plm_rep_dim: 768
+        cache_dir: "data/stroke_prediction_standard_v2_1/kedgn_semantics"
+        local_files_only: true
+        device: "cpu"
+        batch_size: 16
+        max_length: 128
+    training:
+      epochs: 50
+      batch_size: 8
+      learning_rate: 0.001
+      early_stopping_patience: 10
+      weight_decay: 0.00001
+      grad_clip: 1.0
+      pos_weight: "auto"
+      selection_metric: "macro_AUPRC"
+    loss:
+      monotonic_weight: 0.01

@@ -27,6 +27,7 @@ from src.sequence.ethos_model import EthosTransformerLM
 from src.sequence.ethos_trainer import EthosSequenceTrainer
 from src.sequence.ethos_tokenizer import EthosSequenceTokenizer
 from src.sequence.gt_behrt import GTBEHRTClassifier
+from src.sequence.kedgn import KEDGNClassifier
 from src.utils import setup_logger, set_seed
 
 
@@ -104,6 +105,8 @@ def build_model(
     vocab_size=None,
     max_visits=None,
     time_feature_index=None,
+    num_variables=None,
+    variable_reps=None,
 ):
     model_type = model_cfg.get("type", "lstm")
     if model_type == "lstm":
@@ -181,6 +184,27 @@ def build_model(
             age_vocab_size=int(temporal_cfg.get("age_vocab_size", 103)),
             time_vocab_size=int(temporal_cfg.get("time_vocab_size", 367)),
             type_vocab_size=int(temporal_cfg.get("type_vocab_size", 11)),
+        )
+
+    if model_type == "kedgn":
+        if num_variables is None:
+            raise ValueError("num_variables is required for KEDGN.")
+        if variable_reps is None:
+            raise ValueError("variable_reps is required for KEDGN.")
+        semantic_cfg = dict(model_cfg.get("semantic", {}) or {})
+        plm_rep_dim = int(model_cfg.get("plm_rep_dim", semantic_cfg.get("plm_rep_dim", variable_reps.shape[1])))
+        return KEDGNClassifier(
+            num_variables=int(num_variables),
+            num_horizons=int(model_cfg.get("num_horizons", model_cfg["num_classes"])),
+            hidden_dim=int(model_cfg.get("hidden_dim", 12)),
+            static_dim=int(static_dim),
+            classifier_hidden=int(model_cfg.get("classifier_hidden", 200)),
+            rarity_alpha=float(model_cfg.get("rarity_alpha", 1.0)),
+            query_vector_dim=int(model_cfg.get("query_vector_dim", 5)),
+            node_emb_dim=int(model_cfg.get("node_emb_dim", 16)),
+            plm_rep_dim=plm_rep_dim,
+            variable_reps=variable_reps,
+            use_static=bool(model_cfg.get("use_static", True)),
         )
 
     if model_type == "hitanet":

@@ -22,6 +22,7 @@ from src.sequence.dataset import SequenceDataset
 from src.sequence.ethos_dataset import EthosSequenceDataset
 from src.sequence.ethos_tokenizer import EthosSequenceTokenizer
 from src.sequence.gt_behrt_dataset import GTBEHRTDataset, GTBEHRTVisitTokenizer
+from src.sequence.kedgn_dataset import KEDGNFeatureAdapter, KEDGNDataset, ensure_kedgn_variable_reps
 from src.sequence.graph_builder import build_adjacency_matrix_from_sequences
 from src.sequence.multihorizon import (
     compute_pos_weight,
@@ -32,6 +33,7 @@ from src.sequence.multihorizon import (
 from src.sequence.multihorizon_trainer import (
     MultiHorizonEthosTrainer,
     MultiHorizonGTBEHRTTrainer,
+    MultiHorizonKEDGNTrainer,
     MultiHorizonSequenceTrainer,
 )
 from src.utils import set_seed, setup_logger
@@ -226,6 +228,79 @@ def main(
                 time_feature_index=time_index,
             )
             trainer = MultiHorizonGTBEHRTTrainer(
+                model, train_ds, val_ds, config, logger, fold.fold_id, output_dir, horizon_keys, model_name=model_type
+            )
+        elif model_type == "kedgn":
+            var_cfg = dict(model_cfg.get("variables", {}) or {})
+            adapter = KEDGNFeatureAdapter(
+                feature_names=list((feature_meta or {}).get("dyn_feature_names", [])),
+                patients_jsonl=config.get("data", {}).get("patients_jsonl"),
+                include_icd=bool(var_cfg.get("include_icd", True)),
+                include_labs=bool(var_cfg.get("include_labs", True)),
+                include_omr=bool(var_cfg.get("include_omr", True)),
+                normalize_continuous=bool(var_cfg.get("normalize_continuous", True)),
+                time_scale=float(model_cfg.get("time_scale", time_scale)),
+            ).fit(X_seq_train_raw, lengths_train)
+            tok_dir = os.path.join(output_dir, "tokenizers")
+            os.makedirs(tok_dir, exist_ok=True)
+            adapter.dump_metadata(os.path.join(tok_dir, f"kedgn_adapter_fold_{fold.fold_id}.json"))
+
+            semantic_cfg = dict(model_cfg.get("semantic", {}) or {})
+            semantic_cfg.setdefault("plm_rep_dim", int(model_cfg.get("plm_rep_dim", 768)))
+            variable_reps = ensure_kedgn_variable_reps(
+                adapter.variable_metadata(),
+                semantic_cfg,
+                logger=logger,
+            )
+            logger.info(
+                f"KEDGN adapter | variables={adapter.num_variables} | "
+                f"semantic_reps={tuple(variable_reps.shape)}"
+            )
+
+            times_train_days = build_times_from_raw(X_seq_train_raw, lengths_train, time_index, 1.0)
+            times_val_days = build_times_from_raw(X_seq_val_raw, lengths_val, time_index, 1.0)
+            times_test_days = build_times_from_raw(X_seq_test_raw, lengths_test, time_index, 1.0)
+            train_ds = KEDGNDataset(
+                X_seq_train_raw,
+                lengths_train,
+                y[fold.train_idx],
+                y_masks[fold.train_idx],
+                adapter,
+                X_static=X_static_train,
+                times_days=times_train_days,
+                meta_idx=fold.train_idx,
+            )
+            val_ds = KEDGNDataset(
+                X_seq_val_raw,
+                lengths_val,
+                y[fold.val_idx],
+                y_masks[fold.val_idx],
+                adapter,
+                X_static=X_static_val,
+                times_days=times_val_days,
+                meta_idx=fold.val_idx,
+            )
+            test_ds = KEDGNDataset(
+                X_seq_test_raw,
+                lengths_test,
+                y[fold.test_idx],
+                y_masks[fold.test_idx],
+                adapter,
+                X_static=X_static_test,
+                times_days=times_test_days,
+                meta_idx=fold.test_idx,
+            )
+            static_dim = X_static.shape[1] if X_static is not None else 0
+            model = build_model(
+                model_cfg,
+                input_dim=X_seq.shape[2],
+                static_dim=static_dim,
+                max_visits=X_seq.shape[1],
+                time_feature_index=time_index,
+                num_variables=adapter.num_variables,
+                variable_reps=variable_reps,
+            )
+            trainer = MultiHorizonKEDGNTrainer(
                 model, train_ds, val_ds, config, logger, fold.fold_id, output_dir, horizon_keys, model_name=model_type
             )
         elif model_type == "ethos_transformer":
