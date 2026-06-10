@@ -9,6 +9,30 @@ from models.encoders import ClinicalNoteEncoder, HiTANetStructuredEncoder
 from src.sequence.survival import cumulative_risk_from_hazards, logits_from_probabilities
 
 
+
+def _parse_pair_ranking_horizons(value: object, num_horizons: int) -> list[int]:
+    if num_horizons <= 0:
+        return []
+    if value is None:
+        candidates = [min(1, num_horizons - 1), min(2, num_horizons - 1)]
+    elif isinstance(value, str):
+        raw = value.strip().lower()
+        if raw == "all":
+            candidates = list(range(num_horizons))
+        elif raw in {"short", "early"}:
+            candidates = [0, min(1, num_horizons - 1), min(2, num_horizons - 1)]
+        else:
+            candidates = [int(part.strip()) for part in raw.split(",") if part.strip()]
+    else:
+        candidates = [int(item) for item in value]  # type: ignore[arg-type]
+
+    out: list[int] = []
+    for idx in candidates:
+        if 0 <= int(idx) < num_horizons and int(idx) not in out:
+            out.append(int(idx))
+    return out
+
+
 def _masked_softmax(scores: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     mask = mask.bool()
     scores = scores.masked_fill(~mask, -1e9)
@@ -292,6 +316,7 @@ class HACEDSurvCARERModel(nn.Module):
         hist_inv_weight: float = 0.25,
         hist_pos_weight: float = 0.25,
         pair_margin: float = 0.02,
+        pair_ranking_horizons: object = None,
         initial_hazard_bias: float = -8.0,
         pretrained_kwargs: dict | None = None,
         **_: object,
@@ -331,6 +356,10 @@ class HACEDSurvCARERModel(nn.Module):
         self.hist_inv_weight = float(hist_inv_weight)
         self.hist_pos_weight = float(hist_pos_weight)
         self.pair_margin = float(pair_margin)
+        self.pair_ranking_horizons = _parse_pair_ranking_horizons(
+            pair_ranking_horizons,
+            self.num_classes,
+        )
 
         self.struct_enc = HiTANetStructuredEncoder(
             num_icd_codes=num_icd_codes,
@@ -622,7 +651,9 @@ class HACEDSurvCARERModel(nn.Module):
         if targets is None or masks is None or hard_negative is None:
             return risk.new_zeros(())
         losses = []
-        for h in [min(1, risk.size(1) - 1), min(2, risk.size(1) - 1)]:
+        for h in self.pair_ranking_horizons:
+            if h >= risk.size(1):
+                continue
             pos = (targets[:, h] > 0.5) & (masks[:, h] > 0.5)
             neg = (hard_negative.view(-1) > 0.5) & (targets[:, h] < 0.5) & (masks[:, h] > 0.5)
             if int(pos.sum().item()) == 0 or int(neg.sum().item()) == 0:
@@ -651,23 +682,25 @@ class HACEDSurvCARERModel(nn.Module):
         target_embedding: torch.Tensor,
         batch: dict,
     ) -> tuple[dict[str, torch.Tensor], dict[str, float]]:
-        raw = {
-            "note_contrastive": self._visit_note_contrastive_loss(
+        raw: dict[str, torch.Tensor] = {}
+        weights: dict[str, float] = {}
+        if self.note_contrastive_weight > 0:
+            raw["note_contrastive"] = self._visit_note_contrastive_loss(
                 structured_visit_states,
                 note_ctx,
                 note_mask,
                 visit_mask,
-            ),
-            "gate_prior": self._gate_prior_loss(base_pred["stream_gate_logits"]),
-            "stream_decorrelation": self._decorrelation_loss(base_pred),
-            "attention_smoothness": self._smoothness_loss(base_pred, visit_mask),
-        }
-        weights = {
-            "note_contrastive": self.note_contrastive_weight,
-            "gate_prior": self.gate_prior_weight,
-            "stream_decorrelation": self.decorrelation_weight,
-            "attention_smoothness": self.smoothness_weight,
-        }
+            )
+            weights["note_contrastive"] = self.note_contrastive_weight
+        if self.gate_prior_weight > 0:
+            raw["gate_prior"] = self._gate_prior_loss(base_pred["stream_gate_logits"])
+            weights["gate_prior"] = self.gate_prior_weight
+        if self.decorrelation_weight > 0:
+            raw["stream_decorrelation"] = self._decorrelation_loss(base_pred)
+            weights["stream_decorrelation"] = self.decorrelation_weight
+        if self.smoothness_weight > 0:
+            raw["attention_smoothness"] = self._smoothness_loss(base_pred, visit_mask)
+            weights["attention_smoothness"] = self.smoothness_weight
 
         hard_negative = batch.get("hard_negative")
         has_any_note = batch.get("has_any_note")

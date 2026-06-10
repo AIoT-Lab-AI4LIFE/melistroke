@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
@@ -1429,6 +1430,8 @@ def _build_summary(
         "visit_position_summary": [],
         "visit_gate_mean": None,
         "stream_gate_mean": {},
+        "stream_gate_diagnostics": {},
+        "stream_gate_by_horizon_summary": [],
         "hard_negative_tags": {},
         "top_note_tokens": [],
         "top_reason_tokens": [],
@@ -1511,6 +1514,8 @@ def _build_summary(
         name: {"mean": _safe_mean(values), "std": _safe_std(values), "count": int(len(values))}
         for name, values in sorted(stream_gate_values.items())
     }
+    summary["stream_gate_diagnostics"] = _build_stream_gate_diagnostics(local_reports)
+    summary["stream_gate_by_horizon_summary"] = _build_stream_gate_by_horizon_summary(local_reports)
     summary["hard_negative_tags"] = _aggregate_hard_negative_tags(local_reports)
 
     visit_summary = []
@@ -1570,6 +1575,117 @@ def _aggregate_hard_negative_tags(local_reports: list[dict]) -> dict:
     return rows
 
 
+
+def _gate_entropy(values: list[float]) -> tuple[float, float]:
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size == 0:
+        return 0.0, 0.0
+    arr = np.clip(arr, 1e-12, 1.0)
+    arr = arr / max(float(arr.sum()), 1e-12)
+    entropy = float(-(arr * np.log(arr)).sum())
+    norm_entropy = entropy / float(np.log(arr.size)) if arr.size > 1 else 0.0
+    return entropy, norm_entropy
+
+
+def _build_stream_gate_diagnostics(local_reports: list[dict]) -> dict:
+    specs = [
+        (
+            "acute_chronic_historical",
+            [("chronic", "chronic_share"), ("acute", "acute_share"), ("historical", "historical_share")],
+        ),
+        ("persistent_episodic", [("persistent", "persistent_share"), ("episodic", "episodic_share")]),
+        (
+            "local_global",
+            [("local_or_episodic", "local_or_episodic_share"), ("global_or_persistent", "global_or_persistent_share")],
+        ),
+    ]
+    for family, spec in specs:
+        rows: list[list[float]] = []
+        dominant = Counter()
+        for item in local_reports:
+            extras = item.get("model_extras") or {}
+            if not all(key in extras for _, key in spec):
+                continue
+            values = [float(extras[key]) for _, key in spec]
+            if sum(values) <= 0:
+                continue
+            rows.append(values)
+            dominant[spec[int(np.argmax(values))][0]] += 1
+        if not rows:
+            continue
+        arr = np.asarray(rows, dtype=np.float64)
+        entropies = [_gate_entropy(row.tolist())[1] for row in arr]
+        max_share = arr.max(axis=1)
+        out = {
+            "stream_family": family,
+            "num_samples": int(arr.shape[0]),
+            "mean_normalized_entropy": float(np.mean(entropies)),
+            "std_normalized_entropy": float(np.std(entropies)),
+            "mean_max_share": float(np.mean(max_share)),
+            "collapse_rate_0p90": float(np.mean(max_share >= 0.90)),
+        }
+        for name, _ in spec:
+            out[f"dominant_{name}_rate"] = float(dominant.get(name, 0) / max(arr.shape[0], 1))
+        return out
+    return {}
+
+
+def _horizon_sort_key(value: object) -> tuple[int, str]:
+    text = str(value)
+    match = re.search(r"\d+", text)
+    if match:
+        return int(match.group(0)), text
+    return 10**9, text
+
+
+def _build_stream_gate_by_horizon_summary(local_reports: list[dict]) -> list[dict]:
+    stream_values: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    entropy_values: dict[str, list[float]] = defaultdict(list)
+    max_values: dict[str, list[float]] = defaultdict(list)
+    for item in local_reports:
+        extras = item.get("model_extras") or {}
+        horizon_gates = extras.get("stream_gate_by_horizon") or {}
+        for horizon_key, gates in horizon_gates.items():
+            if not isinstance(gates, dict):
+                continue
+            values = [float(v) for v in gates.values()]
+            if not values or sum(values) <= 0:
+                continue
+            for stream, value in gates.items():
+                stream_values[str(horizon_key)][str(stream)].append(float(value))
+            entropy_values[str(horizon_key)].append(_gate_entropy(values)[1])
+            max_values[str(horizon_key)].append(float(max(values)))
+
+        persistent_by_horizon = extras.get("persistent_share_by_horizon") or {}
+        for horizon_key, persistent in persistent_by_horizon.items():
+            p_val = float(persistent)
+            e_val = float(1.0 - p_val)
+            stream_values[str(horizon_key)]["persistent"].append(p_val)
+            stream_values[str(horizon_key)]["episodic"].append(e_val)
+            entropy_values[str(horizon_key)].append(_gate_entropy([p_val, e_val])[1])
+            max_values[str(horizon_key)].append(max(p_val, e_val))
+
+    rows: list[dict] = []
+    for horizon_key in sorted(stream_values, key=_horizon_sort_key):
+        streams = stream_values[horizon_key]
+        means = {stream: _safe_mean(values) for stream, values in sorted(streams.items())}
+        valid_means = {key: value for key, value in means.items() if value is not None}
+        row = {
+            "horizon_key": horizon_key,
+            "count": int(max((len(values) for values in streams.values()), default=0)),
+            "dominant_stream": max(valid_means.items(), key=lambda item: float(item[1]))[0] if valid_means else None,
+            "mean_normalized_entropy": _safe_mean(entropy_values[horizon_key]),
+            "collapse_rate_0p90": (
+                float(np.mean(np.asarray(max_values[horizon_key], dtype=np.float64) >= 0.90))
+                if max_values[horizon_key]
+                else None
+            ),
+        }
+        for stream, value in means.items():
+            row[f"mean_{stream}"] = value
+        rows.append(row)
+    return rows
+
 def _aggregate_ablation(local_reports: list[dict], field_name: str) -> dict:
     grouped = defaultdict(lambda: {"delta": [], "abs_share": [], "ablate_prob": []})
     for item in local_reports:
@@ -1615,6 +1731,11 @@ def _build_fold_summary_frame(fold_results: list[FoldXAIResult]) -> pd.DataFrame
         for name, payload in (result.summary.get("structured_groups") or {}).items():
             row[f"group_{name}_mean_abs_share"] = payload.get("mean_abs_share")
             row[f"group_{name}_mean_delta"] = payload.get("mean_delta")
+        gate_diag = result.summary.get("stream_gate_diagnostics") or {}
+        row["stream_gate_family"] = gate_diag.get("stream_family")
+        row["stream_gate_mean_normalized_entropy"] = gate_diag.get("mean_normalized_entropy")
+        row["stream_gate_mean_max_share"] = gate_diag.get("mean_max_share")
+        row["stream_gate_collapse_rate_0p90"] = gate_diag.get("collapse_rate_0p90")
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -1708,6 +1829,42 @@ def _plot_visit_summary(rows: list[dict], output_path: Path) -> None:
     plt.close()
 
 
+
+def _plot_stream_gate_by_horizon(rows: list[dict], output_path: Path) -> None:
+    if not rows:
+        return
+    df = pd.DataFrame(rows)
+    stream_cols = [
+        col
+        for col in df.columns
+        if col.startswith("mean_") and col not in {"mean_normalized_entropy"}
+    ]
+    if not stream_cols:
+        return
+    x = np.arange(len(df))
+    bottom = np.zeros(len(df), dtype=np.float64)
+    color_map = {
+        "mean_chronic": "#4c78a8",
+        "mean_acute": "#f58518",
+        "mean_historical": "#54a24b",
+        "mean_persistent": "#4c78a8",
+        "mean_episodic": "#f58518",
+    }
+    plt.figure(figsize=(7, 4))
+    for col in stream_cols:
+        values = df[col].fillna(0.0).to_numpy(dtype=np.float64)
+        plt.bar(x, values, bottom=bottom, label=col.replace("mean_", ""), color=color_map.get(col))
+        bottom += values
+    plt.xticks(x, df["horizon_key"].astype(str).tolist())
+    plt.ylim(0, 1.0)
+    plt.xlabel("Horizon")
+    plt.ylabel("Mean Gate Share")
+    plt.title("Stream Gate by Horizon")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=200)
+    plt.close()
+
 def _write_xai_outputs(
     xai_dir: Path,
     local_reports: list[dict],
@@ -1740,8 +1897,20 @@ def _write_xai_outputs(
         xai_dir / "stream_gate_summary.csv",
         _summary_table(summary.get("stream_gate_mean", {})),
     )
+    _write_dataframe(
+        xai_dir / "stream_gate_diagnostics.csv",
+        pd.DataFrame([summary.get("stream_gate_diagnostics", {})]),
+    )
+    _write_dataframe(
+        xai_dir / "stream_gate_by_horizon_summary.csv",
+        pd.DataFrame(summary.get("stream_gate_by_horizon_summary", [])),
+    )
     _plot_modality_summary(summary.get("modality", {}), xai_dir / "modality_share_mean.png")
     _plot_visit_summary(summary.get("visit_position_summary", []), xai_dir / "visit_attention_mean.png")
+    _plot_stream_gate_by_horizon(
+        summary.get("stream_gate_by_horizon_summary", []),
+        xai_dir / "stream_gate_by_horizon.png",
+    )
 
 
 def _write_manifest(
@@ -1778,6 +1947,8 @@ def _write_manifest(
                 "visit_attention_fused",
                 "attention_pooling_weights",
                 "fusion_gate",
+                "stream_gate_diagnostics",
+                "stream_gate_by_horizon_summary",
             ],
             "faithful_signals": [
                 "modality_ablation_delta",
@@ -1823,6 +1994,8 @@ def _write_aggregate_manifest(
                 "visit_attention_fused",
                 "attention_pooling_weights",
                 "fusion_gate",
+                "stream_gate_diagnostics",
+                "stream_gate_by_horizon_summary",
             ],
             "faithful_signals": [
                 "modality_ablation_delta",

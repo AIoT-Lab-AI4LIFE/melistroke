@@ -1367,9 +1367,12 @@ class CARERMultiHorizonTrainer:
         model_cfg = dict(config.get("model", {}) or {})
         objective = str(loss_cfg.get("objective", "bce")).strip().lower()
         model_type = str(model_cfg.get("type", "")).strip().lower()
-        head_type = str(model_cfg.get("prediction_head", "survival")).strip().lower()
+        default_head = "bce" if model_type == "haced_rank_carer" else "survival"
+        head_type = str(model_cfg.get("prediction_head", default_head)).strip().lower()
         self.use_survival_loss = objective in {"survival", "piecewise_exponential"} or (
-            model_type == "haced_surv_carer" and head_type == "survival" and objective != "bce"
+            model_type in {"haced_surv_carer", "haced_rank_carer"}
+            and head_type == "survival"
+            and objective != "bce"
         )
         self.horizon_loss_weight = float(
             loss_cfg.get("horizon_loss_weight", train_cfg.get("horizon_loss_weight", 0.10 if self.use_survival_loss else 1.0))
@@ -1621,7 +1624,13 @@ def build_carer_model(
         freeze_reason_layers=int(model_cfg.get("freeze_reason_layers", 9)),
         pretrained_kwargs=pretrained_kwargs,
     )
-    if model_type == "haced_surv_carer":
+    if model_type in {"haced_surv_carer", "haced_rank_carer"}:
+        prediction_head = str(
+            model_cfg.get(
+                "prediction_head",
+                "bce" if model_type == "haced_rank_carer" else "survival",
+            )
+        )
         return HACEDSurvCARERModel(
             **common_kwargs,
             time_attn_dim=int(model_cfg.get("time_attn_dim", common_kwargs["embed_dim"])),
@@ -1629,7 +1638,7 @@ def build_carer_model(
             transformer_layers=int(model_cfg.get("transformer_layers", 1)),
             use_rationale=bool(config.get("rationale", {}).get("enabled", False)),
             horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
-            prediction_head=str(model_cfg.get("prediction_head", "survival")),
+            prediction_head=prediction_head,
             hist_feature_dim=int(model_cfg.get("hist_feature_dim", len(TARGET_LIKE_FEATURE_NAMES))),
             use_evidence_decomposition=bool(model_cfg.get("use_evidence_decomposition", True)),
             use_chronic_stream=bool(model_cfg.get("use_chronic_stream", True)),
@@ -1651,6 +1660,7 @@ def build_carer_model(
             hist_inv_weight=float(config["training"].get("hist_inv_weight", 0.25)),
             hist_pos_weight=float(config["training"].get("hist_pos_weight", 0.25)),
             pair_margin=float(config["training"].get("pair_margin", 0.02)),
+            pair_ranking_horizons=config["training"].get("pair_ranking_horizons", None),
             initial_hazard_bias=float(config["training"].get("initial_hazard_bias", -8.0)),
         )
     if model_type == "chrono_concept_carer":
