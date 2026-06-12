@@ -58,6 +58,8 @@ def main(
     epochs: int | None = None,
     batch_size: int | None = None,
     cv_strategy: str | None = None,
+    resume: bool = False,
+    resume_path: str | None = None,
 ):
     with open(config_path, "r") as f:
         config = yaml.safe_load(f)
@@ -82,6 +84,10 @@ def main(
         config["training"]["epochs"] = int(epochs)
     if batch_size is not None:
         config["training"]["batch_size"] = int(batch_size)
+    if resume_path is not None:
+        config["training"]["resume_path"] = str(resume_path)
+    elif resume:
+        config["training"]["resume_path"] = "auto"
 
     horizon_keys = resolve_horizon_keys(config)
     num_horizons = len(horizon_keys)
@@ -239,6 +245,17 @@ if __name__ == "__main__":
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--cv-strategy", type=str, default=None)
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from models/carer_fold_<fold>_last.pth if present, otherwise best.pth.",
+    )
+    parser.add_argument(
+        "--resume-path",
+        type=str,
+        default=None,
+        help="Explicit checkpoint path to resume from. Overrides --resume auto-detection.",
+    )
     args = parser.parse_args()
     main(
         args.config,
@@ -249,4 +266,6 @@ if __name__ == "__main__":
         epochs=args.epochs,
         batch_size=args.batch_size,
         cv_strategy=args.cv_strategy,
+        resume=args.resume,
+        resume_path=args.resume_path,
     )

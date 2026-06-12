@@ -1411,6 +1411,9 @@ class CARERMultiHorizonTrainer:
         self.best_score = -1.0
         self.best_state = None
         self.history = []
+        self.start_epoch = 0
+        self.patience_counter = 0
+        self.resume_path = train_cfg.get("resume_path")
 
     def _get_loader(self, dataset, shuffle: bool = False):
         return DataLoader(
@@ -1424,6 +1427,99 @@ class CARERMultiHorizonTrainer:
 
     def _move_batch(self, batch: dict) -> dict:
         return {key: value.to(self.device) if isinstance(value, torch.Tensor) else value for key, value in batch.items()}
+
+    def _snapshot_model_state(self) -> dict[str, torch.Tensor]:
+        return {
+            name: tensor.detach().cpu().clone()
+            for name, tensor in self.model.state_dict().items()
+        }
+
+    def _resolve_resume_path(self) -> str | None:
+        explicit = self.resume_path
+        if explicit is None:
+            return None
+        if isinstance(explicit, str) and explicit.strip().lower() == "auto":
+            last_path = os.path.join(self.model_dir, f"{self.model_name}_fold_{self.fold_id}_last.pth")
+            best_path = os.path.join(self.model_dir, f"{self.model_name}_fold_{self.fold_id}_best.pth")
+            if os.path.exists(last_path):
+                return last_path
+            if os.path.exists(best_path):
+                return best_path
+            return None
+        explicit_path = str(explicit)
+        return explicit_path if os.path.exists(explicit_path) else None
+
+    def _try_resume(self) -> None:
+        path = self._resolve_resume_path()
+        if not path:
+            if self.resume_path is not None:
+                self.logger.warning(f"Resume requested, but no checkpoint found for fold {self.fold_id}.")
+            return
+        ckpt = torch.load(path, map_location=self.device, weights_only=False)
+        if not isinstance(ckpt, dict) or "model" not in ckpt:
+            self.logger.warning(f"Checkpoint at {path} has no 'model' key; skipping resume.")
+            return
+
+        missing, unexpected = self.model.load_state_dict(ckpt["model"], strict=False)
+        if missing:
+            self.logger.warning(f"Resume: missing keys ({len(missing)}) first={missing[:3]}")
+        if unexpected:
+            self.logger.warning(f"Resume: unexpected keys ({len(unexpected)}) first={unexpected[:3]}")
+
+        optimizer_restored = False
+        if "optimizer" in ckpt:
+            try:
+                self.optimizer.load_state_dict(ckpt["optimizer"])
+                optimizer_restored = True
+            except Exception as exc:
+                self.logger.warning(f"Resume: could not restore optimizer state ({exc}); continuing with fresh optimizer.")
+        scheduler_restored = False
+        if "scheduler" in ckpt:
+            try:
+                self.scheduler.load_state_dict(ckpt["scheduler"])
+                scheduler_restored = True
+            except Exception as exc:
+                self.logger.warning(f"Resume: could not restore scheduler state ({exc}); continuing with fresh scheduler.")
+
+        last_epoch = int(ckpt.get("epoch", -1))
+        self.start_epoch = max(last_epoch + 1, 0)
+        metrics = ckpt.get("metrics") or {}
+        self.best_state = ckpt.get("best_state") or {
+            "epoch": last_epoch,
+            "model": ckpt["model"],
+            "metrics": metrics,
+        }
+        best_metrics = (self.best_state or {}).get("metrics") or metrics
+        try:
+            self.best_score = float(ckpt.get("best_score", metrics_for_selection(best_metrics, self.selection_metric)))
+        except Exception:
+            self.best_score = -1.0
+        self.history = list(ckpt.get("history") or [])
+        self.patience_counter = int(ckpt.get("patience_counter", 0))
+        self.logger.info(
+            f"Resumed from {path} | next_epoch={self.start_epoch} | "
+            f"best_score={self.best_score:.4f} | history_len={len(self.history)} | "
+            f"optimizer_restored={optimizer_restored} | scheduler_restored={scheduler_restored}"
+        )
+
+    def _save_last_checkpoint(self, epoch: int, val_metrics: dict, patience_counter: int) -> None:
+        path = os.path.join(self.model_dir, f"{self.model_name}_fold_{self.fold_id}_last.pth")
+        torch.save(
+            {
+                "epoch": int(epoch),
+                "model": self.model.state_dict(),
+                "optimizer": self.optimizer.state_dict(),
+                "scheduler": self.scheduler.state_dict(),
+                "best_score": float(self.best_score),
+                "best_state": self.best_state,
+                "history": self.history,
+                "patience_counter": int(patience_counter),
+                "metrics": val_metrics,
+                "selection_metric": self.selection_metric,
+                "horizon_keys": self.horizon_keys,
+            },
+            path,
+        )
 
     def _compute_loss(self, out: dict, batch: dict) -> dict[str, torch.Tensor]:
         horizon_loss = self.criterion(out["logits"], batch["targets"].float(), batch["target_masks"].float())
@@ -1464,14 +1560,25 @@ class CARERMultiHorizonTrainer:
             f"Fold {self.fold_id} | device={self.device} | train={len(self.train_ds)} | "
             f"val={len(self.val_ds)} | selection={self.selection_metric}"
         )
-        patience_counter = 0
-        for epoch in range(self.epochs):
+        self._try_resume()
+        if self.start_epoch >= self.epochs:
+            self.logger.info(
+                f"Resume checkpoint already reached epoch {self.start_epoch}; "
+                f"configured epochs={self.epochs}. Nothing left to train."
+            )
+            if self.best_state:
+                self.model.load_state_dict(self.best_state["model"])
+            self._save_history()
+            return self.best_score
+
+        patience_counter = self.patience_counter
+        for epoch in range(self.start_epoch, self.epochs):
             self.model.train()
             total = cls = aux = align = 0.0
             num_batches = 0
             for batch in train_loader:
                 batch = self._move_batch(batch)
-                if epoch == 0 and num_batches == 0:
+                if epoch == self.start_epoch and num_batches == 0:
                     msg = [
                         f"First batch shapes | icd_seq={tuple(batch['icd_seq'].shape)}",
                         f"targets={tuple(batch['targets'].shape)}",
@@ -1513,14 +1620,19 @@ class CARERMultiHorizonTrainer:
             )
             if score > self.best_score:
                 self.best_score = score
-                self.best_state = {"epoch": epoch, "model": self.model.state_dict(), "metrics": val_metrics}
+                self.best_state = {
+                    "epoch": epoch,
+                    "model": self._snapshot_model_state(),
+                    "metrics": val_metrics,
+                }
                 self._save_checkpoint()
                 patience_counter = 0
             else:
                 patience_counter += 1
-                if patience_counter >= self.patience:
-                    self.logger.info(f"Early stopping at epoch {epoch + 1} (patience={self.patience})")
-                    break
+            self._save_last_checkpoint(epoch, val_metrics, patience_counter)
+            if patience_counter >= self.patience:
+                self.logger.info(f"Early stopping at epoch {epoch + 1} (patience={self.patience})")
+                break
         if self.best_state:
             self.model.load_state_dict(self.best_state["model"])
         self._save_history()
