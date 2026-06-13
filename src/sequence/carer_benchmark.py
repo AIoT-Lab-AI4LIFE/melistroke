@@ -78,6 +78,14 @@ HARD_NEGATIVE_TAG_NAMES = (
     "note_mentions_stroke_but_no_target",
     "high_vascular_burden",
     "severe_renal_burden",
+    "prior_target_event",
+    "prior_related_event",
+    "target_ruleout_language",
+    "target_symptom_or_lab_signal",
+    "note_mentions_target_but_no_target",
+    "high_chronic_risk_burden",
+    "cardiovascular_burden",
+    "renal_burden",
     "hard_negative_candidate",
 )
 
@@ -237,6 +245,18 @@ def _build_target_like_features(
     note_sources: tuple[str, ...] = ("discharge", "radiology"),
     note_char_per_visit: int | None = None,
 ) -> np.ndarray:
+    explicit = visit.get("target_like_features")
+    if isinstance(explicit, dict):
+        return np.asarray(
+            [float(explicit.get(name, 0.0) or 0.0) for name in TARGET_LIKE_FEATURE_NAMES],
+            dtype=np.float32,
+        )
+    if isinstance(explicit, (list, tuple)):
+        values = list(explicit)[: len(TARGET_LIKE_FEATURE_NAMES)]
+        if len(values) < len(TARGET_LIKE_FEATURE_NAMES):
+            values.extend([0.0] * (len(TARGET_LIKE_FEATURE_NAMES) - len(values)))
+        return np.asarray([float(v or 0.0) for v in values], dtype=np.float32)
+
     text = _visit_note_text(
         visit,
         note_sources=note_sources,
