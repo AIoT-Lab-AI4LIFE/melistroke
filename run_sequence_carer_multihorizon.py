@@ -34,8 +34,12 @@ def align_meta(meta_df, labels, masks, horizon_keys):
     meta.reset_index(drop=True, inplace=True)
     idx_array = meta["idx"].to_numpy(dtype=np.int64)
     for h, key in enumerate(horizon_keys):
-        meta[f"stroke_label_{key}"] = labels[idx_array, h].astype(np.int64)
-        meta[f"stroke_mask_{key}"] = masks[idx_array, h].astype(np.int64)
+        label_values = labels[idx_array, h].astype(np.int64)
+        mask_values = masks[idx_array, h].astype(np.int64)
+        meta[f"label_{key}"] = label_values
+        meta[f"mask_{key}"] = mask_values
+        meta[f"stroke_label_{key}"] = label_values
+        meta[f"stroke_mask_{key}"] = mask_values
     return meta
 
 

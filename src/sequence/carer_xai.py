@@ -206,11 +206,14 @@ def _resolve_requested_horizons(
         preferred = "stroke_30d"
         if preferred in horizon_keys:
             return [(preferred, horizon_keys.index(preferred))]
+        for idx, key in enumerate(horizon_keys):
+            if key.lower().endswith("_30d") or key.lower() == "30d":
+                return [(key, idx)]
         return [(horizon_keys[0], 0)]
 
     aliases = {key.lower(): key for key in horizon_keys}
     for key in horizon_keys:
-        suffix = key.lower().replace("stroke_", "")
+        suffix = key.lower().rsplit("_", 1)[-1] if "_" in key else key.lower().replace("stroke_", "")
         aliases[suffix] = key
         aliases[suffix.replace("d", "")] = key
     if raw not in aliases:

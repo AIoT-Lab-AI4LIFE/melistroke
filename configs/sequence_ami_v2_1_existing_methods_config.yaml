@@ -1,0 +1,266 @@
+project_name: AMI_Prediction_V2_1_MultiHorizon_Existing_Structured
+run_experiment: exp01_lstm
+data:
+  format: carer_jsonl_benchmark
+  patients_jsonl: data/ami_prediction_standard_v2_1/patients_multihorizon.jsonl
+  label_keys:
+  - ami_7d
+  - ami_30d
+  - ami_90d
+  - ami_180d
+  - ami_365d
+  drop_all_zero_mask: true
+  max_visits: 50
+  visit_truncation: tail
+  include_delta_days: true
+  include_lab_mask_features: true
+  include_omr_features: true
+  include_omr_mask_features: true
+  include_static_demo: true
+  max_icd_codes: 256
+  include_icd_other_bucket: true
+  lab_names:
+  - glucose
+  - hba1c
+  - creatinine
+  - blood_urea_nitrogen
+  - total_cholesterol
+  - ldl_c
+  - hdl_c
+  - triglycerides
+  - pt
+  - inr
+  - aptt
+  - hemoglobin
+  - platelet_count
+  - white_blood_cells
+  - c_reactive_protein
+  omr_feature_names:
+  - systolic_bp
+  - diastolic_bp
+  - bmi
+  - weight
+  - height
+  - egfr
+task:
+  type: multi_horizon
+  horizons_days:
+  - 7
+  - 30
+  - 90
+  - 180
+  - 365
+  num_horizons: 5
+paths:
+  root_output_dir: ./results/sequence_ami_v2_1_existing_methods
+  output: data/ami_prediction_standard_v2_1
+cv:
+  strategy: fixed_split
+  split_path: data/ami_prediction_standard_v2_1/split.json
+  n_folds: 1
+  random_state: 42
+  val_ratio: 0.125
+experiments:
+  exp01_lstm:
+    model:
+      type: lstm
+      hidden_dim: 128
+      num_layers: 1
+      dropout: 0.2
+      bidirectional: false
+      num_classes: 5
+      num_horizons: 5
+    training:
+      epochs: 100
+      batch_size: 128
+      learning_rate: 0.001
+      early_stopping_patience: 10
+      weight_decay: 1.0e-05
+      pos_weight: auto
+      selection_metric: macro_AUPRC
+    loss:
+      monotonic_weight: 0.01
+  exp02_ode_gat:
+    model:
+      type: ode_gat
+      num_classes: 5
+      time_mode: feature
+      time_feature_name: delta_days
+      time_scale: 365.0
+      adj_threshold: 0.3
+      ode:
+        hidden_dim: 64
+        solver: dopri5
+        atol: 0.001
+        rtol: 0.001
+        max_delta_t: 10.0
+      gat:
+        num_heads: 4
+        hidden_dim: 32
+        dropout: 0.3
+      fusion:
+        mlp_hidden:
+        - 64
+        - 32
+        dropout: 0.3
+      num_horizons: 5
+    training:
+      epochs: 100
+      batch_size: 8
+      learning_rate: 0.001
+      early_stopping_patience: 10
+      weight_decay: 1.0e-05
+      pos_weight: auto
+      selection_metric: macro_AUPRC
+    loss:
+      lambda_1: 0.1
+      lambda_2: 0.01
+      monotonic_weight: 0.01
+  exp03_ethos_corelike_cv:
+    model:
+      type: ethos_transformer
+      num_classes: 5
+      num_horizons: 5
+      time_mode: feature
+      time_feature_name: delta_days
+      time_scale: 365.0
+      tokenizer:
+        n_quantiles: 10
+        max_seq_len: 512
+        dynamic_top_k: 16
+        static_top_k: 8
+        include_time_tokens: true
+      transformer:
+        d_model: 256
+        num_heads: 8
+        num_layers: 4
+        ff_mult: 4
+        dropout: 0.1
+        tie_weights: true
+    training:
+      pretrain_epochs: 20
+      pretrain_patience: 5
+      pretrain_learning_rate: 0.0008
+      pretrain_weight_decay: 0.01
+      epochs: 50
+      batch_size: 64
+      learning_rate: 0.0003
+      early_stopping_patience: 10
+      weight_decay: 0.01
+      grad_clip: 1.0
+      pos_weight: auto
+      selection_metric: macro_AUPRC
+    loss:
+      stage2_loss_mode: combined
+      stage2_cls_weight: 1.0
+      stage2_lm_weight: 0.1
+      monotonic_weight: 0.01
+  exp04_hitanet:
+    model:
+      type: hitanet
+      num_classes: 5
+      hidden_dim: 256
+      time_hidden_dim: 64
+      key_hidden_dim: 64
+      time_attn_dim: 64
+      num_heads: 4
+      num_layers: 1
+      ff_dim: 1024
+      dropout: 0.5
+      time_scale: 365.0
+      time_mode: feature
+      time_feature_name: delta_days
+      use_static: true
+      num_horizons: 5
+    training:
+      epochs: 100
+      batch_size: 128
+      learning_rate: 0.0005
+      early_stopping_patience: 10
+      weight_decay: 1.0e-05
+      grad_clip: 1.0
+      pos_weight: auto
+      selection_metric: macro_AUPRC
+    loss:
+      monotonic_weight: 0.01
+  exp05_gt_behrt:
+    model:
+      type: gt_behrt
+      num_classes: 5
+      num_horizons: 5
+      time_mode: feature
+      time_feature_name: delta_days
+      time_scale: 365.0
+      tokenizer:
+        max_nodes_per_visit: 32
+        num_value_bins: 10
+        min_values_for_bins: 8
+        include_icd: true
+        include_lab_bins: true
+        include_omr_bins: true
+      graph:
+        embed_dim: 108
+        num_layers: 3
+        num_heads: 2
+        dropout: 0.2
+      temporal:
+        hidden_size: 540
+        num_layers: 6
+        num_heads: 12
+        intermediate_size: 512
+        dropout: 0.2
+        age_vocab_size: 103
+        time_vocab_size: 367
+        type_vocab_size: 11
+    training:
+      epochs: 50
+      batch_size: 32
+      learning_rate: 3.0e-05
+      early_stopping_patience: 10
+      weight_decay: 0.01
+      grad_clip: 1.0
+      pos_weight: auto
+      selection_metric: macro_AUPRC
+    loss:
+      monotonic_weight: 0.01
+  exp06_kedgn:
+    model:
+      type: kedgn
+      num_classes: 5
+      num_horizons: 5
+      hidden_dim: 12
+      query_vector_dim: 5
+      node_emb_dim: 16
+      classifier_hidden: 200
+      rarity_alpha: 1.0
+      plm_rep_dim: 768
+      time_mode: feature
+      time_feature_name: delta_days
+      time_scale: 365.0
+      use_static: true
+      variables:
+        include_icd: true
+        include_labs: true
+        include_omr: true
+        normalize_continuous: true
+      semantic:
+        source: template
+        encoder: plm
+        model_name: yikuan8/Clinical-Longformer
+        plm_rep_dim: 768
+        cache_dir: data/ami_prediction_standard_v2_1/kedgn_semantics
+        local_files_only: true
+        device: cpu
+        batch_size: 16
+        max_length: 128
+    training:
+      epochs: 50
+      batch_size: 8
+      learning_rate: 0.001
+      early_stopping_patience: 10
+      weight_decay: 1.0e-05
+      grad_clip: 1.0
+      pos_weight: auto
+      selection_metric: macro_AUPRC
+    loss:
+      monotonic_weight: 0.01

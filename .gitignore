@@ -116,3 +116,4 @@ tests/
 tmp/
 .env
 TEE4EHR/
+notebooks/figures/

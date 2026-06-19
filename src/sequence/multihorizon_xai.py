@@ -285,18 +285,25 @@ def build_prediction_xai_summary(
     }
 
 
+def _horizon_alias_suffix(key: str) -> str:
+    value = str(key).lower()
+    if "_" in value:
+        return value.rsplit("_", 1)[-1]
+    return value.replace("stroke_", "")
+
+
 def _resolve_horizons(pred_df: pd.DataFrame, horizon: str) -> list[str]:
-    available = [col.removeprefix("prob_") for col in pred_df.columns if col.startswith("prob_stroke_")]
+    available = [col.removeprefix("prob_") for col in pred_df.columns if col.startswith("prob_")]
     if not available:
         available = [key for key in horizon_label_keys() if f"prob_{key}" in pred_df.columns]
     if not available:
-        raise ValueError("Prediction file does not contain prob_stroke_* multi-horizon columns.")
+        raise ValueError("Prediction file does not contain prob_<horizon_key> multi-horizon columns.")
     raw = str(horizon or "all").strip().lower()
     if raw in {"all", "*"}:
         return available
     aliases = {key.lower(): key for key in available}
     for key in available:
-        suffix = key.lower().replace("stroke_", "")
+        suffix = _horizon_alias_suffix(key)
         aliases[suffix] = key
         aliases[suffix.replace("d", "")] = key
     if raw not in aliases:
@@ -472,7 +479,7 @@ def _casebook_columns(df: pd.DataFrame) -> pd.DataFrame:
         "xai_y_true", "xai_prob", "xai_y_pred", "prediction_bucket", "xai_threshold",
         "threshold_margin", "score_rank_desc", "score_percentile_top", "history_length", "history_length_full",
     ]
-    prob_cols = [col for col in df.columns if col.startswith("prob_stroke_")]
+    prob_cols = [col for col in df.columns if col.startswith("prob_")]
     tag_cols = [col for col in HARD_NEGATIVE_TAG_COLUMNS if col in df.columns]
     cols = [col for col in base_cols + prob_cols + tag_cols if col in df.columns]
     return df[cols].copy()
