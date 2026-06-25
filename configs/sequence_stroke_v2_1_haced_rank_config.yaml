@@ -1,6 +1,6 @@
 project_name: "Stroke_Prediction_V2_1_HACED_Rank"
 
-run_experiment: "exp20_haced_rank_full"
+run_experiment: "exp21_haced_rank_no_historical"
 
 data:
   format: "carer_jsonl_benchmark"
@@ -153,3 +153,81 @@ experiments:
     loss:
       objective: "bce"
       monotonic_weight: 0.0
+
+  exp25_haced_rank_no_historical_no_monotonic:
+    rationale:
+      enabled: false
+    model:
+      <<: *base_model
+      use_historical_stream: false
+    training:
+      <<: *base_training
+    loss:
+      objective: "bce"
+      monotonic_weight: 0.0
+
+
+  exp26_haced_rank_no_historical_no_hard_negative_rank:
+    rationale:
+      enabled: false
+    model:
+      <<: *base_model
+      use_historical_stream: false
+    training:
+      <<: *base_training
+      pair_ranking_weight: 0.0
+    loss:
+      <<: *bce_loss
+
+  exp27_haced_rank_no_historical_no_gate_prior:
+    rationale:
+      enabled: false
+    model:
+      <<: *base_model
+      use_historical_stream: false
+    training:
+      <<: *base_training
+      gate_prior_weight: 0.0
+    loss:
+      <<: *bce_loss
+
+  exp28_haced_rank_no_historical_single_stream:
+    rationale:
+      enabled: false
+    model:
+      <<: *base_model
+      use_evidence_decomposition: false
+      use_historical_stream: false
+    training:
+      <<: *base_training
+      gate_prior_weight: 0.0
+    loss:
+      <<: *bce_loss
+
+  exp29_haced_rank_no_historical_acute_only:
+    rationale:
+      enabled: false
+    model:
+      <<: *base_model
+      use_chronic_stream: false
+      use_acute_stream: true
+      use_historical_stream: false
+    training:
+      <<: *base_training
+      gate_prior_weight: 0.0
+    loss:
+      <<: *bce_loss
+
+  exp30_haced_rank_no_historical_chronic_only:
+    rationale:
+      enabled: false
+    model:
+      <<: *base_model
+      use_chronic_stream: true
+      use_acute_stream: false
+      use_historical_stream: false
+    training:
+      <<: *base_training
+      gate_prior_weight: 0.0
+    loss:
+      <<: *bce_loss
