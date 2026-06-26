@@ -73,7 +73,7 @@ experiments:
       batch_size: 32
       learning_rate: 0.0001
       weight_decay: 1.0e-05
-      early_stopping_patience: 10
+      early_stopping_patience: 5
       gamma: 0.0
       grad_clip: 1.0
       device: cuda
@@ -105,7 +105,7 @@ experiments:
       batch_size: 4
       learning_rate: 0.0001
       weight_decay: 1.0e-05
-      early_stopping_patience: 10
+      early_stopping_patience: 5
       gamma: 0.0
       grad_clip: 1.0
       device: cuda
