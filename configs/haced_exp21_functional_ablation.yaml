@@ -1,0 +1,17 @@
+# Shared protocol for inference-only functional ablation of exp21.
+# The disease-specific data/split/model configuration is still passed via --config.
+source_experiment: exp21_haced_rank_no_historical
+
+# `full` is mandatory: it must reproduce the original exp21 test predictions
+# before any stream-ablation result is interpretable.
+variants:
+  - full
+  - zero_acute
+  - zero_chronic
+
+# The gate is held at the learned exp21 value. For zero_acute/zero_chronic, the
+# selected stream is zeroed in both z_interval and its direct prediction-head
+# skip connection. No checkpoint parameter is updated.
+intervention: fixed_gate_zero_stream_and_direct_skip
+require_reproduction_check: true
+reference_tolerance: 1.0e-6

@@ -74,11 +74,11 @@ _base_model: &base_model
   use_acute_stream: true
   use_historical_stream: true
 _base_training: &base_training
-  epochs: 50
+  epochs: 4
   batch_size: 4
   learning_rate: 0.0001
   weight_decay: 1.0e-05
-  early_stopping_patience: 5
+  early_stopping_patience: 4
   gamma: 0.0
   grad_clip: 1.0
   device: cuda

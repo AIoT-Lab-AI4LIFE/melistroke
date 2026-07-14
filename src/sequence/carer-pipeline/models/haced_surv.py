@@ -420,8 +420,69 @@ class HACEDSurvCARERModel(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(hidden_dim, 1),
         )
+        # Inference-only intervention used by run_haced_functional_ablation.py.
+        # It deliberately is not a parameter/buffer, so checkpoints trained before
+        # this diagnostic remain fully compatible and ordinary training is unchanged.
+        self.functional_ablation = "full"
         if isinstance(self.hazard_head[-1], nn.Linear):
             nn.init.constant_(self.hazard_head[-1].bias, float(initial_hazard_bias))
+
+    def set_functional_ablation(self, variant: str = "full") -> None:
+        """Select an inference-only evidence-stream intervention.
+
+        ``zero_<stream>`` removes a stream twice: from its gated contribution to
+        ``z_interval`` and from its direct skip connection to the prediction head.
+        The learned gate is held fixed, rather than re-normalized, so this measures
+        the contribution made by the original exp21 computation.
+        """
+        normalized = str(variant).strip().lower()
+        aliases = {
+            "none": "full",
+            "baseline": "full",
+            "ablate_acute": "zero_acute",
+            "ablate_chronic": "zero_chronic",
+            "ablate_historical": "zero_historical",
+        }
+        normalized = aliases.get(normalized, normalized)
+        allowed = {"full", "zero_chronic", "zero_acute", "zero_historical"}
+        if normalized not in allowed:
+            raise ValueError(
+                f"Unknown functional ablation '{variant}'. Expected one of {sorted(allowed)}."
+            )
+        self.functional_ablation = normalized
+
+    def _apply_functional_ablation(self, evidence_out: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Apply the selected stream intervention after evidence extraction.
+
+        This is intentionally applied after the evidence module has run. It is a
+        test-time functional ablation of the trained checkpoint, not the existing
+        retrained architectural ablation (exp29/exp30).
+        """
+        variant = self.functional_ablation
+        if variant == "full":
+            return evidence_out
+
+        stream = variant.removeprefix("zero_")
+        state_key = f"z_{stream}"
+        attention_key = f"attention_{stream}"
+        if state_key not in evidence_out:
+            raise KeyError(f"Functional ablation expected '{state_key}' in evidence output.")
+
+        ablated = dict(evidence_out)
+        ablated[state_key] = torch.zeros_like(evidence_out[state_key])
+        if attention_key in evidence_out:
+            ablated[attention_key] = torch.zeros_like(evidence_out[attention_key])
+
+        # Keep alpha fixed. Re-normalizing after zeroing a stream would answer a
+        # different, counterfactual question in which the model is allowed to
+        # redistribute the removed stream's gate mass.
+        alpha = evidence_out["stream_gate"]
+        ablated["z_interval"] = (
+            alpha[..., 0:1] * ablated["z_chronic"].unsqueeze(1)
+            + alpha[..., 1:2] * ablated["z_acute"].unsqueeze(1)
+            + alpha[..., 2:3] * ablated["z_historical"].unsqueeze(1)
+        )
+        return ablated
 
     def _encode_visit_notes(self, note_ids: torch.Tensor, note_mask: torch.Tensor) -> torch.Tensor:
         bsz, num_visits, seq_len = note_ids.shape
@@ -471,6 +532,7 @@ class HACEDSurvCARERModel(nn.Module):
             hard_negative=hard_negative,
             has_any_note=has_any_note,
         )
+        evidence_out = self._apply_functional_ablation(evidence_out)
         head_input = self._head_inputs(evidence_out, target_embedding)
         if self.prediction_head == "survival":
             eta = self.hazard_head(head_input).squeeze(-1)
@@ -892,4 +954,3 @@ class HACEDSurvCARERModel(nn.Module):
             if note_attn is not None:
                 out["note_attention"] = note_attn
         return out
-
