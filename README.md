@@ -615,6 +615,12 @@ Output:
 Thiết kế phương pháp:
 - `docs/latent_temporal_evidence_grounding_proposal.md`
 
+### 4.12 Run evaluate when disrupt training:
+```bash
+/home/azureuser/anaconda3/envs/mimiciv/bin/python tools/evaluate_multihorizon_checkpoint.py \
+  --config configs/sequence_ami_v2_1_existing_methods_config.yaml \
+  --experiment exp02_ode_gat
+```
 ## 5) Mapping input/output nhanh
 
 1. `main.py`  

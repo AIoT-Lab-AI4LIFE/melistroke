@@ -18,6 +18,7 @@ class EthosTransformerLM(nn.Module):
         ff_mult: int = 4,
         dropout: float = 0.1,
         tie_weights: bool = True,
+        num_horizons: int | None = None,
     ):
         super().__init__()
         self.vocab_size = int(vocab_size)
@@ -40,6 +41,10 @@ class EthosTransformerLM(nn.Module):
         self.encoder = nn.TransformerEncoder(layer, num_layers=num_layers)
         self.norm = nn.LayerNorm(self.d_model)
         self.lm_head = nn.Linear(self.d_model, self.vocab_size, bias=False)
+        self.num_horizons = 0 if num_horizons is None else int(num_horizons)
+        self.multihorizon_head = (
+            nn.Linear(self.d_model, self.num_horizons) if self.num_horizons > 0 else None
+        )
 
         if tie_weights:
             self.lm_head.weight = self.token_emb.weight
@@ -134,3 +139,13 @@ class EthosTransformerLM(nn.Module):
         next_logits = logits[torch.arange(logits.size(0), device=logits.device), last_idx]
         token_ids = torch.tensor(label_token_ids, device=logits.device, dtype=torch.long)
         return next_logits.index_select(dim=1, index=token_ids)
+
+    def classify_multihorizon_from_prefix(
+        self,
+        prefix_ids: torch.Tensor,
+        prefix_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.multihorizon_head is None:
+            raise RuntimeError("EthosTransformerLM was created without num_horizons.")
+        rep = self.get_prefix_representation(prefix_ids, prefix_mask)
+        return self.multihorizon_head(rep)

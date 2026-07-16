@@ -1,0 +1,216 @@
+project_name: "Stroke_Prediction_V2_1_HACED_Surv"
+
+run_experiment: "exp10_haced_surv_full"
+
+data:
+  format: "carer_jsonl_benchmark"
+  patients_jsonl: "data/stroke_prediction_standard_v2_1/patients_multihorizon.jsonl"
+  label_keys: ["stroke_7d", "stroke_30d", "stroke_90d", "stroke_180d", "stroke_365d"]
+  drop_all_zero_mask: true
+  max_visits: 50
+  visit_truncation: "tail"
+  note_sources: ["discharge", "radiology"]
+  note_char_per_visit: 2000
+  max_icd_codes: 256
+  include_icd_other_bucket: true
+  lab_names:
+    - "glucose"
+    - "hba1c"
+    - "creatinine"
+    - "blood_urea_nitrogen"
+    - "total_cholesterol"
+    - "ldl_c"
+    - "hdl_c"
+    - "triglycerides"
+    - "pt"
+    - "inr"
+    - "aptt"
+    - "hemoglobin"
+    - "platelet_count"
+    - "white_blood_cells"
+    - "c_reactive_protein"
+
+task:
+  type: "multi_horizon"
+  horizons_days: [7, 30, 90, 180, 365]
+  num_horizons: 5
+
+paths:
+  root_output_dir: "./results/sequence_stroke_v2_1_haced_surv"
+  output: "data/stroke_prediction_standard_v2_1"
+
+cv:
+  strategy: "fixed_split"
+  split_path: "data/stroke_prediction_standard_v2_1/split.json"
+  n_folds: 1
+  random_state: 42
+  val_ratio: 0.125
+
+rationale:
+  enabled: false
+
+_base_haced_model: &base_haced_model
+  type: "haced_surv_carer"
+  num_classes: 5
+  icd_embed_dim: 64
+  hidden_dim: 256
+  dropout: 0.3
+  clinical_longformer: "yikuan8/Clinical-Longformer"
+  freeze_reason_layers: 9
+  use_notes: true
+  note_mode: "visit"
+  time_attn_dim: 64
+  transformer_heads: 4
+  transformer_layers: 1
+  hist_feature_dim: 6
+  use_evidence_decomposition: true
+  use_chronic_stream: true
+  use_acute_stream: true
+  use_historical_stream: true
+
+_base_haced_training: &base_haced_training
+  epochs: 50
+  batch_size: 4
+  learning_rate: 0.0001
+  weight_decay: 0.00001
+  early_stopping_patience: 5
+  gamma: 0.0
+  grad_clip: 1.0
+  device: "cuda"
+  num_workers: 4
+  max_reason_tokens: 8
+  max_note_tokens: 384
+  pos_weight: "auto"
+  selection_metric: "macro_AUPRC"
+  note_contrastive_weight: 0.05
+  temporal_age_weight: 0.05
+  historical_cf_weight: 0.05
+  pair_ranking_weight: 0.05
+  gate_prior_weight: 0.01
+  decorrelation_weight: 0.01
+  smoothness_weight: 0.001
+  contrastive_temperature: 0.10
+  recent_window_days: 90.0
+  age_shift_days: 180.0
+  age_margin: 0.01
+  short_margin: 0.01
+  hist_neg_tau: 0.05
+  hist_inv_weight: 0.25
+  hist_pos_weight: 0.25
+  pair_margin: 0.02
+  initial_hazard_bias: -8.0
+
+_survival_loss: &survival_loss
+  objective: "survival"
+  horizon_loss_weight: 0.10
+  monotonic_weight: 0.0
+
+_bce_loss: &bce_loss
+  objective: "bce"
+  monotonic_weight: 0.01
+
+experiments:
+  exp07_timeaware_surv:
+    rationale:
+      enabled: false
+    model:
+      <<: *base_haced_model
+      prediction_head: "survival"
+      use_evidence_decomposition: false
+      use_historical_stream: false
+    training:
+      <<: *base_haced_training
+      temporal_age_weight: 0.0
+      historical_cf_weight: 0.0
+      pair_ranking_weight: 0.0
+      gate_prior_weight: 0.0
+      decorrelation_weight: 0.0
+      smoothness_weight: 0.0
+    loss:
+      <<: *survival_loss
+
+  exp08_haced_surv_no_counterfactual:
+    rationale:
+      enabled: false
+    model:
+      <<: *base_haced_model
+      prediction_head: "survival"
+    training:
+      <<: *base_haced_training
+      temporal_age_weight: 0.0
+      historical_cf_weight: 0.0
+      pair_ranking_weight: 0.0
+    loss:
+      <<: *survival_loss
+
+  exp09_haced_surv_no_historical:
+    rationale:
+      enabled: false
+    model:
+      <<: *base_haced_model
+      prediction_head: "survival"
+      use_historical_stream: false
+    training:
+      <<: *base_haced_training
+      historical_cf_weight: 0.0
+    loss:
+      <<: *survival_loss
+
+  exp10_haced_surv_full:
+    rationale:
+      enabled: false
+    model:
+      <<: *base_haced_model
+      prediction_head: "survival"
+    training:
+      <<: *base_haced_training
+    loss:
+      <<: *survival_loss
+
+  exp11_haced_bce_full_head_ablation:
+    rationale:
+      enabled: false
+    model:
+      <<: *base_haced_model
+      prediction_head: "bce"
+    training:
+      <<: *base_haced_training
+    loss:
+      <<: *bce_loss
+
+  exp12_haced_surv_no_temporal_age:
+    rationale:
+      enabled: false
+    model:
+      <<: *base_haced_model
+      prediction_head: "survival"
+    training:
+      <<: *base_haced_training
+      temporal_age_weight: 0.0
+    loss:
+      <<: *survival_loss
+
+  exp13_haced_surv_no_historical_cf:
+    rationale:
+      enabled: false
+    model:
+      <<: *base_haced_model
+      prediction_head: "survival"
+    training:
+      <<: *base_haced_training
+      historical_cf_weight: 0.0
+    loss:
+      <<: *survival_loss
+
+  exp14_haced_surv_no_pair_ranking:
+    rationale:
+      enabled: false
+    model:
+      <<: *base_haced_model
+      prediction_head: "survival"
+    training:
+      <<: *base_haced_training
+      pair_ranking_weight: 0.0
+    loss:
+      <<: *survival_loss
+

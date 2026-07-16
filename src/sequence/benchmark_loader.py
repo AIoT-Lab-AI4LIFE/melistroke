@@ -7,6 +7,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from src.sequence.multihorizon import is_multihorizon_config, resolve_horizon_keys
+
 
 CANONICAL_RACE_CATEGORIES = ["WHITE", "BLACK", "ASIAN", "HISPANIC", "OTHER"]
 DEFAULT_OMR_FEATURE_NAMES = [
@@ -32,6 +34,9 @@ class LoadedSequenceBenchmark:
     note_texts: np.ndarray | None
     visit_ids: np.ndarray | None
     source_key: str
+    y_masks: np.ndarray | None = None
+    label_keys: list[str] | None = None
+    sample_ids: np.ndarray | None = None
 
 
 def load_sequence_benchmark(config: dict) -> LoadedSequenceBenchmark:
@@ -90,6 +95,12 @@ def load_icd_vocab(icd_vocab_path: str | None, patients_path: Path) -> dict[str,
             raw = json.load(f)
         return {str(code): int(idx) for code, idx in raw.items()}
 
+    cache_path = patients_path.with_name("icd_vocab.json")
+    if cache_path.exists():
+        with cache_path.open() as f:
+            raw = json.load(f)
+        return {str(code): int(idx) for code, idx in raw.items()}
+
     code_counter: dict[str, int] = {}
     with patients_path.open() as f:
         for line in f:
@@ -104,7 +115,13 @@ def load_icd_vocab(icd_vocab_path: str | None, patients_path: Path) -> dict[str,
                         continue
                     code_counter[key] = code_counter.get(key, 0) + 1
     ranked = sorted(code_counter.items(), key=lambda item: (-item[1], item[0]))
-    return {code: idx for idx, (code, _) in enumerate(ranked)}
+    vocab = {code: idx for idx, (code, _) in enumerate(ranked)}
+    try:
+        with cache_path.open("w") as f:
+            json.dump(vocab, f, indent=2)
+    except OSError:
+        pass
+    return vocab
 
 
 def truncate_visits(visits: list[dict], max_visits: int | None, mode: str) -> list[dict]:
@@ -153,11 +170,16 @@ def _load_carer_jsonl_benchmark(config: dict) -> LoadedSequenceBenchmark:
     patients_path = resolve_carer_patients_path(config)
 
     label_key = str(data_cfg.get("label_key", config.get("training", {}).get("task", "stroke")))
-    if int(config.get("task", {}).get("num_classes", 2)) != 2:
+    multihorizon = is_multihorizon_config(config)
+    label_keys = resolve_horizon_keys(config) if multihorizon else [label_key]
+    if not multihorizon and int(config.get("task", {}).get("num_classes", 2)) != 2:
         raise ValueError(
-            "carer_jsonl_benchmark currently supports only task.num_classes=2. "
-            "The benchmark adapter is binary-only for now."
+            "carer_jsonl_benchmark supports non-binary labels only when "
+            "task.type='multi_horizon' or data.label_keys is set."
         )
+    drop_all_zero_mask = bool(data_cfg.get("drop_all_zero_mask", multihorizon))
+    max_samples = data_cfg.get("max_samples")
+    max_samples = None if max_samples in (None, 0) else int(max_samples)
 
     max_visits = data_cfg.get("max_visits")
     if max_visits is None:
@@ -227,11 +249,26 @@ def _load_carer_jsonl_benchmark(config: dict) -> LoadedSequenceBenchmark:
             if not raw:
                 continue
             rec = json.loads(raw)
-            label_value = rec.get("labels", {}).get(label_key)
-            if label_value is None:
-                raise ValueError(
-                    f"Missing labels.{label_key} in {patients_path} at line {line_no}"
-                )
+            labels_obj = rec.get("labels", {}) or {}
+            if multihorizon:
+                missing = [key for key in label_keys if key not in labels_obj]
+                if missing:
+                    raise ValueError(
+                        f"Missing labels {missing} in {patients_path} at line {line_no}"
+                    )
+                mask_obj = rec.get("label_masks", {}) or {}
+                label_values = [int(labels_obj[key]) for key in label_keys]
+                mask_values = [int(mask_obj.get(key, 1)) for key in label_keys]
+                if drop_all_zero_mask and sum(mask_values) == 0:
+                    continue
+                rec["__label_values__"] = label_values
+                rec["__label_masks__"] = mask_values
+            else:
+                label_value = labels_obj.get(label_key)
+                if label_value is None:
+                    raise ValueError(
+                        f"Missing labels.{label_key} in {patients_path} at line {line_no}"
+                    )
             visits_all = list(rec.get("input_visits", []))
             visits = truncate_visits(visits_all, max_visits=max_visits, mode=visit_truncation)
             if not visits:
@@ -242,6 +279,8 @@ def _load_carer_jsonl_benchmark(config: dict) -> LoadedSequenceBenchmark:
             records.append(rec)
             if len(visits) > max_len:
                 max_len = len(visits)
+            if max_samples is not None and len(records) >= max_samples:
+                break
 
     if not records:
         raise ValueError(f"No usable records found in: {patients_path}")
@@ -252,8 +291,14 @@ def _load_carer_jsonl_benchmark(config: dict) -> LoadedSequenceBenchmark:
 
     x_seq = np.zeros((n_samples, max_len, dyn_dim), dtype=np.float32)
     lengths = np.zeros((n_samples,), dtype=np.int64)
-    y_raw = np.zeros((n_samples,), dtype=np.int64)
+    if multihorizon:
+        y_raw = np.zeros((n_samples, len(label_keys)), dtype=np.int64)
+        y_masks = np.zeros((n_samples, len(label_keys)), dtype=np.int64)
+    else:
+        y_raw = np.zeros((n_samples,), dtype=np.int64)
+        y_masks = None
     groups = np.zeros((n_samples,), dtype=np.int64)
+    sample_ids = np.full((n_samples,), "", dtype=object)
     x_static = np.zeros((n_samples, static_dim), dtype=np.float32) if static_dim > 0 else None
     note_texts = np.full((n_samples, max_len), "", dtype=object)
     visit_ids = np.full((n_samples, max_len), -1, dtype=np.int64)
@@ -262,10 +307,15 @@ def _load_carer_jsonl_benchmark(config: dict) -> LoadedSequenceBenchmark:
     for row_idx, rec in enumerate(records):
         patient_id = int(rec["patient_id"])
         visits = rec["__input_visits_truncated__"]
-        label_visit = dict(rec.get("label_visit", {}))
+        index_visit = dict(rec.get("index_visit") or rec.get("label_visit") or {})
         lengths[row_idx] = len(visits)
-        y_raw[row_idx] = int(rec["labels"][label_key])
+        if multihorizon:
+            y_raw[row_idx] = np.asarray(rec["__label_values__"], dtype=np.int64)
+            y_masks[row_idx] = np.asarray(rec["__label_masks__"], dtype=np.int64)
+        else:
+            y_raw[row_idx] = int(rec["labels"][label_key])
         groups[row_idx] = patient_id
+        sample_ids[row_idx] = str(rec.get("sample_id") or f"{patient_id}_{index_visit.get('visit_id', -1)}")
 
         prev_admit = None
         for t, visit in enumerate(visits):
@@ -332,26 +382,35 @@ def _load_carer_jsonl_benchmark(config: dict) -> LoadedSequenceBenchmark:
         if x_static is not None:
             x_static[row_idx] = _build_static_demo_vector(visits[-1], include_static_demo)
 
-        meta_rows.append(
-            {
-                "idx": row_idx,
-                "patient_id": patient_id,
-                "subject_id": patient_id,
-                "hadm_id": int(label_visit.get("visit_id", -1) or -1),
-                "admittime": label_visit.get("admit_time"),
-                "subset_split": rec.get("subset_split"),
-                "history_length": int(rec["__history_length_used__"]),
-                "history_length_full": int(rec["__history_length_full__"]),
-                f"label_{label_key}": int(rec["labels"][label_key]),
-            }
-        )
+        meta_row = {
+            "idx": row_idx,
+            "sample_id": str(sample_ids[row_idx]),
+            "patient_id": patient_id,
+            "subject_id": patient_id,
+            "hadm_id": int(index_visit.get("visit_id", rec.get("index_visit_id", -1)) or -1),
+            "admittime": index_visit.get("admit_time", rec.get("index_time")),
+            "subset_split": rec.get("subset_split", rec.get("split")),
+            "history_length": int(rec["__history_length_used__"]),
+            "history_length_full": int(rec["__history_length_full__"]),
+        }
+        if multihorizon:
+            for h_idx, key in enumerate(label_keys):
+                meta_row[f"label_{key}"] = int(y_raw[row_idx, h_idx])
+                meta_row[f"mask_{key}"] = int(y_masks[row_idx, h_idx])
+        else:
+            meta_row[f"label_{label_key}"] = int(rec["labels"][label_key])
+        for tag_name, tag_value in (rec.get("hard_negative_tags", {}) or {}).items():
+            meta_row[f"tag_{tag_name}"] = bool(tag_value)
+        meta_rows.append(meta_row)
 
     meta_df = pd.DataFrame(meta_rows)
     feature_meta = {
         "dyn_feature_names": dynamic_names,
         "static_feature_names": static_names,
-        "structured_schema": "stroke_prediction_standard_v1",
+        "structured_schema": str(records[0].get("schema_version", "stroke_prediction_standard_v1")),
         "label_key": label_key,
+        "label_keys": label_keys,
+        "multihorizon": multihorizon,
         "visit_truncation": visit_truncation,
         "max_visits": max_visits,
         "max_icd_codes": max_icd_codes,
@@ -373,6 +432,9 @@ def _load_carer_jsonl_benchmark(config: dict) -> LoadedSequenceBenchmark:
         note_texts=note_texts,
         visit_ids=visit_ids,
         source_key=str(patients_path),
+        y_masks=y_masks,
+        label_keys=label_keys,
+        sample_ids=sample_ids,
     )
 
 

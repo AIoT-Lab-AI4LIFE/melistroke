@@ -6,12 +6,28 @@ from src.sequence.ethos_tokenizer import TokenizedSequenceSet
 
 
 class EthosSequenceDataset(Dataset):
-    def __init__(self, tokenized: TokenizedSequenceSet, meta_idx=None, note_seq=None, visit_lengths=None):
+    def __init__(
+        self,
+        tokenized: TokenizedSequenceSet,
+        meta_idx=None,
+        note_seq=None,
+        visit_lengths=None,
+        labels=None,
+        label_mask=None,
+    ):
         self.input_ids = tokenized.input_ids.astype(np.int64)
         self.attention_mask = tokenized.attention_mask.astype(np.int64)
         self.prefix_ids = tokenized.prefix_ids.astype(np.int64)
         self.prefix_mask = tokenized.prefix_mask.astype(np.int64)
-        self.labels = tokenized.labels.astype(np.int64)
+        raw_labels = tokenized.labels if labels is None else labels
+        self.labels = np.asarray(raw_labels)
+        if self.labels.ndim == 1:
+            self.labels = self.labels.astype(np.int64)
+        else:
+            self.labels = self.labels.astype(np.float32)
+        self.label_mask = None if label_mask is None else np.asarray(label_mask).astype(np.float32)
+        self.y = self.labels
+        self.y_mask = self.label_mask
         self.meta_idx = meta_idx
         self.note_seq = None if note_seq is None else note_seq.astype(np.float32)
         self.visit_lengths = None if visit_lengths is None else visit_lengths.astype(np.int64)
@@ -26,9 +42,16 @@ class EthosSequenceDataset(Dataset):
             "attention_mask": torch.tensor(self.attention_mask[idx], dtype=torch.long),
             "prefix_ids": torch.tensor(self.prefix_ids[idx], dtype=torch.long),
             "prefix_mask": torch.tensor(self.prefix_mask[idx], dtype=torch.long),
-            "label": torch.tensor(self.labels[idx], dtype=torch.long),
+            "label": torch.tensor(
+                self.labels[idx],
+                dtype=torch.long if self.labels.ndim == 1 else torch.float32,
+            ),
             "idx": meta_idx,
         }
+        if self.label_mask is not None:
+            item["label_mask"] = torch.tensor(self.label_mask[idx], dtype=torch.float32)
+        else:
+            item["label_mask"] = None
         if self.note_seq is not None:
             item["note_seq"] = torch.tensor(self.note_seq[idx], dtype=torch.float32)
         else:
@@ -61,5 +84,10 @@ def ethos_collate(batch):
         "note_seq": note_seq,
         "visit_lengths": visit_lengths,
         "label": torch.stack([b["label"] for b in batch], dim=0),
+        "label_mask": (
+            None
+            if batch[0].get("label_mask") is None
+            else torch.stack([b["label_mask"] for b in batch], dim=0)
+        ),
         "idxs": torch.tensor([b["idx"] for b in batch], dtype=torch.long),
     }
