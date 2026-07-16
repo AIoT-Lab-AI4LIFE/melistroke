@@ -54,6 +54,7 @@ from models.carer import CARERModel, TimeAwareGroundedCARERModel  # noqa: E402
 from models.chrono_concept import ChronoConceptCARERModel  # noqa: E402
 from models.haced_surv import HACEDSurvCARERModel  # noqa: E402
 from models.latent_temporal_evidence import LatentTemporalEvidenceCARERModel  # noqa: E402
+from models.nest_surv import NESTSurvCARERModel  # noqa: E402
 from models.losses import CARERLoss  # noqa: E402
 
 
@@ -1793,6 +1794,26 @@ def build_carer_model(
             hist_pos_weight=float(config["training"].get("hist_pos_weight", 0.25)),
             pair_margin=float(config["training"].get("pair_margin", 0.02)),
             pair_ranking_horizons=config["training"].get("pair_ranking_horizons", None),
+            initial_hazard_bias=float(config["training"].get("initial_hazard_bias", -8.0)),
+        )
+    if model_type in {"nest_surv_carer", "nest_carer"}:
+        return NESTSurvCARERModel(
+            **common_kwargs,
+            time_attn_dim=int(model_cfg.get("time_attn_dim", common_kwargs["embed_dim"])),
+            transformer_heads=int(model_cfg.get("transformer_heads", 4)),
+            transformer_layers=int(model_cfg.get("transformer_layers", 1)),
+            use_rationale=bool(config.get("rationale", {}).get("enabled", False)),
+            horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
+            prediction_head=str(model_cfg.get("prediction_head", "bce")),
+            hist_feature_dim=int(model_cfg.get("hist_feature_dim", len(TARGET_LIKE_FEATURE_NAMES))),
+            use_chronic_stream=bool(model_cfg.get("use_chronic_stream", True)),
+            use_acute_stream=bool(model_cfg.get("use_acute_stream", True)),
+            use_historical_stream=bool(model_cfg.get("use_historical_stream", False)),
+            use_nesting=bool(model_cfg.get("use_nesting", True)),
+            use_bottleneck=bool(model_cfg.get("use_bottleneck", True)),
+            core_init_days=float(model_cfg.get("core_init_days", 90.0)),
+            ring_init_days=float(model_cfg.get("ring_init_days", 180.0)),
+            tau_init_days=float(model_cfg.get("tau_init_days", 30.0)),
             initial_hazard_bias=float(config["training"].get("initial_hazard_bias", -8.0)),
         )
     if model_type == "chrono_concept_carer":

@@ -230,9 +230,12 @@ def main(
     config["model"]["num_classes"] = len(horizon_keys)
     config["model"]["num_horizons"] = len(horizon_keys)
 
-    if str(config["model"].get("type", "")).lower() not in {"haced_surv_carer", "haced_rank_carer"}:
-        raise ValueError("Functional ablation currently supports HACED models only.")
-    if not bool(config["model"].get("use_evidence_decomposition", True)):
+    _fa_model_type = str(config["model"].get("type", "")).lower()
+    if _fa_model_type not in {"haced_surv_carer", "haced_rank_carer", "nest_surv_carer", "nest_carer"}:
+        raise ValueError("Functional ablation currently supports HACED / NEST models only.")
+    if _fa_model_type in {"haced_surv_carer", "haced_rank_carer"} and not bool(
+        config["model"].get("use_evidence_decomposition", True)
+    ):
         raise ValueError("Functional ablation requires an evidence-decomposition checkpoint, not exp28 single-stream.")
     if "full" not in variants:
         raise ValueError("Include the 'full' variant so the runner can verify exp21 reproduction.")
