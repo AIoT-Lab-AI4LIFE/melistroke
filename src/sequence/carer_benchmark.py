@@ -52,7 +52,7 @@ if str(_CARER_PIPELINE_DIR) not in sys.path:
 
 from models.carer import CARERModel, TimeAwareGroundedCARERModel  # noqa: E402
 from models.chrono_concept import ChronoConceptCARERModel  # noqa: E402
-from models.haced_surv import HACEDSurvCARERModel  # noqa: E402
+from models.haced_surv import HACEDSurvCARERModel, HACEDTemporallySeparatedCARERModel  # noqa: E402
 from models.latent_temporal_evidence import LatentTemporalEvidenceCARERModel  # noqa: E402
 from models.losses import CARERLoss  # noqa: E402
 
@@ -1756,6 +1756,40 @@ def build_carer_model(
         freeze_reason_layers=int(model_cfg.get("freeze_reason_layers", 9)),
         pretrained_kwargs=pretrained_kwargs,
     )
+    if model_type == "haced_ts_carer":
+        prediction_head = str(model_cfg.get("prediction_head", "bce"))
+        return HACEDTemporallySeparatedCARERModel(
+            **common_kwargs,
+            time_attn_dim=int(model_cfg.get("time_attn_dim", common_kwargs["embed_dim"])),
+            transformer_heads=int(model_cfg.get("transformer_heads", 4)),
+            transformer_layers=int(model_cfg.get("transformer_layers", 1)),
+            use_rationale=bool(config.get("rationale", {}).get("enabled", False)),
+            horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
+            prediction_head=prediction_head,
+            hist_feature_dim=int(model_cfg.get("hist_feature_dim", len(TARGET_LIKE_FEATURE_NAMES))),
+            acute_window_days=float(model_cfg.get("acute_window_days", 90.0)),
+            chronic_window_days=float(model_cfg.get("chronic_window_days", 90.0)),
+            expert_dropout_prob=float(model_cfg.get("expert_dropout_prob", 0.0)),
+            gate_hidden_dim=model_cfg.get("gate_hidden_dim"),
+            note_contrastive_weight=float(config["training"].get("note_contrastive_weight", 0.0)),
+            temporal_age_weight=float(config["training"].get("temporal_age_weight", 0.0)),
+            historical_cf_weight=0.0,
+            pair_ranking_weight=float(config["training"].get("pair_ranking_weight", 0.0)),
+            gate_prior_weight=0.0,
+            decorrelation_weight=float(config["training"].get("decorrelation_weight", 0.0)),
+            smoothness_weight=float(config["training"].get("smoothness_weight", 0.0)),
+            contrastive_temperature=float(config["training"].get("contrastive_temperature", 0.10)),
+            recent_window_days=float(config["training"].get("recent_window_days", 90.0)),
+            age_shift_days=float(config["training"].get("age_shift_days", 180.0)),
+            age_margin=float(config["training"].get("age_margin", 0.01)),
+            short_margin=float(config["training"].get("short_margin", 0.01)),
+            hist_neg_tau=float(config["training"].get("hist_neg_tau", 0.05)),
+            hist_inv_weight=float(config["training"].get("hist_inv_weight", 0.25)),
+            hist_pos_weight=float(config["training"].get("hist_pos_weight", 0.25)),
+            pair_margin=float(config["training"].get("pair_margin", 0.02)),
+            pair_ranking_horizons=config["training"].get("pair_ranking_horizons", None),
+            initial_hazard_bias=float(config["training"].get("initial_hazard_bias", -8.0)),
+        )
     if model_type in {"haced_surv_carer", "haced_rank_carer"}:
         prediction_head = str(
             model_cfg.get(

@@ -428,3 +428,29 @@ experiments:
       gate_prior_weight: 0.0
     loss:
       <<: *bce_loss
+
+  # HACED-TS main method: disjoint old/recent evidence experts, no gate prior
+  # and no direct chronic/acute skip connection into the prediction head.
+  exp31_haced_ts_main:
+    rationale:
+      enabled: false
+    model:
+      <<: *base_model
+      type: haced_ts_carer
+      prediction_head: bce
+      use_historical_stream: false
+      acute_window_days: 90.0
+      chronic_window_days: 90.0
+      expert_dropout_prob: 0.05
+      gate_hidden_dim: 128
+      num_horizons: 5
+    training:
+      <<: *base_training
+      note_contrastive_weight: 0.0
+      temporal_age_weight: 0.0
+      historical_cf_weight: 0.0
+      gate_prior_weight: 0.0
+      decorrelation_weight: 0.0
+      smoothness_weight: 0.0
+    loss:
+      <<: *bce_loss

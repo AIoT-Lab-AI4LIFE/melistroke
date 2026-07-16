@@ -275,6 +275,197 @@ class HACEDSurvEvidenceModule(nn.Module):
         }
 
 
+class HACEDTemporallySeparatedEvidenceModule(nn.Module):
+    """Two temporally disjoint evidence experts for HACED-TS.
+
+    ``z_chronic`` is computed only from visits older than ``chronic_window_days``;
+    ``z_acute`` is computed only from visits within ``acute_window_days``.  The
+    default equal windows make the inputs disjoint.  This is deliberately unlike
+    the legacy HACED chronic stream, which can attend to every visit.
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        num_horizons: int,
+        dropout: float = 0.3,
+        acute_window_days: float = 90.0,
+        chronic_window_days: float = 90.0,
+        expert_dropout_prob: float = 0.0,
+        gate_hidden_dim: int | None = None,
+    ):
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.num_horizons = int(num_horizons)
+        self.use_evidence_decomposition = True
+        self.use_chronic_stream = True
+        self.use_acute_stream = True
+        self.use_historical_stream = False
+        self.acute_window_days = float(acute_window_days)
+        self.chronic_window_days = float(chronic_window_days)
+        self.expert_dropout_prob = float(expert_dropout_prob)
+        if self.acute_window_days <= 0:
+            raise ValueError("acute_window_days must be positive for HACED-TS.")
+        if self.chronic_window_days != self.acute_window_days:
+            raise ValueError(
+                "chronic_window_days must equal acute_window_days so HACED-TS assigns every valid visit to exactly one expert."
+            )
+        if not 0.0 <= self.expert_dropout_prob < 1.0:
+            raise ValueError("expert_dropout_prob must be in [0, 1).")
+
+        # The chronic expert only consumes the temporally remote sequence.  The
+        # acute expert consumes recent residuals relative to a detached chronic
+        # baseline, so acute losses cannot rewrite the remote baseline to leak
+        # information into its representation.
+        self.chronic_gru = nn.GRU(
+            input_size=self.hidden_dim,
+            hidden_size=self.hidden_dim,
+            num_layers=1,
+            batch_first=True,
+        )
+        self.chronic_attn = nn.Sequential(
+            nn.Linear(self.hidden_dim + 1, self.hidden_dim),
+            nn.Tanh(),
+            nn.Linear(self.hidden_dim, 1),
+        )
+        self.baseline_proj = nn.Linear(self.hidden_dim, self.hidden_dim)
+        self.acute_gru = nn.GRU(
+            input_size=self.hidden_dim,
+            hidden_size=self.hidden_dim,
+            num_layers=1,
+            batch_first=True,
+        )
+        self.acute_attn = nn.Sequential(
+            nn.Linear(self.hidden_dim + 1, self.hidden_dim),
+            nn.Tanh(),
+            nn.Linear(self.hidden_dim, 1),
+        )
+        self.horizon_embed = nn.Embedding(self.num_horizons, self.hidden_dim)
+        gate_hidden = int(gate_hidden_dim or self.hidden_dim)
+        self.gate = nn.Sequential(
+            nn.Linear(self.hidden_dim * 3 + 2, gate_hidden),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(gate_hidden, 2),
+        )
+        self.register_buffer("stream_mask", torch.tensor([1.0, 1.0, 0.0], dtype=torch.float32))
+
+    @staticmethod
+    def _availability(mask: torch.Tensor) -> torch.Tensor:
+        return mask.any(dim=-1, keepdim=True)
+
+    def _apply_training_expert_dropout(
+        self,
+        alpha: torch.Tensor,
+        chronic_available: torch.Tensor,
+        acute_available: torch.Tensor,
+    ) -> torch.Tensor:
+        """Occasionally mask one available expert without imposing a gate prior."""
+        if not self.training or self.expert_dropout_prob <= 0:
+            return alpha
+        batch_size = alpha.size(0)
+        draw = torch.rand(batch_size, device=alpha.device)
+        can_drop_chronic = chronic_available.squeeze(-1) & acute_available.squeeze(-1)
+        can_drop_acute = chronic_available.squeeze(-1) & acute_available.squeeze(-1)
+        drop_chronic = (draw < self.expert_dropout_prob / 2.0) & can_drop_chronic
+        drop_acute = (
+            (draw >= self.expert_dropout_prob / 2.0)
+            & (draw < self.expert_dropout_prob)
+            & can_drop_acute
+        )
+        keep = torch.stack([~drop_chronic, ~drop_acute], dim=-1).to(dtype=alpha.dtype)
+        alpha = alpha * keep.unsqueeze(1)
+        return alpha / alpha.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+
+    def forward(
+        self,
+        visit_states: torch.Tensor,
+        base_state: torch.Tensor,
+        visit_mask: torch.Tensor,
+        recency_days: torch.Tensor,
+        hist_features: torch.Tensor | None,
+        target_embedding: torch.Tensor,
+        hard_negative: torch.Tensor | None = None,
+        has_any_note: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        del base_state, hist_features, target_embedding, hard_negative, has_any_note
+        visit_mask = visit_mask.bool()
+        batch_size, num_visits, _ = visit_states.shape
+        recency_days = recency_days.to(device=visit_states.device, dtype=visit_states.dtype)
+
+        acute_mask = visit_mask & (recency_days <= self.acute_window_days)
+        chronic_mask = visit_mask & (recency_days > self.chronic_window_days)
+        chronic_available = self._availability(chronic_mask)
+        acute_available = self._availability(acute_mask)
+
+        chronic_input = visit_states * chronic_mask.unsqueeze(-1).float()
+        chronic_seq, _ = self.chronic_gru(chronic_input)
+        chronic_seq = chronic_seq * chronic_mask.unsqueeze(-1).float()
+        chronic_scores = self.chronic_attn(
+            torch.cat([chronic_seq, torch.log1p(recency_days).unsqueeze(-1) / 10.0], dim=-1)
+        ).squeeze(-1)
+        attention_chronic = _masked_softmax(chronic_scores, chronic_mask)
+        z_chronic = torch.sum(attention_chronic.unsqueeze(-1) * chronic_seq, dim=1)
+
+        baseline = self.baseline_proj(z_chronic.detach()).unsqueeze(1)
+        acute_residual = (visit_states - baseline) * acute_mask.unsqueeze(-1).float()
+        acute_seq, _ = self.acute_gru(acute_residual)
+        acute_seq = acute_seq * acute_mask.unsqueeze(-1).float()
+        acute_scores = self.acute_attn(
+            torch.cat([acute_seq, torch.log1p(recency_days).unsqueeze(-1) / 10.0], dim=-1)
+        ).squeeze(-1)
+        attention_acute = _masked_softmax(acute_scores, acute_mask)
+        z_acute = torch.sum(attention_acute.unsqueeze(-1) * acute_seq, dim=1)
+
+        horizon_ids = torch.arange(self.num_horizons, device=visit_states.device)
+        horizon_embedding = self.horizon_embed(horizon_ids).unsqueeze(0).expand(batch_size, -1, -1)
+        gate_context = torch.cat(
+            [
+                z_chronic.unsqueeze(1).expand(-1, self.num_horizons, -1),
+                z_acute.unsqueeze(1).expand(-1, self.num_horizons, -1),
+                horizon_embedding,
+                chronic_available.float().unsqueeze(1).expand(-1, self.num_horizons, -1),
+                acute_available.float().unsqueeze(1).expand(-1, self.num_horizons, -1),
+            ],
+            dim=-1,
+        )
+        gate_logits_two = self.gate(gate_context)
+        available_two = torch.cat([chronic_available, acute_available], dim=-1)
+        gate_logits_two = gate_logits_two.masked_fill(
+            ~available_two.unsqueeze(1),
+            -1e9,
+        )
+        alpha_two = torch.softmax(gate_logits_two, dim=-1)
+        alpha_two = self._apply_training_expert_dropout(alpha_two, chronic_available, acute_available)
+
+        stream_gate = visit_states.new_zeros((batch_size, self.num_horizons, 3))
+        stream_gate[..., :2] = alpha_two
+        stream_gate_logits = visit_states.new_full((batch_size, self.num_horizons, 3), -1e9)
+        stream_gate_logits[..., :2] = gate_logits_two
+        z_interval = (
+            alpha_two[..., 0:1] * z_chronic.unsqueeze(1)
+            + alpha_two[..., 1:2] * z_acute.unsqueeze(1)
+        )
+        return {
+            "z_chronic": z_chronic,
+            "z_acute": z_acute,
+            "z_historical": torch.zeros_like(z_chronic),
+            "z_interval": z_interval,
+            "stream_gate": stream_gate,
+            "stream_gate_logits": stream_gate_logits,
+            "horizon_embedding": horizon_embedding,
+            "attention_chronic": attention_chronic,
+            "attention_acute": attention_acute,
+            "attention_historical": torch.zeros_like(attention_chronic),
+            "chronic_seq": chronic_seq,
+            "acute_seq": acute_seq,
+            "chronic_available": chronic_available.float(),
+            "acute_available": acute_available.float(),
+            "acute_mask": acute_mask,
+            "chronic_mask": chronic_mask,
+        }
+
+
 class HACEDSurvCARERModel(nn.Module):
     def __init__(
         self,
@@ -954,3 +1145,151 @@ class HACEDSurvCARERModel(nn.Module):
             if note_attn is not None:
                 out["note_attention"] = note_attn
         return out
+
+
+class HACEDTemporallySeparatedCARERModel(HACEDSurvCARERModel):
+    """HACED-TS: temporally separated experts with a faithful output mixture.
+
+    The legacy HACED head concatenates interval, chronic, and acute states, which
+    lets a stream bypass the gate.  HACED-TS predicts solely from the convex
+    mixture of its chronic and acute expert outputs; the gate is therefore an
+    actual contribution weight rather than an explanatory side channel.
+    """
+
+    def __init__(
+        self,
+        *args,
+        acute_window_days: float = 90.0,
+        chronic_window_days: float = 90.0,
+        expert_dropout_prob: float = 0.0,
+        gate_hidden_dim: int | None = None,
+        **kwargs,
+    ):
+        # HACED-TS always has exactly two active experts.  Explicitly override
+        # legacy flags so a config cannot silently re-enable historical evidence
+        # or a gate-prior loss.
+        kwargs["use_evidence_decomposition"] = True
+        kwargs["use_chronic_stream"] = True
+        kwargs["use_acute_stream"] = True
+        kwargs["use_historical_stream"] = False
+        kwargs["gate_prior_weight"] = 0.0
+        super().__init__(*args, **kwargs)
+        self.evidence = HACEDTemporallySeparatedEvidenceModule(
+            hidden_dim=self.hidden_dim,
+            num_horizons=self.num_classes,
+            dropout=float(kwargs.get("dropout", 0.3)),
+            acute_window_days=acute_window_days,
+            chronic_window_days=chronic_window_days,
+            expert_dropout_prob=expert_dropout_prob,
+            gate_hidden_dim=gate_hidden_dim,
+        )
+        self.acute_window_days = float(acute_window_days)
+        self.chronic_window_days = float(chronic_window_days)
+        self.expert_dropout_prob = float(expert_dropout_prob)
+
+        # No z_chronic/z_acute skip connection is retained.  Each expert gets
+        # only its own temporally separated state plus the horizon query.
+        expert_input_dim = self.hidden_dim * 2
+        self.chronic_expert_head = nn.Sequential(
+            nn.Linear(expert_input_dim, self.hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(float(kwargs.get("dropout", 0.3))),
+            nn.Linear(self.hidden_dim, 1),
+        )
+        self.acute_expert_head = nn.Sequential(
+            nn.Linear(expert_input_dim, self.hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(float(kwargs.get("dropout", 0.3))),
+            nn.Linear(self.hidden_dim, 1),
+        )
+        # These legacy heads are intentionally removed from the module/state
+        # dict; HACED-TS has no direct representation-to-output bypass.
+        del self.hazard_head
+        del self.bce_head
+
+    def _gate_prior_loss(self, gate_logits: torch.Tensor) -> torch.Tensor:
+        """HACED-TS never uses a hand-specified horizon-to-gate target."""
+        return gate_logits.new_zeros(())
+
+    def _expert_inputs(self, state: torch.Tensor, horizon_embedding: torch.Tensor) -> torch.Tensor:
+        batch_size, num_horizons, _ = horizon_embedding.shape
+        expanded_state = state.unsqueeze(1).expand(-1, num_horizons, -1)
+        return torch.cat([expanded_state, horizon_embedding], dim=-1)
+
+    def _predict_from_states(
+        self,
+        visit_states: torch.Tensor,
+        base_state: torch.Tensor,
+        visit_mask: torch.Tensor,
+        recency_days: torch.Tensor,
+        hist_features: torch.Tensor | None,
+        target_embedding: torch.Tensor,
+        hard_negative: torch.Tensor | None,
+        has_any_note: torch.Tensor | None,
+    ) -> dict[str, torch.Tensor]:
+        evidence_out = self.evidence(
+            visit_states=visit_states,
+            base_state=base_state,
+            visit_mask=visit_mask,
+            recency_days=recency_days,
+            hist_features=hist_features,
+            target_embedding=target_embedding,
+            hard_negative=hard_negative,
+            has_any_note=has_any_note,
+        )
+        chronic_score = self.chronic_expert_head(
+            self._expert_inputs(evidence_out["z_chronic"], evidence_out["horizon_embedding"])
+        ).squeeze(-1)
+        acute_score = self.acute_expert_head(
+            self._expert_inputs(evidence_out["z_acute"], evidence_out["horizon_embedding"])
+        ).squeeze(-1)
+        chronic_weight = evidence_out["stream_gate"][..., 0]
+        acute_weight = evidence_out["stream_gate"][..., 1]
+
+        if self.prediction_head == "survival":
+            chronic_hazard = F.softplus(chronic_score).clamp_min(1e-8)
+            acute_hazard = F.softplus(acute_score).clamp_min(1e-8)
+            interval_hazard = chronic_weight * chronic_hazard + acute_weight * acute_hazard
+            cumulative_hazard, survival, risk = cumulative_risk_from_hazards(
+                interval_hazard,
+                self.horizon_days,
+            )
+            logits = logits_from_probabilities(risk)
+            chronic_probability = 1.0 - torch.exp(
+                -(chronic_hazard * self._interval_durations(chronic_hazard))
+            )
+            acute_probability = 1.0 - torch.exp(
+                -(acute_hazard * self._interval_durations(acute_hazard))
+            )
+        else:
+            # Convex mixing happens at the logit level.  No branch state enters
+            # a downstream head, so removing an expert has its literal effect on
+            # the final prediction.
+            logits = chronic_weight * chronic_score + acute_weight * acute_score
+            risk = torch.sigmoid(logits)
+            interval_hazard = risk.new_zeros(risk.shape)
+            cumulative_hazard = risk.new_zeros(risk.shape)
+            survival = 1.0 - risk
+            chronic_probability = torch.sigmoid(chronic_score)
+            acute_probability = torch.sigmoid(acute_score)
+            chronic_hazard = interval_hazard
+            acute_hazard = interval_hazard
+        return {
+            **evidence_out,
+            "logits": logits,
+            "probabilities": risk,
+            "risk": risk,
+            "interval_hazard": interval_hazard,
+            "cumulative_hazard": cumulative_hazard,
+            "survival": survival,
+            "chronic_expert_score": chronic_score,
+            "acute_expert_score": acute_score,
+            "chronic_expert_probability": chronic_probability,
+            "acute_expert_probability": acute_probability,
+            "chronic_expert_hazard": chronic_hazard,
+            "acute_expert_hazard": acute_hazard,
+        }
+
+    def _interval_durations(self, reference: torch.Tensor) -> torch.Tensor:
+        bounds = reference.new_tensor([0.0, *[float(day) for day in self.horizon_days]])
+        return (bounds[1:] - bounds[:-1]).unsqueeze(0)
