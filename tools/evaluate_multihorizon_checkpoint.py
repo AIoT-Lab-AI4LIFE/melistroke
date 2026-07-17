@@ -58,6 +58,7 @@ CARER_MODEL_TYPES = {
     "latent_temporal_evidence_carer",
     "haced_surv_carer",
     "haced_rank_carer",
+    "haced_ts_carer",
 }
 
 
