@@ -1,0 +1,150 @@
+project_name: "Stroke_Discharge_Outcome"
+
+# Predict a poor discharge outcome from one admission.
+#
+# The experiments below use structured features only. Admission free text is withheld on
+# purpose: the multimodal arm that adds it is only worth reporting if this arm is first
+# made as strong as it legitimately can be, otherwise any gain it shows is manufactured
+# by a crippled baseline.
+
+data:
+  cohort_csv: "data/stroke_outcome/cohort.csv"
+
+task:
+  target: "outcome_poor" # 1 = Không thay đổi / Nặng hơn / Tử vong / Xin về; 0 = Đỡ / Khỏi
+  group_column: "patient_code" # 5 patients have two admissions; folds must not split them
+
+paths:
+  output_dir: "./results/stroke_outcome"
+
+cv:
+  outer_folds: 5
+  outer_repeats: 5 # 25 outer fits per experiment
+  inner_folds: 3 # hyper-parameter search runs inside the training fold only
+  random_state: 42
+  # Outer folds are independent, so this is where parallelism pays. Deliberately NOT -1:
+  # this is a shared box, and the runner pins each worker to a single thread, so this
+  # number is exactly how many cores the job occupies. Raise it only if the machine is
+  # quiet; override per-run with --n-jobs.
+  n_jobs: 8
+
+search:
+  n_iter: 40 # random draws from each model's space, per outer fold
+  scoring: "average_precision" # AUPRC: the positives are the 17% that matter
+  n_jobs: 1 # keep serial: one fit takes ~0.1s, so spawning workers here costs more
+  # than it saves (measured 31x slower at n_jobs=-1, identical scores)
+  random_state: 42
+
+# --------------------------------------------------------------------------------------
+# Feature sets
+# --------------------------------------------------------------------------------------
+# Every column below is recorded at admission. NIHSS and Glasgow were parsed out of the
+# templated exam text, which is deserialisation rather than NLP -- the scores are
+# standardised numbers that merely happened to be stored in a string. Comorbidities come
+# from the coded `icdSubCode` field through a chronic-disease whitelist, the way Charlson
+# and Elixhauser are built in any retrospective EHR study.
+
+feature_sets:
+  # Reference model from the stroke literature. If the fancy stacks cannot beat two
+  # variables, that is the finding, and it gets reported as such.
+  reference_nihss_age:
+    numeric: ["age", "nihss"]
+    categorical: []
+
+  # Weakest honest floor: what the admission diagnosis alone buys.
+  subtype_only:
+    numeric: []
+    categorical: ["subtype"]
+
+  # What routine admission data gives you with no clinical scoring at all.
+  routine:
+    numeric:
+      ["age", "sbp", "dbp", "pulse", "spo2", "temperature_c", "respiratory_rate", "bmi"]
+    categorical: ["sex", "subtype"]
+
+  # The full admission picture. This is the headline structured model.
+  clinical_full:
+    numeric:
+      [
+        "age",
+        "nihss",
+        "glasgow",
+        "sbp",
+        "dbp",
+        "pulse",
+        "spo2",
+        "temperature_c",
+        "respiratory_rate",
+        "bmi",
+        "cm_hypertension",
+        "cm_diabetes",
+        "cm_dyslipidemia",
+        "cm_atrial_fibrillation",
+        "cm_prior_stroke",
+        "cm_heart_failure",
+        "cm_ischemic_heart_disease",
+        "cm_chronic_kidney_disease",
+        "cm_atherosclerosis",
+        "cm_copd",
+      ]
+    categorical: ["sex", "subtype"]
+
+  # Severity scores only, no demographics or vitals. Isolates how much of the full model
+  # is just "how bad was the stroke on arrival".
+  severity_only:
+    numeric: ["nihss", "glasgow"]
+    categorical: []
+
+# --------------------------------------------------------------------------------------
+# Experiments
+# --------------------------------------------------------------------------------------
+# `tune: false` pins an estimator to its defaults; every other experiment searches its
+# space inside each outer training fold.
+
+experiments:
+  # -- Reference baselines -------------------------------------------------------------
+  ref_lr_nihss_age:
+    model: logistic_regression
+    features: reference_nihss_age
+
+  ref_lr_subtype:
+    model: logistic_regression
+    features: subtype_only
+
+  ref_lr_severity:
+    model: logistic_regression
+    features: severity_only
+
+  # -- Routine admission data ----------------------------------------------------------
+  routine_lr:
+    model: logistic_regression
+    features: routine
+
+  routine_xgboost:
+    model: xgboost
+    features: routine
+
+  # -- Full admission picture ----------------------------------------------------------
+  full_lr:
+    model: logistic_regression
+    features: clinical_full
+
+  full_svm:
+    model: svm_rbf
+    features: clinical_full
+
+  full_random_forest:
+    model: random_forest
+    features: clinical_full
+
+  full_mlp:
+    model: mlp
+    features: clinical_full
+
+  full_xgboost:
+    model: xgboost
+    features: clinical_full
+
+  full_lightgbm:
+    model: lightgbm
+    features: clinical_full
