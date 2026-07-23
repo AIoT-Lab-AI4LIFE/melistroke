@@ -22,6 +22,11 @@ from src.sequence.benchmark_loader import (
     truncate_visits,
 )
 from src.sequence.survival import PiecewiseExponentialSurvivalLoss
+from src.sequence.additional_baselines import (
+    ADDITIONAL_BASELINE_TYPES,
+    build_additional_baseline_model,
+    compute_additional_baseline_loss,
+)
 from src.sequence.multihorizon import (
     MaskedMultiHorizonBCELoss,
     build_prediction_frame,
@@ -1387,6 +1392,10 @@ class CARERMultiHorizonTrainer:
         model_cfg = dict(config.get("model", {}) or {})
         objective = str(loss_cfg.get("objective", "bce")).strip().lower()
         model_type = str(model_cfg.get("type", "")).strip().lower()
+        self.additional_baseline_objective = (
+            objective in {"discrete_hazard", "deephit_single"}
+            or model_type in ADDITIONAL_BASELINE_TYPES
+        )
         default_head = "bce" if model_type == "haced_rank_carer" else "survival"
         head_type = str(model_cfg.get("prediction_head", default_head)).strip().lower()
         self.use_survival_loss = objective in {"survival", "piecewise_exponential"} or (
@@ -1398,6 +1407,10 @@ class CARERMultiHorizonTrainer:
             loss_cfg.get("horizon_loss_weight", train_cfg.get("horizon_loss_weight", 0.10 if self.use_survival_loss else 1.0))
         )
         horizon_days = list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365]))
+        self.additional_objective = objective
+        self.horizon_days = horizon_days
+        self.deephit_alpha = float(loss_cfg.get("deephit_alpha", 0.2))
+        self.deephit_sigma = float(loss_cfg.get("deephit_sigma", 0.1))
         self.survival_criterion = PiecewiseExponentialSurvivalLoss(horizon_days).to(self.device)
         self.collate_fn = make_collate(
             tokenizer,
@@ -1542,6 +1555,16 @@ class CARERMultiHorizonTrainer:
         )
 
     def _compute_loss(self, out: dict, batch: dict) -> dict[str, torch.Tensor]:
+        if self.additional_baseline_objective:
+            return compute_additional_baseline_loss(
+                out=out,
+                batch=batch,
+                objective=self.additional_objective,
+                bce_criterion=self.criterion,
+                horizon_days=self.horizon_days,
+                deephit_alpha=self.deephit_alpha,
+                deephit_sigma=self.deephit_sigma,
+            )
         horizon_loss = self.criterion(out["logits"], batch["targets"].float(), batch["target_masks"].float())
         survival_loss = horizon_loss.new_zeros(())
         if self.use_survival_loss and "interval_hazard" in out:
@@ -1684,7 +1707,7 @@ class CARERMultiHorizonTrainer:
     def save_predictions(self, loader, meta_df: pd.DataFrame):
         self.model.eval()
         all_scores, all_labels, all_masks, all_idxs = [], [], [], []
-        all_hazards, all_gates = [], []
+        all_hazards, all_gates, all_pmfs = [], [], []
         for batch in loader:
             batch = self._move_batch(batch)
             out = self.model(batch)
@@ -1699,6 +1722,8 @@ class CARERMultiHorizonTrainer:
                 all_hazards.append(out["interval_hazard"].cpu().numpy())
             if "stream_gate" in out:
                 all_gates.append(out["stream_gate"].cpu().numpy())
+            if "pmf" in out:
+                all_pmfs.append(out["pmf"].cpu().numpy())
         if not all_scores:
             return
         df = build_prediction_frame(
@@ -1720,6 +1745,10 @@ class CARERMultiHorizonTrainer:
                 df[f"gate_chronic_{key}"] = gates[:, h, 0].astype(np.float32)
                 df[f"gate_acute_{key}"] = gates[:, h, 1].astype(np.float32)
                 df[f"gate_historical_{key}"] = gates[:, h, 2].astype(np.float32)
+        if all_pmfs:
+            pmfs = np.vstack(all_pmfs)
+            for h, key in enumerate(self.horizon_keys):
+                df[f"pmf_{key}"] = pmfs[:, h].astype(np.float32)
         df.to_csv(os.path.join(self.pred_dir, f"preds_fold_{self.fold_id}.csv"), index=False)
 
     def _save_checkpoint(self):
@@ -1741,6 +1770,14 @@ def build_carer_model(
 ):
     model_cfg = config["model"]
     model_type = str(model_cfg.get("type", "carer")).strip().lower()
+    if model_type in ADDITIONAL_BASELINE_TYPES:
+        return build_additional_baseline_model(
+            config=config,
+            num_icd_codes=num_icd_codes,
+            num_lab_items=num_lab_items,
+            demo_input_dim=demo_input_dim,
+            output_dim=int(output_dim if output_dim is not None else model_cfg.get("output_dim", 1)),
+        )
     pretrained_kwargs = dict(model_cfg.get("pretrained_kwargs", {}) or {})
     common_kwargs = dict(
         num_icd_codes=num_icd_codes,

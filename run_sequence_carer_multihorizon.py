@@ -10,6 +10,7 @@ from transformers import AutoTokenizer
 
 from src.sequence.benchmark_cv import iter_grouped_cv_splits
 from src.sequence.carer_benchmark import (
+    ADDITIONAL_BASELINE_TYPES,
     CANONICAL_RACE_CATEGORIES,
     CARERBenchmarkDataset,
     CARERMultiHorizonTrainer,
@@ -225,7 +226,7 @@ def main(
             output_dir=output_dir,
             tokenizer=tokenizer,
             horizon_keys=horizon_keys,
-            model_name="carer",
+            model_name=(exp_name if str(config["model"].get("type", "")).lower() in ADDITIONAL_BASELINE_TYPES else "carer"),
         )
         trainer.train()
         test_loader = trainer._get_loader(test_ds, shuffle=False)

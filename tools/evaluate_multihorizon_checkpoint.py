@@ -29,6 +29,7 @@ from run_sequence_multihorizon import align_meta  # noqa: E402
 from src.sequence.benchmark_cv import iter_grouped_cv_splits  # noqa: E402
 from src.sequence.benchmark_loader import load_sequence_benchmark  # noqa: E402
 from src.sequence.carer_benchmark import (  # noqa: E402
+    ADDITIONAL_BASELINE_TYPES,
     CANONICAL_RACE_CATEGORIES,
     CARERBenchmarkDataset,
     CARERMultiHorizonTrainer,
@@ -59,6 +60,9 @@ CARER_MODEL_TYPES = {
     "haced_surv_carer",
     "haced_rank_carer",
     "haced_ts_carer",
+    "matched_discrete_hazard_carer",
+    "tft_bce_carer",
+    "deephit_single_carer",
 }
 
 
@@ -257,11 +261,20 @@ def evaluate_carer_fold(
         output_dir=str(output_dir),
         tokenizer=tokenizer,
         horizon_keys=horizon_keys,
-        model_name="carer",
+        model_name=(
+            exp_name
+            if str(config["model"].get("type", "")).lower() in ADDITIONAL_BASELINE_TYPES
+            else "carer"
+        ),
     )
 
     if checkpoint_path is None:
-        checkpoint_path = _default_checkpoint_path(output_dir, "carer", fold.fold_id)
+        checkpoint_name = (
+            exp_name
+            if str(config["model"].get("type", "")).lower() in ADDITIONAL_BASELINE_TYPES
+            else "carer"
+        )
+        checkpoint_path = _default_checkpoint_path(output_dir, checkpoint_name, fold.fold_id)
     checkpoint_path = checkpoint_path.resolve()
     if not checkpoint_path.exists():
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
