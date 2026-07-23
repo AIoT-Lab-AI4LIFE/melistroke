@@ -17,6 +17,12 @@ import pandas as pd
 TARGET = "outcome_poor"
 GROUP_COLUMN = "patient_code"
 
+# Injected into X when a feature set uses text, so a multimodal estimator can find each
+# admission's note in the cache. Kept out of FeatureSet.columns: it is an address, not a
+# feature, and no structured model ever sees it.
+TEXT_KEY_SOURCE = "treatment_code"
+TEXT_KEY_COLUMN = "__text_key__"
+
 # Columns that describe the stay's end, or bookkeeping that would let a model identify a
 # specific admission. None may become a feature.
 FORBIDDEN_FEATURES = frozenset(
@@ -38,11 +44,17 @@ class FeatureSet:
 
     numeric and categorical are kept apart because they take different preprocessing:
     numerics get imputed and scaled, categoricals get one-hot encoded.
+
+    `text=True` attaches the admission's treatment code so a multimodal estimator can look
+    its note up in the text cache. The note itself never enters this frame -- carrying
+    256x768 token states per row through pandas would be unworkable, and the cache is
+    memory-mapped instead.
     """
 
     name: str
     numeric: tuple[str, ...]
     categorical: tuple[str, ...]
+    text: bool = False
 
     @property
     def columns(self) -> tuple[str, ...]:
@@ -91,7 +103,9 @@ def parse_feature_set(name: str, spec: dict) -> FeatureSet:
         raise ValueError(
             f"Feature set '{name}' uses label or bookkeeping columns as features: {forbidden}"
         )
-    return FeatureSet(name=name, numeric=numeric, categorical=categorical)
+    return FeatureSet(
+        name=name, numeric=numeric, categorical=categorical, text=bool(spec.get("text", False))
+    )
 
 
 def build_dataset(cohort: pd.DataFrame, feature_set: FeatureSet) -> Dataset:
@@ -111,6 +125,17 @@ def build_dataset(cohort: pd.DataFrame, feature_set: FeatureSet) -> Dataset:
         X[column] = pd.to_numeric(X[column], errors="coerce")
     for column in feature_set.categorical:
         X[column] = X[column].astype("object")
+
+    if feature_set.text:
+        # Address the text cache by treatment code, not by row position: dropping
+        # unlabelled rows above would shift positions and silently pair each admission
+        # with someone else's note.
+        if TEXT_KEY_SOURCE not in labelled.columns:
+            raise ValueError(
+                f"Feature set '{feature_set.name}' needs text, but the cohort has no "
+                f"'{TEXT_KEY_SOURCE}' column to key the cache by."
+            )
+        X[TEXT_KEY_COLUMN] = labelled[TEXT_KEY_SOURCE].astype(str)
 
     y = labelled[TARGET].to_numpy(dtype=int)
     groups = labelled[GROUP_COLUMN].to_numpy(dtype=str)

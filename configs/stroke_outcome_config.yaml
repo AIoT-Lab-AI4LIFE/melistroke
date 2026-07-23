@@ -24,9 +24,12 @@ cv:
   random_state: 42
   # Outer folds are independent, so this is where parallelism pays. Deliberately NOT -1:
   # this is a shared box, and the runner pins each worker to a single thread, so this
-  # number is exactly how many cores the job occupies. Raise it only if the machine is
-  # quiet; override per-run with --n-jobs.
-  n_jobs: 8
+  # number is exactly how many cores the job occupies.
+  #
+  # This is the default for experiments that name no n_jobs of their own. Multimodal
+  # experiments do name one, because their right answer depends on device -- see the note
+  # above `text:`. Precedence: --n-jobs > experiment n_jobs > this.
+  n_jobs: 4
 
 search:
   n_iter: 40 # random draws from each model's space, per outer fold
@@ -95,6 +98,96 @@ feature_sets:
     numeric: ["nihss", "glasgow"]
     categorical: []
 
+  # Same structured columns as clinical_full, plus the admission note. `text: true` only
+  # attaches the treatment code so the estimator can find the note in the text cache; the
+  # note never travels through the dataframe.
+  clinical_full_text:
+    text: true
+    numeric:
+      [
+        "age",
+        "nihss",
+        "glasgow",
+        "sbp",
+        "dbp",
+        "pulse",
+        "spo2",
+        "temperature_c",
+        "respiratory_rate",
+        "bmi",
+        "cm_hypertension",
+        "cm_diabetes",
+        "cm_dyslipidemia",
+        "cm_atrial_fibrillation",
+        "cm_prior_stroke",
+        "cm_heart_failure",
+        "cm_ischemic_heart_disease",
+        "cm_chronic_kidney_disease",
+        "cm_atherosclerosis",
+        "cm_copd",
+      ]
+    categorical: ["sex", "subtype"]
+
+# --------------------------------------------------------------------------------------
+# Cross-attention concept groups
+# --------------------------------------------------------------------------------------
+# Each group becomes one query token that attends over the note. Grouping by clinical
+# meaning rather than feeding 22 scalar tokens is what makes the attention map readable:
+# "which span of this note speaks to severity" is a question a clinician can check, while
+# "which span speaks to cm_copd" is not.
+#
+# Every column here must also appear in the experiment's feature set.
+
+concept_groups:
+  severity:
+    numeric: ["nihss", "glasgow"]
+  vitals:
+    numeric: ["sbp", "dbp", "pulse", "spo2", "temperature_c", "respiratory_rate"]
+  comorbidity:
+    numeric:
+      [
+        "cm_hypertension",
+        "cm_diabetes",
+        "cm_dyslipidemia",
+        "cm_atrial_fibrillation",
+        "cm_prior_stroke",
+        "cm_heart_failure",
+        "cm_ischemic_heart_disease",
+        "cm_chronic_kidney_disease",
+        "cm_atherosclerosis",
+        "cm_copd",
+      ]
+  demographics:
+    numeric: ["age", "bmi"]
+    categorical: ["sex", "subtype"]
+
+# --------------------------------------------------------------------------------------
+# Text
+# --------------------------------------------------------------------------------------
+# Caches built by tools/build_text_embeddings.py. Notes are fed raw -- they still contain
+# the "NIHSS: 4 điểm" and "Glasgow 15 điểm" strings that the structured columns already
+# parsed, so any gain the encoder shows over clinical_full has to come from the narrative
+# (liệt nửa người, thất ngôn, tri giác), not from re-reading those numbers. Transformers
+# read numeric magnitude poorly anyway.
+
+# Choosing cpu vs cuda, and why the two knobs move together:
+#
+#   frozen encoder -> cpu. The states are already cached, so a fit only trains a d_model=64
+#     head over 967 admissions. That is far too small to pay for kernel launches: measured
+#     2x FASTER on cpu than on cuda. CPU also parallelises across 8 workers, which one GPU
+#     does not.
+#   LoRA -> cuda. Here the fit back-propagates through the whole encoder, which is exactly
+#     the shape a GPU is for.
+#
+# n_jobs follows from device. A CPU worker costs a process; a GPU worker also costs its own
+# CUDA context (~0.5-1GB), so 8 of them crowd a shared card. If you move an experiment to
+# cuda, drop its n_jobs to ~2. If you move one to cpu, raise it back.
+
+text:
+  cache_root: "data/stroke_outcome/text"
+  encoders: ["e5", "phobert", "vihealthbert"]
+  device: cpu # fallback only; every experiment below sets its own
+
 # --------------------------------------------------------------------------------------
 # Experiments
 # --------------------------------------------------------------------------------------
@@ -148,3 +241,112 @@ experiments:
   full_lightgbm:
     model: lightgbm
     features: clinical_full
+
+  # -- Multimodal: cross-attention over the admission note --------------------------------
+  # Each is `clinical_full` plus the note, so the comparison against the structured
+  # experiments above is like-for-like under identical folds.
+  #
+  # Frozen encoder: states are cached once, so the search runs at structured-model cost and
+  # hyper-parameters are tuned per outer fold like everywhere else.
+  # `device` and `n_jobs` are set per experiment, so switching hardware is a config edit
+  # rather than a flag to remember. They are coupled -- read the note above `text:` before
+  # changing one without the other.
+  #
+  #   device: cpu   -> n_jobs can be high; workers are cheap and independent
+  #   device: cuda  -> n_jobs must be low; each worker opens its own CUDA context
+  #
+  # --n-jobs on the command line overrides whatever is here.
+  fusion_e5_freeze:
+    model: cross_attention
+    features: clinical_full_text
+    encoder: e5
+    finetune_mode: freeze
+    device: cpu # measured 2x faster than cuda for the frozen head
+    n_jobs: 8
+
+  fusion_phobert_freeze:
+    model: cross_attention
+    features: clinical_full_text
+    encoder: phobert
+    finetune_mode: freeze
+    device: cpu
+    n_jobs: 8
+
+  fusion_vihealthbert_freeze:
+    model: cross_attention
+    features: clinical_full_text
+    encoder: vihealthbert
+    finetune_mode: freeze
+    device: cpu
+    n_jobs: 8
+
+  # LoRA: the encoder trains inside every training fold, so a full inner search would mean
+  # ~24x the encoder training per fold. `tune: false` pins literature-default adapter
+  # settings instead and buys the arm at 25 fits rather than ~600. Report it as exactly
+  # that -- LoRA at defaults, not LoRA tuned. With ~780 training admissions and 164 poor
+  # outcomes, expect it to match the frozen encoder rather than beat it.
+  fusion_e5_lora:
+    model: cross_attention
+    features: clinical_full_text
+    encoder: e5
+    finetune_mode: lora
+    device: cuda # the encoder trains here, so the GPU finally pays
+    n_jobs: 2 # each worker opens its own CUDA context; 8 would crowd a shared card
+    tune: false
+    params:
+      d_model: 64
+      n_heads: 4
+      dropout: 0.3
+      lr: 0.001
+      encoder_lr: 0.00002
+      lora_r: 8
+      lora_alpha: 16
+      lora_dropout: 0.1
+      epochs: 8
+      patience: 3
+      batch_size: 16
+      pos_weight: 4.9 # neg/pos on this cohort
+
+  fusion_phobert_lora:
+    model: cross_attention
+    features: clinical_full_text
+    encoder: phobert
+    finetune_mode: lora
+    device: cuda # the encoder trains here, so the GPU finally pays
+    n_jobs: 2 # each worker opens its own CUDA context; 8 would crowd a shared card
+    tune: false
+    params:
+      d_model: 64
+      n_heads: 4
+      dropout: 0.3
+      lr: 0.001
+      encoder_lr: 0.00002
+      lora_r: 8
+      lora_alpha: 16
+      lora_dropout: 0.1
+      epochs: 8
+      patience: 3
+      batch_size: 16
+      pos_weight: 4.9
+
+  fusion_vihealthbert_lora:
+    model: cross_attention
+    features: clinical_full_text
+    encoder: vihealthbert
+    finetune_mode: lora
+    device: cuda # the encoder trains here, so the GPU finally pays
+    n_jobs: 2 # each worker opens its own CUDA context; 8 would crowd a shared card
+    tune: false
+    params:
+      d_model: 64
+      n_heads: 4
+      dropout: 0.3
+      lr: 0.001
+      encoder_lr: 0.00002
+      lora_r: 8
+      lora_alpha: 16
+      lora_dropout: 0.1
+      epochs: 8
+      patience: 3
+      batch_size: 16
+      pos_weight: 4.9

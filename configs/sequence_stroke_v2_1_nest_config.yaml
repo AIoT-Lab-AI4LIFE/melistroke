@@ -80,15 +80,15 @@ _base_model: &base_model
   tau_init_days: 30.0
 
 _base_training: &base_training
-  epochs: 10
-  batch_size: 2
+  epochs: 5
+  batch_size: 1
   learning_rate: 0.0001
   weight_decay: 1.0e-05
-  early_stopping_patience: 2
+  early_stopping_patience: 3
   gamma: 0.0
   grad_clip: 1.0
   device: cuda
-  num_workers: 4
+  num_workers: 2
   max_reason_tokens: 8
   max_note_tokens: 384
   pos_weight: auto

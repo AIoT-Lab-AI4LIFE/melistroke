@@ -25,57 +25,63 @@ from typing import Any, Callable
 
 import numpy as np
 from scipy.stats import loguniform, randint, uniform
-from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.svm import SVC
 
 from .data import FeatureSet
+from .preprocess import build_preprocessor  # re-exported: callers import it from here
+
+__all__ = [
+    "NATIVE_NAN_MODELS",
+    "FUSION_MODELS",
+    "SEARCH_SPACES",
+    "available_models",
+    "build_pipeline",
+    "build_preprocessor",
+    "search_space",
+]
 
 # Trees that read NaN directly; everything else needs imputation.
 NATIVE_NAN_MODELS = frozenset({"xgboost", "lightgbm"})
 
-
-def _numeric_steps(impute: bool) -> Pipeline:
-    if not impute:
-        return Pipeline([("identity", "passthrough")])
-    return Pipeline(
-        [
-            ("impute", SimpleImputer(strategy="median", add_indicator=True)),
-            ("scale", StandardScaler()),
-        ]
-    )
+# Multimodal estimators. These preprocess internally -- each structured concept group needs
+# its own block to stay addressable as an attention query -- so they are not wrapped in a
+# preprocessing ColumnTransformer.
+FUSION_MODELS = frozenset({"cross_attention"})
 
 
-def build_preprocessor(feature_set: FeatureSet, impute: bool) -> ColumnTransformer:
-    """Column-wise preprocessing for one feature set."""
-    transformers: list[tuple[str, Any, list[str]]] = []
-    if feature_set.numeric:
-        transformers.append(("numeric", _numeric_steps(impute), list(feature_set.numeric)))
-    if feature_set.categorical:
-        # `handle_unknown="ignore"` keeps a rare subtype that lands only in the test fold
-        # from raising instead of scoring.
-        transformers.append(
-            (
-                "categorical",
-                OneHotEncoder(handle_unknown="ignore", drop=None, sparse_output=False),
-                list(feature_set.categorical),
-            )
-        )
-    if not transformers:
-        raise ValueError(f"Feature set '{feature_set.name}' has no columns to transform.")
-    return ColumnTransformer(transformers, remainder="drop")
+def _sklearn_deprecated_penalty() -> bool:
+    """True once `penalty` is deprecated and `l1_ratio` alone drives the elastic net (1.8+)."""
+    import sklearn
+
+    major, minor = (int(part) for part in sklearn.__version__.split(".")[:2])
+    return (major, minor) >= (1, 8)
 
 
 def _logistic_regression(random_state: int) -> LogisticRegression:
-    # saga is the only solver accepting the full 0..1 l1_ratio range, which lets the
-    # inner CV tune the whole elastic-net continuum rather than just the L1/L2 endpoints.
-    # It needs scaled inputs to converge -- the pipeline's StandardScaler supplies that.
-    return LogisticRegression(max_iter=10000, solver="saga", random_state=random_state)
+    """Elastic-net logistic regression, spelled for whichever scikit-learn is installed.
+
+    saga is the only solver accepting the full 0..1 l1_ratio range, so the inner CV can
+    tune the whole elastic-net continuum instead of just the L1/L2 endpoints. It needs
+    scaled inputs to converge -- the pipeline's StandardScaler supplies that.
+
+    The version gate is not cosmetic. Before 1.8, `l1_ratio` is read *only* when
+    `penalty="elasticnet"`; set it under the default penalty="l2" and scikit-learn warns
+    once and ignores it, so every candidate trains as plain ridge and the tuned dimension
+    does nothing. From 1.8, `penalty` is deprecated and passing it warns instead. Either
+    spelling is silently wrong on the other version.
+    """
+    kwargs: dict[str, Any] = dict(max_iter=10000, solver="saga", random_state=random_state)
+    if not _sklearn_deprecated_penalty():
+        # Pre-1.8 also *requires* an explicit l1_ratio once penalty="elasticnet", so it
+        # gets 1.8's own default here. Both versions then start from pure ridge, and an
+        # untuned experiment behaves the same on either.
+        kwargs["penalty"] = "elasticnet"
+        kwargs["l1_ratio"] = 0.0
+    return LogisticRegression(**kwargs)
 
 
 def _svm(random_state: int) -> SVC:
@@ -112,6 +118,14 @@ def _lightgbm(random_state: int):
     return LGBMClassifier(random_state=random_state, n_jobs=1, verbose=-1)
 
 
+def _cross_attention(random_state: int):
+    # Imported lazily: torch is only needed by the multimodal arm, and the structured
+    # experiments must keep running in an environment without it.
+    from .fusion import CrossAttentionClassifier
+
+    return CrossAttentionClassifier(random_state=random_state)
+
+
 ESTIMATOR_FACTORIES: dict[str, Callable[[int], Any]] = {
     "logistic_regression": _logistic_regression,
     "svm_rbf": _svm,
@@ -119,6 +133,7 @@ ESTIMATOR_FACTORIES: dict[str, Callable[[int], Any]] = {
     "mlp": _mlp,
     "xgboost": _xgboost,
     "lightgbm": _lightgbm,
+    "cross_attention": _cross_attention,
 }
 
 # Distributions are sampled by RandomizedSearchCV inside each outer training fold.
@@ -172,32 +187,85 @@ SEARCH_SPACES: dict[str, dict[str, Any]] = {
         "model__reg_lambda": loguniform(1e-2, 1e2),
         "model__scale_pos_weight": uniform(1.0, 9.0),
     },
+    # Deliberately small and heavily regularised. With 164 poor outcomes, a wide attention
+    # stack memorises the training fold; d_model stays in the tens and dropout stays high.
+    # Every d_model here divides by every n_heads -- MultiheadAttention requires it, and a
+    # sampled mismatch would kill the fold rather than the candidate.
+    "cross_attention": {
+        "model__d_model": [32, 64, 128],
+        "model__n_heads": [2, 4],
+        "model__dropout": uniform(0.1, 0.4),
+        "model__lr": loguniform(1e-4, 5e-3),
+        "model__weight_decay": loguniform(1e-6, 1e-2),
+        # Tuned rather than fixed at neg/pos: the best operating weight for AUPRC is an
+        # empirical question, as it was for the boosted trees.
+        "model__pos_weight": uniform(1.0, 9.0),
+        "model__batch_size": [16, 32],
+    },
 }
 
 
+def _torch_available() -> bool:
+    from importlib.util import find_spec
+
+    return find_spec("torch") is not None
+
+
 def available_models() -> list[str]:
-    """Model names whose backing library is importable."""
+    """Model names whose backing library is importable.
+
+    The fusion estimator imports cleanly without torch -- it defers the import to fit --
+    so torch is checked separately here. Otherwise the runner would accept a multimodal
+    experiment and only discover the missing dependency an hour into the folds.
+    """
     names = []
     for name in ESTIMATOR_FACTORIES:
         try:
             ESTIMATOR_FACTORIES[name](0)
         except ImportError:
             continue
+        if name in FUSION_MODELS and not _torch_available():
+            continue
         names.append(name)
     return names
 
 
-def build_pipeline(model_name: str, feature_set: FeatureSet, random_state: int) -> Pipeline:
-    """Assemble preprocessing + estimator for one experiment."""
+def build_pipeline(
+    model_name: str,
+    feature_set: FeatureSet,
+    random_state: int,
+    model_kwargs: dict | None = None,
+) -> Pipeline:
+    """Assemble preprocessing + estimator for one experiment.
+
+    `model_kwargs` carries what the config knows but the feature set does not -- which text
+    cache to read, the concept grouping, freeze vs LoRA. It is applied via set_params so
+    RandomizedSearchCV still sees a plain estimator to clone and tune.
+    """
     if model_name not in ESTIMATOR_FACTORIES:
         raise ValueError(
             f"Unknown model '{model_name}'. Available: {sorted(ESTIMATOR_FACTORIES)}"
         )
+    estimator = ESTIMATOR_FACTORIES[model_name](random_state)
+    if model_kwargs:
+        estimator.set_params(**model_kwargs)
+
+    if model_name in FUSION_MODELS:
+        if not feature_set.text:
+            raise ValueError(
+                f"Model '{model_name}' is multimodal but feature set '{feature_set.name}' "
+                f"does not set text: true."
+            )
+        # A single-step pipeline hands X through untouched, so the estimator sees the
+        # concept columns and the text key together -- while keeping the `model__` prefix
+        # identical to every other search space.
+        return Pipeline([("model", estimator)])
+
     impute = model_name not in NATIVE_NAN_MODELS
     return Pipeline(
         [
             ("preprocess", build_preprocessor(feature_set, impute=impute)),
-            ("model", ESTIMATOR_FACTORIES[model_name](random_state)),
+            ("model", estimator),
         ]
     )
 

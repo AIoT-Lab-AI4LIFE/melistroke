@@ -32,6 +32,7 @@ import argparse  # noqa: E402
 import json  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
+from dataclasses import replace  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 import pandas as pd  # noqa: E402
@@ -46,9 +47,63 @@ from stroke_outcome.data import (  # noqa: E402
     parse_feature_set,
 )
 from stroke_outcome.evaluation import CVConfig, SearchConfig, run_experiment  # noqa: E402
-from stroke_outcome.models import available_models  # noqa: E402
+from stroke_outcome.models import FUSION_MODELS, available_models  # noqa: E402
 
 RANKING_METRIC = "auprc_mean"
+
+
+def build_model_kwargs(name: str, spec: dict, config: dict, feature_set) -> dict:
+    """Fixed estimator settings for one experiment, as opposed to searched ones.
+
+    Two things land here. Multimodal wiring -- which encoder cache to read, freeze vs LoRA,
+    the concept grouping -- which the feature set cannot know. And, when `tune: false`, the
+    experiment's `params` block: with tuning off there is no search space to override, so
+    those values have to be set on the estimator directly or they would be read from the
+    config, silently ignored, and the run would report defaults under the wrong label.
+    """
+    kwargs: dict = {}
+
+    if spec["model"] in FUSION_MODELS:
+        encoder = spec.get("encoder")
+        if not encoder:
+            raise SystemExit(f"Experiment '{name}' is multimodal but names no `encoder`.")
+        text_cfg = config.get("text") or {}
+        cache = Path(text_cfg.get("cache_root", "data/stroke_outcome/text")) / encoder
+        if not cache.exists():
+            raise SystemExit(
+                f"Experiment '{name}' needs the text cache at {cache}, which does not exist.\n"
+                f"Build it first:  python tools/build_text_embeddings.py --encoder {encoder}"
+            )
+        concept_groups = config.get("concept_groups")
+        if not concept_groups:
+            raise SystemExit(f"Experiment '{name}' is multimodal but the config has no `concept_groups`.")
+
+        # A concept column absent from the feature set would be imputed out of thin air.
+        known = set(feature_set.columns)
+        for group, block in concept_groups.items():
+            unknown = sorted(
+                (set(block.get("numeric") or ()) | set(block.get("categorical") or ())) - known
+            )
+            if unknown:
+                raise SystemExit(
+                    f"Concept group '{group}' names columns missing from feature set "
+                    f"'{feature_set.name}': {unknown}"
+                )
+
+        kwargs.update(
+            text_cache=str(cache),
+            encoder_key=encoder,
+            finetune_mode=spec.get("finetune_mode", "freeze"),
+            concept_groups=concept_groups,
+            # Per experiment, because the right answer differs by mode: the frozen path
+            # trains a small head over cached states and measures 2x *faster* on CPU than
+            # on GPU, while LoRA back-propagates through the encoder and needs the GPU.
+            device=spec.get("device", text_cfg.get("device", "auto")),
+        )
+
+    if not spec.get("tune", True) and spec.get("params"):
+        kwargs.update(spec["params"])
+    return kwargs
 
 
 def load_config(path: Path) -> dict:
@@ -127,10 +182,26 @@ def main() -> None:
     config = load_config(args.config)
 
     if args.list:
+        text_cfg = config.get("text") or {}
+        cache_root = Path(text_cfg.get("cache_root", "data/stroke_outcome/text"))
         print("Experiments:")
         for name, spec in (config.get("experiments") or {}).items():
-            print(f"  {name:<24} model={spec['model']:<20} features={spec['features']}")
+            line = f"  {name:<28} model={spec['model']:<16} features={spec['features']:<20}"
+            if spec.get("encoder"):
+                cache = cache_root / spec["encoder"]
+                ready = "cached" if cache.exists() else "NOT BUILT"
+                line += f" encoder={spec['encoder']}/{spec.get('finetune_mode', 'freeze')} [{ready}]"
+            print(line)
         print(f"\nModels available in this environment: {', '.join(available_models())}")
+        missing = [
+            spec["encoder"]
+            for spec in (config.get("experiments") or {}).values()
+            if spec.get("encoder") and not (cache_root / spec["encoder"]).exists()
+        ]
+        if missing:
+            print(f"\nText caches to build first: {', '.join(sorted(set(missing)))}")
+            for encoder in sorted(set(missing)):
+                print(f"  python tools/build_text_embeddings.py --encoder {encoder}")
         return
 
     cv_cfg = config.get("cv", {})
@@ -187,17 +258,40 @@ def main() -> None:
         dataset = build_dataset(cohort, feature_sets[feature_name])
         prevalence = dataset.prevalence
 
-        print(f"[{index}/{len(experiments)}] {name}: model={model_name} features={feature_name} "
-              f"({dataset.X.shape[1]} cols)", flush=True)
+        tune = spec.get("tune", True)
+        model_kwargs = build_model_kwargs(name, spec, config, dataset.feature_set)
+
+        # One global worker count cannot be right for both device types: 8 CPU workers is
+        # polite, 8 GPU workers is 8 CUDA contexts on a shared card. So an experiment may
+        # carry its own. An explicit --n-jobs still wins -- that is the user speaking.
+        fold_cv = cv_config
+        if args.n_jobs is None and spec.get("n_jobs") is not None:
+            fold_cv = replace(cv_config, n_jobs=int(spec["n_jobs"]))
+
+        detail = f"model={model_name} features={feature_name}"
+        if spec.get("encoder"):
+            detail += (
+                f" encoder={spec['encoder']}/{spec.get('finetune_mode', 'freeze')}"
+                f" on {model_kwargs.get('device')}"
+            )
+        if fold_cv.n_jobs != cv_config.n_jobs:
+            detail += f" [n_jobs={fold_cv.n_jobs}]"
+        if not tune:
+            detail += " [fixed params, no search]"
+        print(f"[{index}/{len(experiments)}] {name}: {detail}", flush=True)
+
         started = time.time()
         result = run_experiment(
             name=name,
             dataset=dataset,
             model_name=model_name,
-            cv_config=cv_config,
+            cv_config=fold_cv,
             search_config=search_config,
-            param_overrides=spec.get("params"),
-            tune=spec.get("tune", True),
+            # With tuning off there is no space to override; those values were already set
+            # on the estimator by build_model_kwargs.
+            param_overrides=spec.get("params") if tune else None,
+            tune=tune,
+            model_kwargs=model_kwargs,
         )
         elapsed = time.time() - started
 

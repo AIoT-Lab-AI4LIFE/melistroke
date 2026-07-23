@@ -146,13 +146,14 @@ def _fit_fold(
     cv_config: CVConfig,
     search_config: SearchConfig,
     seed: int,
+    model_kwargs: dict | None = None,
 ) -> tuple[Any, dict]:
     """Fit one outer fold, tuning inside it. Returns (fitted estimator, chosen params)."""
     X_train = dataset.X.iloc[train_idx]
     y_train = dataset.y[train_idx]
     groups_train = dataset.groups[train_idx]
 
-    pipeline = build_pipeline(model_name, dataset.feature_set, random_state=seed)
+    pipeline = build_pipeline(model_name, dataset.feature_set, random_state=seed, model_kwargs=model_kwargs)
     if not space:
         pipeline.fit(X_train, y_train)
         return pipeline, {}
@@ -187,6 +188,7 @@ def _score_one_fold(
     space: dict,
     cv_config: CVConfig,
     search_config: SearchConfig,
+    model_kwargs: dict | None = None,
 ) -> dict:
     """Tune on one outer training fold, then score its held-out fold exactly once."""
     # Seeded from (repeat, fold) rather than a shared counter so a fold's result does not
@@ -201,7 +203,7 @@ def _score_one_fold(
             "ignore", message="X does not have valid feature names", category=UserWarning
         )
         estimator, params = _fit_fold(
-            dataset, model_name, train_idx, space, cv_config, search_config, seed
+            dataset, model_name, train_idx, space, cv_config, search_config, seed, model_kwargs
         )
         y_score = estimator.predict_proba(dataset.X.iloc[test_idx])[:, 1]
     return {
@@ -221,6 +223,7 @@ def run_experiment(
     search_config: SearchConfig,
     param_overrides: dict | None = None,
     tune: bool = True,
+    model_kwargs: dict | None = None,
 ) -> ExperimentResult:
     """Run nested CV for one (model, feature set) pair."""
     space = search_space(model_name, param_overrides) if tune else {}
@@ -228,7 +231,8 @@ def run_experiment(
     splits = list(repeated_stratified_group_splits(dataset, cv_config))
     fold_outputs = Parallel(n_jobs=cv_config.n_jobs, prefer="processes")(
         delayed(_score_one_fold)(
-            dataset, model_name, repeat, fold, train_idx, test_idx, space, cv_config, search_config
+            dataset, model_name, repeat, fold, train_idx, test_idx, space, cv_config,
+            search_config, model_kwargs,
         )
         for repeat, fold, train_idx, test_idx in splits
     )
