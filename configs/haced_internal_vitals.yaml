@@ -1,0 +1,112 @@
+# HACED nội bộ — ablation kênh structured: lab -> vitals.
+#
+# Kênh lab chỉ phủ 21.9% visit lịch sử (1.48 giá trị/visit) trong khi 7 kênh sinh
+# hiệu phủ 94.7% (5.41 giá trị/visit). Builder đã ghi cả hai vào cùng danh sách
+# `labs`, nên đổi kênh chỉ là đổi `data.lab_names`: vẫn đúng 15 slot, tensor
+# không đổi shape, không sửa dòng code nào.
+#
+# Siêu tham số GIỮ NGUYÊN của bản gốc (lr 1e-4, batch 4, patience 5). Lý do:
+# bootstrap ghép cặp cho thấy HACED_tuned không phân biệt được với bản gốc ở cả
+# ba horizon, nên bản gốc vừa trung thành với paper vừa rẻ hơn ba lần (8 epoch
+# so với 25). Đổi lr/batch là ngõ cụt đã kiểm chứng.
+#
+# Sàn nhiễu đo được từ 3 hạt giống: std AUROC 0.032 (7d), 0.012 (30d), 0.013
+# (90d). Nên ĐỌC ABLATION NÀY Ở 30d VÀ 90d, nơi một hạt giống đủ phân giải hiệu
+# ứng >= 0.03. Ở 7d bắt buộc phải chạy 3 hạt giống mới kết luận được.
+
+project_name: HACED_Internal
+run_name: HACED_vitals
+
+data:
+  format: carer_jsonl_benchmark
+  patients_jsonl: data/internal_recurrent_v1/patients_multihorizon.jsonl
+  # All five keys are kept so num_horizons stays 5 and the horizon embedding
+  # table lines up row-for-row with the MIMIC checkpoint. The builder masks
+  # stroke_180d / stroke_365d on every sample: the seven-month extraction window
+  # observes only 12.5% and 7.1% of them. Masked horizons contribute nothing to
+  # the BCE, the monotonic penalty, or the macro metrics.
+  label_keys: [stroke_7d, stroke_30d, stroke_90d, stroke_180d, stroke_365d]
+  drop_all_zero_mask: true
+  max_visits: 50            # unchanged: altering it resizes the positional table
+  visit_truncation: tail
+  note_sources: [summary, exam]     # local analogue of [discharge, radiology]
+  note_char_per_visit: 700          # ~233 token sau tách từ, dưới trần 256 của encoder
+  max_icd_codes: 256
+  include_icd_other_bucket: true
+  # Same fifteen concepts as haced_stroke.yaml, parsed out of subclinicalResult.
+  # For the vitals ablation swap the seven sparsest for the vital channels the
+  # builder also emits, keeping the list exactly fifteen long:
+  #   [glucose, creatinine, blood_urea_nitrogen, hemoglobin, platelet_count,
+  #    white_blood_cells, total_cholesterol, ldl_c,
+  #    vital_sbp, vital_dbp, vital_pulse, vital_temperature,
+  #    vital_resp_rate, vital_spo2, vital_bmi]
+  lab_names: [glucose, creatinine, blood_urea_nitrogen, hemoglobin, platelet_count, white_blood_cells, total_cholesterol, ldl_c, vital_sbp, vital_dbp, vital_pulse, vital_temperature, vital_resp_rate, vital_spo2, vital_bmi]
+
+task:
+  name: stroke
+  type: multi_horizon
+  horizons_days: [7, 30, 90, 180, 365]
+  num_horizons: 5
+
+paths:
+  root_output_dir: results/haced/internal
+  output: data/internal_recurrent_v1
+
+cv:
+  # Grouped 5-fold rather than the paper's fixed_split. With 4.9k samples and
+  # ~50 positives at 7 days, a single 20% test split leaves ~10 positives, which
+  # makes AUPRC uninterpretable. Every sample gets one out-of-fold prediction
+  # instead. split.json is still written if you want the fixed_split variant.
+  strategy: grouped
+  n_folds: 5
+  random_state: 42
+  val_ratio: 0.125
+  split_path: data/internal_recurrent_v1/split.json
+
+rationale:
+  enabled: false
+
+model:
+  type: haced
+  icd_embed_dim: 64
+  hidden_dim: 256
+  dropout: 0.3
+  # Vietnamese biomedical encoder. Loaded through AutoModel/AutoTokenizer exactly
+  # like Clinical-Longformer, frozen the same way. Word-segmented variant, so the
+  # dataset must be built with --word-segment.
+  clinical_longformer: demdecuong/vihealthbert-base-word
+  freeze_reason_layers: 9
+  use_notes: true
+  note_mode: visit
+  time_attn_dim: 64
+  transformer_heads: 4
+  transformer_layers: 1
+  prediction_head: bce
+  hist_feature_dim: 6
+  use_evidence_decomposition: true
+  use_chronic_stream: true
+  use_acute_stream: true
+  use_historical_stream: false
+
+training:
+  epochs: 50
+  batch_size: 4
+  learning_rate: 0.0001
+  weight_decay: 0.00001
+  early_stopping_patience: 5
+  gamma: 0.0
+  grad_clip: 1.0
+  device: cuda
+  num_workers: 4
+  max_reason_tokens: 8
+  max_note_tokens: 256      # PhoBERT-family cap (258 positions); was 384
+  pos_weight: auto
+  selection_metric: macro_AUPRC
+  pair_ranking_weight: 0.05
+  pair_ranking_horizons: all
+  gate_prior_weight: 0.01
+  pair_margin: 0.02
+
+loss:
+  objective: bce
+  monotonic_weight: 0.01    # labels stay nested, so the penalty remains valid
