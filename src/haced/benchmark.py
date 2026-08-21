@@ -560,6 +560,7 @@ class HACEDDataset(Dataset):
         note_char_per_visit: int | None = None,
         note_mode: str = "patient",
         horizon_days: list[int] | tuple[int, ...] | None = None,
+        time_unit: str = "days",
     ):
         self.records = records
         self.labels = np.asarray(labels)
@@ -600,6 +601,14 @@ class HACEDDataset(Dataset):
                 f"Unsupported note_mode='{self.note_mode}'. Choose from {{'patient', 'visit'}}."
             )
         self.horizon_days = list(horizon_days or [7, 30, 90, 180, 365])
+        # MIMIC visits are admissions days apart; the eICU cohorts are time
+        # windows hours apart, where a day-resolution gap quantises to 0/1 and
+        # destroys the temporal signal the acute stream depends on.
+        self.time_unit = str(time_unit).strip().lower()
+        if self.time_unit not in {"days", "hours"}:
+            raise ValueError(
+                f"Unsupported time_unit='{time_unit}'. Choose from {{'days', 'hours'}}."
+            )
 
     def __len__(self):
         return len(self.records)
@@ -650,18 +659,28 @@ class HACEDDataset(Dataset):
             )
             dates.append(_parse_timestamp(visit.get("admit_time")))
 
+        hourly = self.time_unit == "hours"
+        gap_default = 6.0 if hourly else 30.0
+
+        def _elapsed(later, earlier) -> float:
+            delta = later - earlier
+            # Day mode keeps Timedelta.days so MIMIC runs stay bit-identical.
+            if hourly:
+                return max(0.0, delta.total_seconds() / 3600.0)
+            return float(max(0, delta.days))
+
         for i in range(1, nv):
             if dates[i] is not None and dates[i - 1] is not None:
-                dt_forward[i, 0] = float(max(0, (dates[i] - dates[i - 1]).days))
+                dt_forward[i, 0] = _elapsed(dates[i], dates[i - 1])
             else:
-                dt_forward[i, 0] = 30.0
+                dt_forward[i, 0] = gap_default
 
         if nv >= 1 and dates[nv - 1] is not None:
             for i in range(nv):
                 if dates[i] is not None:
-                    dt_reverse[i, 0] = float(max(0, (dates[nv - 1] - dates[i]).days))
+                    dt_reverse[i, 0] = _elapsed(dates[nv - 1], dates[i])
                 else:
-                    dt_reverse[i, 0] = float(30 * (nv - 1 - i))
+                    dt_reverse[i, 0] = float(gap_default * (nv - 1 - i))
 
         demo = _build_demo_vector(visits[-1] if visits else {})
         if self.labels.ndim == 1:

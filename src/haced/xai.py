@@ -417,6 +417,7 @@ def _run_single_fold_xai(
         note_char_per_visit=note_char_per_visit,
         note_mode=note_mode,
         horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
+        time_unit=str(config.get("data", {}).get("time_unit", "days")),
     )
     collate_fn = make_collate(
         tokenizer,

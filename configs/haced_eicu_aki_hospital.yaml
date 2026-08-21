@@ -1,0 +1,86 @@
+project_name: HACED_eICU_AKI_XSITE
+run_name: HACED
+
+# eICU-CRD v2.0. The HACED architecture is unchanged; only the time scale is.
+# A "visit" is a 4h window of the hospital stay, horizons are HOURS after the
+# prediction index, and chronic/acute are read at the intra-stay scale. Built by
+# tools/build_eicu_haced_dataset.py -- see data/eicu_aki_v1/cohort_manifest.md.
+
+data:
+  format: carer_jsonl_benchmark
+  patients_jsonl: data/eicu_aki_v1/patients_multihorizon.jsonl
+  label_keys: [aki_6h, aki_12h, aki_24h, aki_48h, aki_72h]
+  drop_all_zero_mask: true
+  time_unit: hours              # REQUIRED: without it every intra-stay dt quantises to 0/1
+  max_visits: 50
+  visit_truncation: tail
+  note_char_per_visit: 1000
+  max_icd_codes: 256
+  include_icd_other_bucket: true
+  lab_names: [creatinine, blood_urea_nitrogen, sodium, potassium, chloride, bicarbonate, anion_gap, glucose, white_blood_cells, hemoglobin, platelet_count, albumin, total_bilirubin, lactate, ph]
+
+task:
+  name: aki
+  type: multi_horizon
+  horizons_days: [6, 12, 24, 48, 72]   # HOURS, read under data.time_unit: hours
+  num_horizons: 5                      # keep at 5: the gate prior in
+                                       # HACEDModel._gate_prior_loss is a 5x3 table
+                                       # and falls back to uniform at any other K
+
+paths:
+  root_output_dir: results/haced/eicu_aki_xsite
+  output: data/eicu_aki_v1
+
+# Leave-hospitals-out: train and test share no hospital. This is the
+# external-validation protocol; report it beside the patient-grouped run.
+cv:
+  strategy: fixed_split
+  split_path: data/eicu_aki_v1/split_hospital.json
+  n_folds: 1
+  random_state: 42
+  val_ratio: 0.125
+
+rationale:
+  enabled: false
+
+model:
+  type: haced
+  icd_embed_dim: 64
+  hidden_dim: 256
+  dropout: 0.3
+  clinical_longformer: yikuan8/Clinical-Longformer
+  freeze_reason_layers: 9
+  use_notes: true
+  note_mode: visit
+  time_attn_dim: 64
+  transformer_heads: 4
+  transformer_layers: 1
+  prediction_head: bce
+  hist_feature_dim: 6
+  use_evidence_decomposition: true
+  use_chronic_stream: true
+  use_acute_stream: true
+  use_historical_stream: false
+
+training:
+  epochs: 50
+  batch_size: 4
+  learning_rate: 0.0001
+  weight_decay: 0.00001
+  early_stopping_patience: 5
+  gamma: 0.0
+  grad_clip: 1.0
+  device: cuda
+  num_workers: 4
+  max_reason_tokens: 8
+  max_note_tokens: 256          # windows are denser but shorter than MIMIC discharge notes
+  pos_weight: auto
+  selection_metric: macro_AUPRC
+  pair_ranking_weight: 0.05
+  pair_ranking_horizons: all
+  gate_prior_weight: 0.01
+  pair_margin: 0.02
+
+loss:
+  objective: bce
+  monotonic_weight: 0.01
