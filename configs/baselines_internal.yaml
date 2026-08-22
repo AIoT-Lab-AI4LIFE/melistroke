@@ -1,0 +1,142 @@
+# Baselines from Table 1 of the paper, on the internal-hospital benchmark.
+#
+# ONE file for every baseline. `defaults` holds everything the comparison must
+# keep constant; each block under `baselines:` overrides only its own model.
+#
+#   python run_baselines.py --config configs/baselines_internal.yaml --list
+#   python run_baselines.py --config configs/baselines_internal.yaml --baseline hitanet
+#
+# Fairness contract. Data, folds, masking, loss and metrics are inherited from
+# `defaults` and are byte-identical to configs/haced_internal.yaml, so a row here
+# differs from the HACED row only in architecture. Two consequences that must be
+# stated in any table built from these runs:
+#
+#   * monotonic_weight is 0 here. The cumulative-consistency penalty is a HACED
+#     contribution, not part of the shared task setup.
+#   * only tft_bce reads clinical notes, matching the paper. On this cohort the
+#     note channel carries nearly all of the signal (turning it off drops HACED
+#     from 0.646 to 0.552 AUROC at 90 days), so structured-only rows are NOT
+#     comparable to HACED-with-notes. Report them as two separate tables.
+
+project_name: HACED_Internal_Baselines
+
+data:
+  format: carer_jsonl_benchmark
+  patients_jsonl: data/internal_recurrent_v1/patients_multihorizon.jsonl
+  label_keys: [stroke_7d, stroke_30d, stroke_90d, stroke_180d, stroke_365d]
+  drop_all_zero_mask: true
+  max_visits: 50
+  visit_truncation: tail
+  note_sources: [summary, exam]
+  note_char_per_visit: 700
+  max_icd_codes: 256
+  include_icd_other_bucket: true
+  lab_names: [glucose, hba1c, creatinine, blood_urea_nitrogen, total_cholesterol, ldl_c, hdl_c, triglycerides, pt, inr, aptt, hemoglobin, platelet_count, white_blood_cells, c_reactive_protein]
+
+task:
+  name: stroke
+  type: multi_horizon
+  horizons_days: [7, 30, 90, 180, 365]
+  num_horizons: 5
+
+paths:
+  # Same tree as the HACED runs so tools/analyze_internal_results.py can pool
+  # baseline and HACED predictions without any path juggling.
+  root_output_dir: results/haced/internal
+  output: data/internal_recurrent_v1
+
+cv:
+  strategy: grouped
+  n_folds: 5
+  random_state: 42
+  val_ratio: 0.125
+  split_path: data/internal_recurrent_v1/split.json
+
+rationale:
+  enabled: false
+
+defaults:
+  model:
+    dropout: 0.3
+    hidden_dim: 256
+    use_notes: false
+    note_mode: visit
+    clinical_longformer: demdecuong/vihealthbert-base-word
+  training:
+    epochs: 50
+    batch_size: 4
+    learning_rate: 0.0001
+    weight_decay: 0.00001
+    early_stopping_patience: 5
+    gamma: 0.0
+    grad_clip: 1.0
+    device: cuda
+    num_workers: 4
+    max_reason_tokens: 8
+    max_note_tokens: 256
+    pos_weight: auto
+    selection_metric: macro_AUPRC
+    # HACED-only auxiliary losses, off for every baseline.
+    pair_ranking_weight: 0.0
+    gate_prior_weight: 0.0
+  loss:
+    objective: bce
+    monotonic_weight: 0.0
+
+baselines:
+
+  # ---- structured-only (no clinical notes) --------------------------------
+  lstm:
+    run_name: BL_lstm
+    model:
+      type: lstm
+      num_layers: 1
+      bidirectional: false
+
+  hitanet:
+    run_name: BL_hitanet
+    model:
+      type: hitanet
+      time_hidden_dim: 64
+      key_hidden_dim: 64
+      time_attn_dim: 64
+      num_heads: 4
+      num_layers: 1
+      ff_dim: 1024
+      time_scale: 365.0
+      use_static: true
+
+  ode_gat:
+    run_name: BL_ode_gat
+    model:
+      type: ode_gat
+      ode_hidden: 128
+      gat_hidden: 64
+      gat_heads: 4
+      mlp_hidden: [128]
+      # rk4 instead of the adaptive dopri5: fixed-step keeps the 50-visit padded
+      # sequence tractable and makes runtime predictable.
+      solver: rk4
+      max_delta_t: 365.0
+      adj_threshold: 0.3
+      ode_lambda_1: 0.0
+      ode_lambda_2: 0.0
+    training:
+      # The GAT attends over all 287 structured features per visit, so it
+      # materialises a (B, 50, 287, 287) tensor. Halve the batch to fit.
+      batch_size: 2
+
+  # ---- multimodal (reads clinical notes, like HACED) ----------------------
+  tft_bce:
+    run_name: BL_tft_bce
+    model:
+      type: tft_bce
+      use_notes: true
+      icd_embed_dim: 64
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      freeze_reason_layers: 9
+      tft_model_dim: 64
+      tft_hidden_dim: 128
+      tft_heads: 4

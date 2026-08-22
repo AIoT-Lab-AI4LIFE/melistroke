@@ -1,0 +1,236 @@
+#!/usr/bin/env python
+"""Run the paper's baselines on the internal benchmark, inside the HACED harness.
+
+One config holds every baseline (configs/baselines_internal.yaml). Each block
+inherits a shared `defaults` section and overrides only its own model settings,
+so the cohort, folds, masking, loss and metrics are provably identical to a
+HACED run -- the architecture is the only thing that changes.
+
+    python run_baselines.py --config configs/baselines_internal.yaml --baseline hitanet
+    python run_baselines.py --config configs/baselines_internal.yaml --list
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import os
+
+import numpy as np
+import torch
+import yaml
+from transformers import AutoTokenizer
+
+from src.baselines import BASELINE_TYPES, MULTIMODAL_BASELINES, build_baseline_model
+from src.baselines.graph_builder import build_adjacency_matrix_from_sequences
+from src.baselines.wrappers import dense_visit_features
+from src.haced.benchmark import (
+    CANONICAL_RACE_CATEGORIES,
+    HACEDDataset,
+    HACEDTrainer,
+    compute_lab_stats,
+    load_haced_bundle,
+)
+from src.haced.cv import iter_grouped_cv_splits
+from src.haced.multihorizon import (
+    compute_pos_weight,
+    resolve_horizon_keys,
+    save_multihorizon_metrics,
+    save_multihorizon_summary,
+)
+from src.haced.utils import set_seed, setup_logger
+from run_haced import align_meta, log_param_counts, select_records
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    out = copy.deepcopy(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def resolve_baseline_config(raw: dict, baseline: str) -> tuple[dict, str]:
+    """Flatten `defaults` + `baselines.<name>` into a normal HACED-shaped config."""
+    blocks = raw.get("baselines") or {}
+    if baseline not in blocks:
+        raise SystemExit(f"Baseline '{baseline}' not in config. Available: {sorted(blocks)}")
+    config = {k: copy.deepcopy(v) for k, v in raw.items() if k not in ("baselines", "defaults")}
+    config = _deep_merge(config, raw.get("defaults", {}))
+    config = _deep_merge(config, blocks[baseline])
+    run_name = str(config.pop("run_name", f"BL_{baseline}"))
+    if str(config.get("model", {}).get("type", "")).lower() not in BASELINE_TYPES:
+        raise SystemExit(f"model.type for '{baseline}' must be one of {BASELINE_TYPES}")
+    return config, run_name
+
+
+def _training_adjacency(train_ds: HACEDDataset, threshold: float, logger) -> torch.Tensor:
+    """ODE-GAT needs a feature-correlation graph estimated on training data only."""
+    seqs, lengths = [], []
+    for i in range(len(train_ds)):
+        sample = train_ds[i]
+        seqs.append(dense_visit_features({k: v.unsqueeze(0) for k, v in sample.items()
+                                          if k in ("icd_seq", "lab_seq", "lab_mask")})[0].numpy())
+        lengths.append(int(sample["visit_mask"].sum().item()))
+    adj = build_adjacency_matrix_from_sequences(np.stack(seqs), np.asarray(lengths), threshold=threshold)
+    logger.info(f"ODE-GAT adjacency: {tuple(adj.shape)} | density={float(adj.mean()):.4f}")
+    return adj
+
+
+def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
+         end_fold: int | None, max_samples: int | None, epochs: int | None,
+         batch_size: int | None) -> None:
+    with open(config_path) as f:
+        raw = yaml.safe_load(f)
+    config, run_name = resolve_baseline_config(raw, baseline)
+
+    if max_samples is not None:
+        config.setdefault("data", {})["max_samples"] = int(max_samples)
+    if epochs is not None:
+        config["training"]["epochs"] = int(epochs)
+    if batch_size is not None:
+        config["training"]["batch_size"] = int(batch_size)
+    if seed is not None:
+        config["cv"]["random_state"] = int(seed)
+        run_name = f"{run_name}_s{seed}" if int(seed) != 42 else run_name
+
+    horizon_keys = resolve_horizon_keys(config)
+    num_horizons = len(horizon_keys)
+    config.setdefault("task", {})["type"] = "multi_horizon"
+    config["task"]["num_horizons"] = num_horizons
+    config["model"]["num_classes"] = num_horizons
+    config["model"]["num_horizons"] = num_horizons
+
+    set_seed(int(config["cv"]["random_state"]))
+    output_dir = os.path.join(config["paths"]["root_output_dir"], run_name)
+    log_dir = os.path.join(output_dir, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    logger = setup_logger(log_dir, f"baseline_{baseline}")
+    logger.info(f"Baseline={baseline} | run_name={run_name} | seed={config['cv']['random_state']}")
+    logger.info(f"Uses clinical notes: {baseline in MULTIMODAL_BASELINES}")
+
+    bundle = load_haced_bundle(config)
+    if bundle.y_masks is None:
+        raise SystemExit("Baselines require multi-horizon label masks.")
+    y = bundle.y_raw.astype(np.float32)
+    y_masks = bundle.y_masks.astype(np.float32)
+    meta_df = align_meta(bundle.meta_df, y, y_masks, horizon_keys)
+    logger.info(
+        f"samples={len(bundle.records)} | observed={y_masks.sum(axis=0).astype(int).tolist()} | "
+        f"positives={(y * y_masks).sum(axis=0).astype(int).tolist()}"
+    )
+
+    use_notes = bool(config["model"].get("use_notes", False))
+    # Always built: make_collate tokenizes the (dummy) rationale string on every
+    # batch, so a None tokenizer breaks structured-only baselines too.
+    tokenizer = AutoTokenizer.from_pretrained(config["model"]["clinical_longformer"])
+
+    n_folds = int(config["cv"].get("n_folds", 1))
+    end_fold = n_folds if end_fold is None else int(end_fold)
+    all_test_metrics = []
+
+    for fold in iter_grouped_cv_splits(
+        y=y[:, -1].astype(np.int64),
+        groups=bundle.groups,
+        n_folds=n_folds,
+        val_ratio=float(config["cv"].get("val_ratio", 0.1)),
+        random_state=int(config["cv"]["random_state"]),
+        strategy=str(config["cv"].get("strategy", "grouped")),
+        split_path=config["cv"].get("split_path"),
+    ):
+        if fold.fold_id < int(start_fold) or fold.fold_id > end_fold:
+            continue
+        logger.info(f"\n=== FOLD {fold.fold_id}/{n_folds} ===")
+        logger.info(f"train={len(fold.train_idx)} val={len(fold.val_idx)} test={len(fold.test_idx)}")
+        logger.info(f"Train pos_weight={compute_pos_weight(y[fold.train_idx], y_masks[fold.train_idx]).round(4).tolist()}")
+
+        train_records = select_records(bundle.records, fold.train_idx)
+        normalize_labs = bundle.lab_value_key != "z_value"
+        lab_mean, lab_std, _ = compute_lab_stats(train_records, bundle.lab_names, value_key=bundle.lab_value_key)
+
+        common_ds = dict(
+            icd_codes=bundle.icd_codes,
+            include_icd_other_bucket=bundle.include_icd_other_bucket,
+            lab_names=bundle.lab_names,
+            rationale_map={},
+            max_visits=bundle.max_visits,
+            use_rationale=False,
+            lab_mean=lab_mean,
+            lab_std=lab_std,
+            lab_value_key=bundle.lab_value_key,
+            normalize_labs=normalize_labs,
+            use_notes=use_notes,
+            note_sources=config["data"].get("note_sources", ["summary", "exam"]),
+            note_char_per_visit=config["data"].get("note_char_per_visit", 700),
+            note_mode=str(config["model"].get("note_mode", "visit")),
+            horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
+        )
+        datasets = {}
+        for split, idx in (("train", fold.train_idx), ("val", fold.val_idx), ("test", fold.test_idx)):
+            datasets[split] = HACEDDataset(
+                records=select_records(bundle.records, idx),
+                labels=y[idx], label_masks=y_masks[idx], meta_idx=idx, **common_ds,
+            )
+
+        model = build_baseline_model(
+            model_cfg=config["model"],
+            data_cfg=config["data"],
+            num_icd_features=len(bundle.icd_codes) + int(bundle.include_icd_other_bucket),
+            num_lab_items=len(bundle.lab_names),
+            demo_input_dim=1 + 2 + len(CANONICAL_RACE_CATEGORIES),
+            num_horizons=num_horizons,
+        )
+        if str(config["model"]["type"]).lower() == "ode_gat":
+            model.set_adj_matrix(_training_adjacency(
+                datasets["train"], float(config["model"].get("adj_threshold", 0.3)), logger))
+        log_param_counts(logger, model)
+
+        trainer = HACEDTrainer(
+            model=model,
+            train_ds=datasets["train"],
+            val_ds=datasets["val"],
+            config=config,
+            logger=logger,
+            fold_id=fold.fold_id,
+            output_dir=output_dir,
+            tokenizer=tokenizer,
+            horizon_keys=horizon_keys,
+            model_name=baseline,
+        )
+        trainer.train()
+        test_loader = trainer._get_loader(datasets["test"], shuffle=False)
+        test_metrics, _ = trainer.evaluate(test_loader)
+        save_multihorizon_metrics(test_metrics, os.path.join(output_dir, "results"),
+                                  prefix="test", fold_id=fold.fold_id)
+        trainer.save_predictions(test_loader, meta_df)
+        all_test_metrics.append(test_metrics)
+
+    if save_multihorizon_summary(all_test_metrics, output_dir):
+        logger.info(f"Summary written under {output_dir}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--config", default="configs/baselines_internal.yaml")
+    p.add_argument("--baseline", default=None)
+    p.add_argument("--list", action="store_true", help="print the baselines defined in the config")
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--start-fold", type=int, default=1)
+    p.add_argument("--end-fold", type=int, default=None)
+    p.add_argument("--max-samples", type=int, default=None)
+    p.add_argument("--epochs", type=int, default=None)
+    p.add_argument("--batch-size", type=int, default=None)
+    a = p.parse_args()
+    if a.list:
+        with open(a.config) as f:
+            blocks = yaml.safe_load(f).get("baselines") or {}
+        for name, blk in blocks.items():
+            print(f"  {name:<12} run_name={blk.get('run_name', 'BL_' + name):<14} "
+                  f"type={blk.get('model', {}).get('type')}  "
+                  f"notes={'yes' if name in MULTIMODAL_BASELINES else 'no'}")
+        raise SystemExit(0)
+    if not a.baseline:
+        raise SystemExit("--baseline is required (or use --list)")
+    main(a.config, a.baseline, a.seed, a.start_fold, a.end_fold, a.max_samples, a.epochs, a.batch_size)
