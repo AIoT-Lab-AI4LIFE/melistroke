@@ -17,6 +17,10 @@ adjacency is estimated from training data only.
 
 from __future__ import annotations
 
+import json
+from functools import lru_cache
+from pathlib import Path
+
 import numpy as np
 import torch.nn as nn
 
@@ -56,6 +60,130 @@ PRETRAIN_BASELINES = ("ethos",)
 # ablation showed the note channel carries almost all of the signal, so any
 # results table must say which rows had access to it.
 MULTIMODAL_BASELINES = ("tft_bce", "carer")
+
+
+# --------------------------------------------------------------------------- #
+# KEDGN variable semantics for the eICU cohorts
+# --------------------------------------------------------------------------- #
+#
+# KEDGN turns a *text description* of each variable into the embedding that
+# generates its recurrent parameters and its edges in the semantic graph, so a
+# meaningless description makes that variable a near-random node.
+#
+# The descriptions shipped with the model on `main` were written for MIMIC-IV:
+# LAB_DESCRIPTIONS covers exactly MIMIC's 15-lab panel, and ICD names are read
+# from a "name" field that the MIMIC records carry. Neither holds for eICU --
+# 9 of its 15 labs and 41% of its top-256 codes fell through to the generic
+# "variable X observed in the patient's longitudinal EHR history", which handicaps
+# KEDGN specifically and would make its row unfair.
+#
+# These tables repair that. They are applied to the fitted adapter's specs rather
+# than by editing kedgn.py, so the ported model file stays a verbatim copy and
+# MIMIC cohorts keep exactly the descriptions they had.
+
+# The eICU panel labs that MIMIC's LAB_DESCRIPTIONS does not cover.
+EICU_LAB_DESCRIPTIONS = {
+    "sodium": "Serum sodium, the principal extracellular cation and a marker of "
+              "water balance and osmolality.",
+    "potassium": "Serum potassium, a marker of renal excretion and acid-base state "
+                 "whose derangement is arrhythmogenic.",
+    "chloride": "Serum chloride, an anion tracking acid-base and fluid balance.",
+    "bicarbonate": "Serum bicarbonate, the metabolic component of acid-base status; "
+                   "a low value indicates metabolic acidosis.",
+    "anion_gap": "Anion gap, a derived marker of unmeasured anions and of "
+                 "high-anion-gap metabolic acidosis such as lactic acidosis.",
+    "albumin": "Serum albumin, a marker of nutritional state, hepatic synthesis and "
+               "chronic illness burden.",
+    "total_bilirubin": "Total bilirubin, a marker of hepatic function and haemolysis; "
+                       "a component of organ-failure scores.",
+    "lactate": "Blood lactate, a marker of tissue hypoperfusion and shock severity.",
+    "ph": "Arterial blood pH, the overall acid-base state of the patient.",
+}
+
+# Namespace prefixes the eICU builder puts on codes. See
+# tools/build_eicu_haced_dataset.py: the ICD channel mixes coded diagnoses with
+# free-text concepts, and all but the numeric codes already read as English.
+_EICU_CODE_NAMESPACES = {
+    "H": "Pre-admission medical history",
+    "A": "ICU admission diagnosis",
+    "D": "Charted diagnosis",
+}
+_EICU_ICD9_PATH = Path(__file__).resolve().parents[2] / "resources" / "eicu_icd9_descriptions.json"
+
+
+@lru_cache(maxsize=1)
+def _eicu_icd9_descriptions() -> dict:
+    """Code -> clinical text, derived from eICU's own icd9code/diagnosisstring pairs."""
+    try:
+        return json.loads(_EICU_ICD9_PATH.read_text())
+    except OSError:
+        return {}
+
+
+def _eicu_variable_description(name: str, kind: str):
+    """Readable description for one eICU variable, or None to keep the existing one."""
+    if kind == "lab":
+        return EICU_LAB_DESCRIPTIONS.get(name.removeprefix("lab::"))
+    if kind != "icd":
+        return None
+    code = name.removeprefix("icd::")
+    namespace, _, rest = code.partition(":")
+    if namespace in _EICU_CODE_NAMESPACES and rest:
+        return f"{_EICU_CODE_NAMESPACES[namespace]}: {rest.replace('|', ', ')}."
+    if namespace in {"9", "10"}:
+        text = _eicu_icd9_descriptions().get(code)
+        if text:
+            return f"ICD-{namespace} {rest} ({text})."
+    return None
+
+
+def _is_degenerate_description(spec) -> bool:
+    """True when the adapter could not find real text for this variable.
+
+    Two shapes count as degenerate, and they arrive by different paths in
+    ``KEDGNFeatureAdapter._build_descriptions``:
+
+      * labs with no entry in LAB_DESCRIPTIONS fall through to
+        ``_fallback_description``, which says "observed in the patient's ...";
+      * ICD codes with no hit in the records' "name" fields get
+        ``title = icd_lookup.get(short, short)``, so the description degenerates
+        to "ICD diagnosis <code>: <code>." -- the code printed twice.
+
+    The second shape carries no fallback marker at all, which is why checking
+    only for the fallback sentence repaired 9 of 272 variables instead of 264.
+    """
+    text = (spec.description or "").strip()
+    if not text:
+        return True
+    if "observed in the patient" in text:
+        return True
+    if spec.kind == "icd":
+        code = spec.name.removeprefix("icd::")
+        return text == f"ICD diagnosis {code}: {code}."
+    return False
+
+
+def apply_eicu_variable_descriptions(adapter, logger=None) -> int:
+    """Replace generic fallback descriptions on a fitted KEDGN adapter.
+
+    Only specs still carrying the generic fallback are touched, so a MIMIC cohort
+    -- where LAB_DESCRIPTIONS and the records' "name" fields already did the work
+    -- is left exactly as it was.
+    """
+    repaired = 0
+    for spec in adapter.specs:
+        if not _is_degenerate_description(spec):
+            continue
+        better = _eicu_variable_description(spec.name, spec.kind)
+        if better:
+            spec.description = better
+            repaired += 1
+    if logger is not None and repaired:
+        logger.info(
+            f"KEDGN semantics: replaced {repaired}/{len(adapter.specs)} generic variable "
+            "descriptions with eICU clinical text"
+        )
+    return repaired
 
 
 def build_baseline_model(
@@ -286,6 +414,7 @@ def fit_view_encoder(
             normalize_continuous=bool(model_cfg.get("normalize_continuous", True)),
             time_scale=float(model_cfg.get("time_scale", 365.0)),
         ).fit(train_dense, train_lengths)
+        apply_eicu_variable_descriptions(adapter, logger=logger)
         # `semantic` is the key the MIMIC configs on `main` use; accept the
         # plural spelling too so a typo does not silently fall back to defaults
         # and regenerate embeddings into the wrong cache directory.
