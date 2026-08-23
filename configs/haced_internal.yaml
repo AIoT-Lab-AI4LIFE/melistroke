@@ -1,22 +1,27 @@
 # HACED on the internal-hospital recurrent-stroke benchmark.
 #
-# External validation of the MIMIC-IV configuration. Everything that defines the
-# method is copied from configs/haced_stroke.yaml unchanged: max_visits, the
-# 257-way ICD channel, the 15-slot lab channel, the 8-dim demographic vector,
-# five horizons, and every loss weight. Only the data path, the note encoder
-# (Vietnamese) and the CV strategy differ, and each difference is annotated.
+# ONE file for this dataset and task. The top-level sections are the reference
+# configuration -- the same hyperparameters as configs/haced_stroke.yaml -- and
+# every variant under `experiments:` states only what it changes.
+#
+#   python run_haced.py --config configs/haced_internal.yaml                     # base
+#   python run_haced.py --config configs/haced_internal.yaml --experiment nonotes
+#   python run_haced.py --config configs/haced_internal.yaml --seed 43           # replicate
+#
+# Results land in results/haced/internal/<run_name>, and a non-default --seed
+# appends _seed<N> so replicates never overwrite each other.
 #
 # Build the data first:
 #   python tools/build_internal_dataset.py --output-dir data/internal_recurrent_v1 --word-segment
 
 project_name: HACED_Internal
-run_name: HACED
+default_experiment: base
 
 data:
   format: carer_jsonl_benchmark
   patients_jsonl: data/internal_recurrent_v1/patients_multihorizon.jsonl
   # All five keys are kept so num_horizons stays 5 and the horizon embedding
-  # table lines up row-for-row with the MIMIC checkpoint. The builder masks
+  # table lines up row-for-row with the MIMIC-IV checkpoint. The builder masks
   # stroke_180d / stroke_365d on every sample: the seven-month extraction window
   # observes only 12.5% and 7.1% of them. Masked horizons contribute nothing to
   # the BCE, the monotonic penalty, or the macro metrics.
@@ -25,16 +30,9 @@ data:
   max_visits: 50            # unchanged: altering it resizes the positional table
   visit_truncation: tail
   note_sources: [summary, exam]     # local analogue of [discharge, radiology]
-  note_char_per_visit: 700          # ~233 token sau tách từ, dưới trần 256 của encoder
+  note_char_per_visit: 700          # ~233 tokens after word segmentation, under the 256 cap
   max_icd_codes: 256
   include_icd_other_bucket: true
-  # Same fifteen concepts as haced_stroke.yaml, parsed out of subclinicalResult.
-  # For the vitals ablation swap the seven sparsest for the vital channels the
-  # builder also emits, keeping the list exactly fifteen long:
-  #   [glucose, creatinine, blood_urea_nitrogen, hemoglobin, platelet_count,
-  #    white_blood_cells, total_cholesterol, ldl_c,
-  #    vital_sbp, vital_dbp, vital_pulse, vital_temperature,
-  #    vital_resp_rate, vital_spo2, vital_bmi]
   lab_names: [glucose, hba1c, creatinine, blood_urea_nitrogen, total_cholesterol, ldl_c, hdl_c, triglycerides, pt, inr, aptt, hemoglobin, platelet_count, white_blood_cells, c_reactive_protein]
 
 task:
@@ -66,9 +64,9 @@ model:
   icd_embed_dim: 64
   hidden_dim: 256
   dropout: 0.3
-  # Vietnamese biomedical encoder. Loaded through AutoModel/AutoTokenizer exactly
-  # like Clinical-Longformer, frozen the same way. Word-segmented variant, so the
-  # dataset must be built with --word-segment.
+  # Vietnamese biomedical encoder, loaded through AutoModel/AutoTokenizer exactly
+  # like Clinical-Longformer and frozen the same way. Word-segmented variant, so
+  # the dataset must be built with --word-segment.
   clinical_longformer: demdecuong/vihealthbert-base-word
   freeze_reason_layers: 9
   use_notes: true
@@ -94,7 +92,7 @@ training:
   device: cuda
   num_workers: 4
   max_reason_tokens: 8
-  max_note_tokens: 256      # PhoBERT-family cap (258 positions); was 384
+  max_note_tokens: 256      # PhoBERT-family cap (258 positions)
   pos_weight: auto
   selection_metric: macro_AUPRC
   pair_ranking_weight: 0.05
@@ -105,3 +103,84 @@ training:
 loss:
   objective: bce
   monotonic_weight: 0.01    # labels stay nested, so the penalty remains valid
+
+experiments:
+
+  # Reference run. Hyperparameters identical to the paper's stroke config.
+  base:
+    run_name: HACED
+
+  # Training-only intervention, tested and found NOT distinguishable from base
+  # by paired bootstrap at any horizon, even though both changes took effect
+  # (train_aux rose 5x, best epoch moved from 2 to 14). Kept as a documented
+  # negative result. batch_size 16 is what makes L_rank fire at all: with
+  # batch 4 and prevalence 1.0/3.8/11.7% the chance of a positive and a hard
+  # negative sharing a batch is only 4/14/39%.
+  tuned:
+    run_name: HACED_tuned
+    training:
+      learning_rate: 0.00003
+      batch_size: 16
+      early_stopping_patience: 10
+
+  # tuned plus stronger regularisation. Significantly WORSE than base at 7d and
+  # 90d, so the model is not overfitting in a way regularisation fixes.
+  reg:
+    run_name: HACED_reg
+    model:
+      dropout: 0.4
+    training:
+      learning_rate: 0.00003
+      batch_size: 16
+      early_stopping_patience: 10
+      weight_decay: 0.0001
+
+  # Structured-channel ablation: swap the seven sparsest labs for the seven
+  # vital channels the builder also writes into `labs`. Still exactly fifteen
+  # slots, so the tensor shape and the architecture are untouched.
+  vitals:
+    run_name: HACED_vitals
+    data:
+      lab_names: [glucose, creatinine, blood_urea_nitrogen, hemoglobin, platelet_count, white_blood_cells, total_cholesterol, ldl_c, vital_sbp, vital_dbp, vital_pulse, vital_temperature, vital_resp_rate, vital_spo2, vital_bmi]
+
+  # Note ablation, and the cleanest comparison against structured-only
+  # baselines: no Vietnamese-encoder confound. Removing notes drops AUROC from
+  # 0.646 to 0.552 at 90 days, close to chance.
+  nonotes:
+    run_name: HACED_nonotes
+    model:
+      use_notes: false
+
+  # Two changes together, both aimed at the same failure mode found in the error
+  # analysis of the base run.
+  #
+  #   note_char_per_visit 700 -> 1600
+  #     The loader splits this budget across the two note sources, so 700 meant
+  #     only 350 characters per source. Measured on 1500 history visits, that
+  #     leaves the encoder at a mean of 125 tokens with nothing reaching the
+  #     256-token cap: roughly half the available context was unused. At 1600 the
+  #     mean rises to 140 and p90 reaches 256, and no visit loses its [exam]
+  #     block entirely (2400 does, for 7% of visits). Because most notes are
+  #     short, the extra budget is spent almost entirely on the long-note tail --
+  #     which is exactly the group the model misses: at FPR 10% the positives it
+  #     fails to flag carry roughly twice the note length of the ones it catches,
+  #     and the score correlates NEGATIVELY with note length (rho -0.11 to -0.17).
+  #
+  #   selection_metric macro_AUPRC -> macro_AUC
+  #     Checkpoint selection ran on validation macro-AUPRC computed over about
+  #     six positive cases at 7 days, which is close to selecting on noise.
+  #     macro_AUC uses all ~490 validation samples and is far more stable.
+  #
+  # Two variables move at once, so a win here does not attribute itself. Each is
+  # one flag away from an isolating run if that becomes worth the compute.
+  longnote_auc:
+    run_name: HACED_longnote_auc
+    data:
+      note_char_per_visit: 1600
+    training:
+      selection_metric: macro_AUC
+  
+  longnote:
+    run_name: HACED_longnote
+    data:
+      note_char_per_visit: 1600

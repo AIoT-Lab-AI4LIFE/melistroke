@@ -28,6 +28,22 @@ from src.haced.multihorizon import (
 from src.haced.utils import set_seed, setup_logger
 
 
+def deep_merge(base: dict, override: dict) -> dict:
+    """Recursive dict merge used to layer an `experiments:` variant over the base.
+
+    A variant then only states what it changes instead of restating the whole
+    model/training block. Configs without an `experiments:` section never reach
+    this function, so MIMIC-IV and eICU runs are unaffected.
+    """
+    out = dict(base or {})
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
 def align_meta(meta_df, labels, masks, horizon_keys):
     meta = meta_df.copy()
     meta.sort_values("idx", inplace=True)
@@ -64,6 +80,7 @@ def main(
     cv_strategy: str | None = None,
     resume: bool = False,
     resume_path: str | None = None,
+    seed: int | None = None,
 ):
     with open(config_path, "r") as f:
         config = yaml.safe_load(f)
@@ -73,17 +90,37 @@ def main(
     if cv_strategy is not None:
         config.setdefault("cv", {})["strategy"] = str(cv_strategy)
 
-    exp_name = experiment or config.get("run_name", "HACED")
     if "experiments" in config:
-        if exp_name not in config["experiments"]:
-            raise ValueError(f"Experiment '{exp_name}' not found in config.")
-        exp_cfg = config["experiments"][exp_name]
-        config["model"] = dict(exp_cfg["model"])
-        config["training"] = dict(exp_cfg["training"])
-        config["loss"] = dict(exp_cfg.get("loss", {}))
-        config["rationale"] = {**config.get("rationale", {}), **exp_cfg.get("rationale", {})}
-    elif "model" not in config or "training" not in config:
-        raise ValueError("A HACED config must define top-level model and training sections.")
+        blocks = config["experiments"] or {}
+        exp_key = experiment or config.get("default_experiment")
+        if exp_key is None:
+            raise ValueError(
+                f"This config defines experiments; pass --experiment. Available: {sorted(blocks)}"
+            )
+        if exp_key not in blocks:
+            raise ValueError(f"Experiment '{exp_key}' not found. Available: {sorted(blocks)}")
+        exp_cfg = blocks[exp_key] or {}
+        # Layer the variant over the shared base. A variant states only its own
+        # deltas, so one dataset and one task need exactly one config file.
+        for section in ("data", "cv", "model", "training", "loss", "rationale"):
+            if section in exp_cfg:
+                config[section] = deep_merge(config.get(section, {}), exp_cfg[section])
+        exp_name = str(exp_cfg.get("run_name", exp_key))
+    else:
+        exp_name = experiment or config.get("run_name", "HACED")
+        if "model" not in config or "training" not in config:
+            raise ValueError("A HACED config must define top-level model and training sections.")
+
+    if seed is not None:
+        base_seed = int(config["cv"].get("random_state", 42))
+        config["cv"]["random_state"] = int(seed)
+        if int(seed) != base_seed:
+            exp_name = f"{exp_name}_seed{int(seed)}"
+
+    # --max-samples means a smoke test. Divert it to its own directory so a quick
+    # check can never overwrite a completed run's checkpoints or predictions.
+    if config.get("data", {}).get("max_samples"):
+        exp_name = f"{exp_name}_smoke"
     if epochs is not None:
         config["training"]["epochs"] = int(epochs)
     if batch_size is not None:
@@ -251,6 +288,13 @@ if __name__ == "__main__":
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--cv-strategy", type=str, default=None)
     parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Override cv.random_state. A non-default seed appends _seed<N> to the run name "
+             "so replicates land in their own results directory.",
+    )
+    parser.add_argument(
         "--resume",
         action="store_true",
         help="Resume from models/haced_fold_<fold>_last.pth if present, otherwise best.pth.",
@@ -273,4 +317,5 @@ if __name__ == "__main__":
         cv_strategy=args.cv_strategy,
         resume=args.resume,
         resume_path=args.resume_path,
+        seed=args.seed,
     )

@@ -40,8 +40,8 @@ task:
   num_horizons: 5
 
 paths:
-  # Same tree as the HACED runs so tools/analyze_internal_results.py can pool
-  # baseline and HACED predictions without any path juggling.
+  # Same tree as the HACED runs, so baseline and HACED results sit side by side
+  # under results/haced/internal/<run_name> and are read the same way.
   root_output_dir: results/haced/internal
   output: data/internal_recurrent_v1
 
