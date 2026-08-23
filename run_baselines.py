@@ -21,7 +21,14 @@ import torch
 import yaml
 from transformers import AutoTokenizer
 
-from src.baselines import BASELINE_TYPES, MULTIMODAL_BASELINES, build_baseline_model
+from src.baselines import (
+    BASELINE_TYPES,
+    FITTED_VIEW_BASELINES,
+    MULTIMODAL_BASELINES,
+    PRETRAIN_BASELINES,
+    build_baseline_model,
+    fit_view_encoder,
+)
 from src.baselines.graph_builder import build_adjacency_matrix_from_sequences
 from src.baselines.wrappers import dense_visit_features
 from src.haced.benchmark import (
@@ -79,6 +86,29 @@ def _training_adjacency(train_ds: HACEDDataset, threshold: float, logger) -> tor
     return adj
 
 
+def _training_dense(train_ds: HACEDDataset):
+    """Materialise the training fold as one (N, T, F) matrix plus visit counts.
+
+    GT-BEHRT's quantile bins and KEDGN's normalisation statistics are fitted from
+    this. Both are train-fold-only quantities, so the matrix is built from the
+    training dataset alone -- never from the bundle.
+    """
+    seqs, lengths, statics, times = [], [], [], []
+    for i in range(len(train_ds)):
+        sample = train_ds[i]
+        seqs.append(
+            dense_visit_features(
+                {k: v.unsqueeze(0) for k, v in sample.items()
+                 if k in ("icd_seq", "lab_seq", "lab_mask")}
+            )[0].numpy()
+        )
+        lengths.append(int(sample["visit_mask"].sum().item()))
+        statics.append(sample["demo"].numpy())
+        times.append(sample["time_intervals"].squeeze(-1).numpy())
+    return (np.stack(seqs), np.asarray(lengths, dtype=np.int64),
+            np.stack(statics), np.stack(times))
+
+
 def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
          end_fold: int | None, max_samples: int | None, epochs: int | None,
          batch_size: int | None) -> None:
@@ -102,6 +132,11 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
     config["task"]["num_horizons"] = num_horizons
     config["model"]["num_classes"] = num_horizons
     config["model"]["num_horizons"] = num_horizons
+
+    # --max-samples means a smoke test. Divert it to its own directory so a quick
+    # check can never be mistaken for, or overwrite, a real run.
+    if config.get("data", {}).get("max_samples"):
+        run_name = f"{run_name}_smoke"
 
     set_seed(int(config["cv"]["random_state"]))
     output_dir = os.path.join(config["paths"]["root_output_dir"], run_name)
@@ -174,8 +209,30 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
                 labels=y[idx], label_masks=y_masks[idx], meta_idx=idx, **common_ds,
             )
 
+        # Fitted input views (GT-BEHRT, KEDGN) must be built before the model:
+        # the encoder decides the token-vocabulary / variable-count that the
+        # constructor needs, and it may only see training data.
+        view_encoder = None
+        model_cfg = config["model"]
+        if str(model_cfg["type"]).lower() in FITTED_VIEW_BASELINES:
+            dense, dense_lengths, dense_static, dense_times = _training_dense(datasets["train"])
+            view_encoder, extra_cfg = fit_view_encoder(
+                baseline=str(model_cfg["type"]).lower(),
+                model_cfg=model_cfg,
+                data_cfg=config["data"],
+                train_dense=dense,
+                train_lengths=dense_lengths,
+                icd_codes=bundle.icd_codes,
+                include_icd_other_bucket=bundle.include_icd_other_bucket,
+                lab_names=bundle.lab_names,
+                train_static=dense_static,
+                train_times=dense_times,
+                logger=logger,
+            )
+            model_cfg = {**model_cfg, **extra_cfg}
+
         model = build_baseline_model(
-            model_cfg=config["model"],
+            model_cfg=model_cfg,
             data_cfg=config["data"],
             num_icd_features=len(bundle.icd_codes) + int(bundle.include_icd_other_bucket),
             num_lab_items=len(bundle.lab_names),
@@ -185,6 +242,8 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
         if str(config["model"]["type"]).lower() == "ode_gat":
             model.set_adj_matrix(_training_adjacency(
                 datasets["train"], float(config["model"].get("adj_threshold", 0.3)), logger))
+        if view_encoder is not None:
+            model.set_view_encoder(view_encoder)
         log_param_counts(logger, model)
 
         trainer = HACEDTrainer(
@@ -199,6 +258,25 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
             horizon_keys=horizon_keys,
             model_name=baseline,
         )
+        # ETHOS stage 1: prefix-LM pre-training over the training fold, before
+        # any supervised step. Reproduces MultiHorizonEthosTrainer on `main`;
+        # dropping it would leave a model that is no longer the paper's ETHOS.
+        if str(config["model"]["type"]).lower() in PRETRAIN_BASELINES:
+            tcfg = config["training"]
+            pretrain_epochs = int(tcfg.get("pretrain_epochs", 0))
+            if pretrain_epochs > 0:
+                logger.info(f"Fold {fold.fold_id} | ETHOS prefix-LM pretrain epochs={pretrain_epochs}")
+                model.pretrain(
+                    loader=trainer._get_loader(datasets["train"], shuffle=True),
+                    epochs=pretrain_epochs,
+                    lr=float(tcfg.get("pretrain_learning_rate", tcfg["learning_rate"])),
+                    weight_decay=float(tcfg.get("pretrain_weight_decay", tcfg.get("weight_decay", 1e-5))),
+                    grad_clip=float(tcfg.get("grad_clip", 1.0)),
+                    device=trainer.device,
+                    patience=int(tcfg.get("pretrain_patience", 0)),
+                    logger=logger,
+                )
+
         trainer.train()
         test_loader = trainer._get_loader(datasets["test"], shuffle=False)
         test_metrics, _ = trainer.evaluate(test_loader)

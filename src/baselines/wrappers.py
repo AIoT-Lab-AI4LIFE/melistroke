@@ -19,6 +19,7 @@ the last valid visit.
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -140,4 +141,241 @@ class BatchDictBaseline(nn.Module):
             "probabilities": out.get("probabilities", torch.sigmoid(logits)),
             "aux_loss_terms": {},
             "aux_loss_weights": {},
+        }
+
+
+def structured_feature_names(icd_codes: list[str], include_other: bool, lab_names: list[str]) -> list[str]:
+    """Name every column of ``dense_visit_features`` the way `main` names them.
+
+    GT-BEHRT and KEDGN both discover their inputs by prefix (``icd::``, ``lab::``,
+    ``lab_mask::``, ``omr::``), so the dense matrix has to be labelled with the
+    same convention the sequence benchmark on `main` uses. Order must match
+    ``dense_visit_features`` exactly: diagnoses, lab values, lab masks.
+
+    The eICU cohorts have no OMR channel, so no ``omr::`` name is emitted and the
+    two models are configured with their OMR groups disabled.
+    """
+    names = [f"icd::{code}" for code in icd_codes]
+    if include_other:
+        names.append("icd::OTHER")
+    names.extend(f"lab::{name}" for name in lab_names)
+    names.extend(f"lab_mask::{name}" for name in lab_names)
+    return names
+
+
+# Column names of ``_build_demo_vector``: normalized age, two sex indicators,
+# then the canonical race one-hot. GT-BEHRT reads "age_norm" out of this to build
+# its age embedding id.
+STATIC_FEATURE_NAMES = [
+    "age_norm", "sex_m", "sex_f",
+    "race_white", "race_black", "race_asian", "race_hispanic", "race_other",
+]
+
+
+class _NumpyViewBaseline(nn.Module):
+    """Base for baselines whose input view is rebuilt from the dense matrix.
+
+    GT-BEHRT needs a visit graph and KEDGN needs a variable-level series; neither
+    can read ``(B, T, F)`` directly. Both ship a fitted encoder on `main` that
+    turns one dense sequence into their own view, so the wrapper calls that same
+    encoder per sample instead of reimplementing the transformation.
+
+    The encoder carries state fitted on the training fold (a token vocabulary and
+    bin edges for GT-BEHRT, normalisation statistics for KEDGN). It is attached
+    by ``run_baselines.py`` after the training dataset exists, mirroring how the
+    ODE-GAT adjacency is estimated -- fitting it anywhere else would leak the
+    test distribution.
+    """
+
+    def __init__(self, core: nn.Module):
+        super().__init__()
+        self.core = core
+        self.encoder = None
+
+    def set_view_encoder(self, encoder) -> None:
+        self.encoder = encoder
+
+    def _require_encoder(self):
+        if self.encoder is None:
+            raise RuntimeError(
+                f"{type(self).__name__} has no view encoder. run_baselines.py must call "
+                "set_view_encoder() with the encoder fitted on the training fold."
+            )
+        return self.encoder
+
+    @staticmethod
+    def _numpy_view(batch: dict):
+        x = dense_visit_features(batch).detach().cpu().numpy()
+        lengths = _visit_lengths(batch)
+        times = batch["time_intervals"].squeeze(-1).detach().cpu().numpy()
+        demo = batch["demo"].detach().cpu().numpy()
+        return x, lengths, times, demo
+
+    @staticmethod
+    def _stack(rows: list[dict], keys, device) -> dict:
+        import numpy as _np
+
+        out = {}
+        for key in keys:
+            arr = _np.stack([row[key] for row in rows])
+            tensor = torch.from_numpy(arr)
+            if tensor.dtype == torch.bool:
+                out[key] = tensor.to(device)
+            elif tensor.dtype.is_floating_point:
+                out[key] = tensor.float().to(device)
+            else:
+                out[key] = tensor.long().to(device)
+        return out
+
+
+class GraphViewBaseline(_NumpyViewBaseline):
+    """GT-BEHRT: one medical-code graph per visit, then a temporal Transformer."""
+
+    KEYS = ("node_ids", "node_type_ids", "node_mask", "visit_mask",
+            "age_ids", "time_ids", "type_ids", "pos_ids")
+
+    def forward(self, batch: dict, return_explanations: bool = False) -> dict:
+        del return_explanations
+        tokenizer = self._require_encoder()
+        x, lengths, times, demo = self._numpy_view(batch)
+        rows = [
+            tokenizer.encode_sequence(
+                x[i], int(lengths[i].item()), static=demo[i], times_days=times[i]
+            )
+            for i in range(x.shape[0])
+        ]
+        view = self._stack(rows, self.KEYS, batch["visit_mask"].device)
+        view["node_mask"] = view["node_mask"].bool()
+        view["visit_mask"] = view["visit_mask"].bool()
+        out = self.core(**view)
+        logits = out["logits"]
+        return {
+            "logits": logits,
+            "probabilities": torch.sigmoid(logits),
+            "aux_loss_terms": {},
+            "aux_loss_weights": {},
+        }
+
+
+class VariableViewBaseline(_NumpyViewBaseline):
+    """KEDGN: per-variable irregular series with explicit observation masks."""
+
+    KEYS = ("values", "observed_mask", "times", "avg_interval")
+
+    def __init__(self, core: nn.Module, use_static: bool = True):
+        super().__init__(core)
+        self.use_static = bool(use_static)
+
+    def forward(self, batch: dict, return_explanations: bool = False) -> dict:
+        del return_explanations
+        adapter = self._require_encoder()
+        x, lengths, times, _ = self._numpy_view(batch)
+        rows = [
+            adapter.transform_sequence(x[i], int(lengths[i].item()), times_days=times[i])
+            for i in range(x.shape[0])
+        ]
+        view = self._stack(rows, self.KEYS, batch["visit_mask"].device)
+        logits = self.core(
+            values=view["values"],
+            observed_mask=view["observed_mask"],
+            lengths=lengths.to(batch["visit_mask"].device),
+            avg_interval=view["avg_interval"],
+            times=view["times"],
+            static=batch["demo"] if self.use_static else None,
+        )
+        return {
+            "logits": logits,
+            "probabilities": torch.sigmoid(logits),
+            "aux_loss_terms": {},
+            "aux_loss_weights": {},
+        }
+
+
+class TokenStreamBaseline(_NumpyViewBaseline):
+    """ETHOS: the visit sequence serialised into an event-token stream.
+
+    The tokenizer signature takes a label, but the multi-horizon runner on `main`
+    passes a vector of zeros there and carries the real labels separately
+    (``run_sequence_multihorizon.py:322-327``). The outcome token is a constant
+    placeholder, so no label ever enters the token stream and the LM objective is
+    pure next-event prediction. This wrapper does the same.
+
+    Stage-2's combined objective is expressed through ``aux_loss_terms``: the
+    wrapper hands the LM loss to ``HACEDTrainer._compute_loss`` with weight
+    ``stage2_lm_weight``, reproducing
+    ``stage2_cls_weight * cls + stage2_lm_weight * lm`` from
+    ``MultiHorizonEthosTrainer`` on `main`.
+    """
+
+    def __init__(self, core: nn.Module, lm_weight: float = 0.1):
+        super().__init__(core)
+        self.lm_weight = float(lm_weight)
+
+    def _tokenize(self, batch: dict):
+        tokenizer = self._require_encoder()
+        x, lengths, times, demo = self._numpy_view(batch)
+        # Placeholder outcome token, exactly as the multi-horizon runner on
+        # `main` does. Passing batch["targets"] here would both crash on the
+        # (B, K) shape and put a label inside the stream.
+        dummy = np.zeros((x.shape[0],), dtype=np.int64)
+        tokenized = tokenizer.transform(
+            X_seq=x,
+            lengths=lengths.cpu().numpy(),
+            y=dummy,
+            X_static=demo,
+            times=times,
+        )
+        device = batch["visit_mask"].device
+        as_long = lambda a: torch.from_numpy(np.asarray(a)).long().to(device)  # noqa: E731
+        return (as_long(tokenized.prefix_ids), as_long(tokenized.prefix_mask),
+                as_long(tokenized.input_ids), as_long(tokenized.attention_mask))
+
+    def pretrain(self, loader, epochs: int, lr: float, weight_decay: float,
+                 grad_clip: float, device, patience: int = 0, logger=None) -> None:
+        """Stage 1: prefix-LM next-token pre-training over the event stream."""
+        if epochs <= 0:
+            return
+        optimizer = torch.optim.AdamW(self.core.parameters(), lr=lr, weight_decay=weight_decay)
+        best, bad = float("inf"), 0
+        self.core.to(device)
+        for epoch in range(int(epochs)):
+            self.core.train()
+            total, seen = 0.0, 0
+            for batch in loader:
+                batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
+                _, _, input_ids, attention_mask = self._tokenize(batch)
+                optimizer.zero_grad()
+                loss, _ = self.core.compute_lm_loss(input_ids, attention_mask)
+                loss.backward()
+                if grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(self.core.parameters(), grad_clip)
+                optimizer.step()
+                total += float(loss.item())
+                seen += 1
+            mean = total / max(seen, 1)
+            if logger is not None:
+                logger.info(f"ETHOS prefix-LM pretrain | epoch {epoch:02d} | lm_loss={mean:.4f}")
+            if mean < best - 1e-4:
+                best, bad = mean, 0
+            else:
+                bad += 1
+                if patience > 0 and bad >= patience:
+                    if logger is not None:
+                        logger.info(f"ETHOS pretrain early stop at epoch {epoch:02d}")
+                    break
+
+    def forward(self, batch: dict, return_explanations: bool = False) -> dict:
+        del return_explanations
+        prefix_ids, prefix_mask, input_ids, attention_mask = self._tokenize(batch)
+        logits = self.core.classify_multihorizon_from_prefix(prefix_ids, prefix_mask)
+        terms, weights = {}, {}
+        if self.training and self.lm_weight > 0:
+            lm_loss, _ = self.core.compute_lm_loss(input_ids, attention_mask)
+            terms["ethos_lm"] = lm_loss
+            weights["ethos_lm"] = self.lm_weight
+        return {
+            "logits": logits,
+            "probabilities": torch.sigmoid(logits),
+            "aux_loss_terms": terms,
+            "aux_loss_weights": weights,
         }

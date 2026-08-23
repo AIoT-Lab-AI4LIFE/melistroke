@@ -1,0 +1,284 @@
+# Table 1 baselines from the paper, on the eICU-CRD mortality cohort.
+#
+#   python run_baselines.py --config configs/baselines_eicu_mortality.yaml --list
+#   python run_baselines.py --config configs/baselines_eicu_mortality.yaml --baseline hitanet
+#
+# FAIRNESS CONTRACT. Everything a comparison must hold constant lives in
+# `defaults` and is byte-identical to configs/haced_eicu_mortality.yaml: the same
+# JSONL, the same patient-grouped split, the same horizons, the same masking,
+# the same pos_weight rule, the same selection metric. A row here differs from
+# the HACED row only in architecture.
+#
+# Three things are set to match how these baselines were actually run for the
+# MIMIC-IV table on `main`, not to this branch's internal-cohort defaults:
+#
+#   * time_unit: hours. Without it HACEDDataset quantises every intra-stay gap
+#     to whole days (benchmark.py:655,662), so the baselines would see 0/1 where
+#     HACED sees real hours. That alone would invalidate the table.
+#   * monotonic_weight: 0.01, exactly as in
+#     configs/sequence_stroke_v2_1_existing_methods_config.yaml on `main`,
+#     where every baseline carried it. Setting it to 0 here would both deviate
+#     from the published MIMIC runs and handicap the baselines.
+#   * pair_ranking_weight and gate_prior_weight stay 0. Those two ARE HACED
+#     contributions and no baseline had them.
+#
+# Only tft_bce reads clinical notes, matching the paper. Report structured-only
+# rows and note-reading rows as clearly distinct.
+
+project_name: HACED_eICU_MORTALITY_Baselines
+
+data:
+  format: carer_jsonl_benchmark
+  patients_jsonl: data/eicu_mortality_v1/patients_multihorizon.jsonl
+  label_keys: [mortality_6h, mortality_12h, mortality_24h, mortality_48h, mortality_72h]
+  drop_all_zero_mask: true
+  time_unit: hours
+  max_visits: 50
+  visit_truncation: tail
+  note_char_per_visit: 1000
+  max_icd_codes: 256
+  include_icd_other_bucket: true
+  lab_names: [creatinine, blood_urea_nitrogen, sodium, potassium, chloride, bicarbonate, anion_gap, glucose, white_blood_cells, hemoglobin, platelet_count, albumin, total_bilirubin, lactate, ph]
+
+task:
+  name: mortality
+  type: multi_horizon
+  horizons_days: [6, 12, 24, 48, 72]   # HOURS, read under data.time_unit: hours
+  num_horizons: 5
+
+paths:
+  # Same tree as the HACED runs so baseline and HACED rows sit side by side.
+  root_output_dir: results/haced/eicu_mortality
+  output: data/eicu_mortality_v1
+
+cv:
+  strategy: fixed_split
+  split_path: data/eicu_mortality_v1/split.json
+  n_folds: 1
+  random_state: 42
+  val_ratio: 0.125
+
+rationale:
+  enabled: false
+
+defaults:
+  model:
+    dropout: 0.3
+    hidden_dim: 256
+    use_notes: false
+    note_mode: visit
+    clinical_longformer: yikuan8/Clinical-Longformer
+  training:
+    epochs: 50
+    batch_size: 4
+    learning_rate: 0.0001
+    weight_decay: 0.00001
+    early_stopping_patience: 5
+    gamma: 0.0
+    grad_clip: 1.0
+    device: cuda
+    num_workers: 4
+    max_reason_tokens: 8
+    max_note_tokens: 256
+    pos_weight: auto
+    selection_metric: macro_AUPRC
+    # HACED-only auxiliary losses. No baseline in the paper had either.
+    pair_ranking_weight: 0.0
+    gate_prior_weight: 0.0
+  loss:
+    objective: bce
+    monotonic_weight: 0.01
+
+baselines:
+
+  # ---- structured-only (no clinical notes) --------------------------------
+  lstm:
+    run_name: BL_lstm
+    model: {type: lstm, num_layers: 1, bidirectional: false}
+    training: {batch_size: 128}
+
+  hitanet:
+    run_name: BL_hitanet
+    model:
+      type: hitanet
+      time_hidden_dim: 64
+      key_hidden_dim: 64
+      time_attn_dim: 64
+      num_heads: 4
+      num_layers: 1
+      ff_dim: 1024
+      # Reverse-time channel is in hours here, so the scale that normalises it
+      # is the cohort's horizon span, not 365 days.
+      time_scale: 72.0
+      use_static: true
+    training: {batch_size: 64}
+
+  ode_gat:
+    run_name: BL_ode_gat
+    model:
+      type: ode_gat
+      ode_hidden: 128
+      gat_hidden: 64
+      gat_heads: 4
+      mlp_hidden: [128]
+      # rk4 rather than adaptive dopri5: fixed-step keeps the 50-window padded
+      # sequence tractable and runtime predictable.
+      solver: rk4
+      max_delta_t: 72.0
+      adj_threshold: 0.3
+      ode_lambda_1: 0.0
+      ode_lambda_2: 0.0
+    training:
+      # The GAT attends over all 287 structured features per window, so it
+      # materialises a (B, 50, 287, 287) tensor.
+      batch_size: 2
+
+  gt_behrt:
+    run_name: BL_gt_behrt
+    model:
+      type: gt_behrt
+      # Tokeniser: ICD slots become code nodes, labs become quantile-bin nodes.
+      # Bin edges are fitted on the training fold only. eICU has no OMR channel.
+      max_nodes_per_visit: 32
+      num_value_bins: 10
+      min_values_for_bins: 8
+      include_icd: true
+      include_lab_bins: true
+      include_omr_bins: false
+      graph_embed_dim: 108
+      graph_layers: 3
+      graph_heads: 2
+      graph_dropout: 0.2
+      # hidden_size must stay 5 * graph_embed_dim: the paper concatenates the
+      # visit-graph, type, position, age and time embeddings.
+      hidden_size: 540
+      temporal_layers: 6
+      temporal_heads: 12
+      intermediate_size: 512
+      age_vocab_size: 103
+      # time_ids are clipped to 366 upstream; keep the table one larger.
+      time_vocab_size: 367
+      type_vocab_size: 11
+    training:
+      epochs: 50
+      batch_size: 32
+      learning_rate: 3.0e-05
+      weight_decay: 0.01
+
+  kedgn:
+    run_name: BL_kedgn
+    model:
+      type: kedgn
+      kedgn_hidden_dim: 12
+      query_vector_dim: 5
+      node_emb_dim: 16
+      classifier_hidden: 200
+      rarity_alpha: 1.0
+      plm_rep_dim: 768
+      use_static: true
+      include_icd: true
+      include_labs: true
+      include_omr: false
+      normalize_continuous: true
+      time_scale: 72.0
+      # Variable embeddings are generated from variable-name text and cached by
+      # a hash of the variable list, so this cohort builds its own on first run.
+      # No API key and no hand-made file is involved.
+      semantic:
+        source: template
+        encoder: plm
+        model_name: yikuan8/Clinical-Longformer
+        plm_rep_dim: 768
+        cache_dir: data/eicu_mortality_v1/kedgn_semantics
+        local_files_only: true
+        device: cpu
+        batch_size: 16
+        max_length: 128
+    training:
+      epochs: 50
+      batch_size: 8
+      learning_rate: 0.001
+      weight_decay: 1.0e-05
+
+
+  ethos:
+    run_name: BL_ethos
+    model:
+      type: ethos
+      # Tokeniser: continuous features become quantile tokens, so a visit is an
+      # event stream. Quantile edges are fitted on the training fold only.
+      n_quantiles: 10
+      max_seq_len: 512
+      dynamic_top_k: 12
+      static_top_k: 8
+      include_time_tokens: true
+      d_model: 256
+      num_heads: 8
+      num_layers: 4
+      ff_mult: 4
+      ethos_dropout: 0.1
+      stage2_lm_weight: 0.1
+    training:
+      # Two stages, exactly as MultiHorizonEthosTrainer runs them on `main`:
+      # prefix-LM pre-training first, then supervised with cls + 0.1 * lm.
+      pretrain_epochs: 20
+      pretrain_patience: 5
+      pretrain_learning_rate: 0.0008
+      pretrain_weight_decay: 0.01
+      epochs: 50
+      batch_size: 64
+      learning_rate: 0.0003
+
+  # CARER with its note branch on. This is a deliberate departure from
+  # exp02_carer_no_rationale on `main`, which is structured-only on all three
+  # MIMIC-IV tasks: notes are part of CARER's own published architecture
+  # (Appendix A: zE = zS + MLP(zfN)), so running it without them is an ablated
+  # CARER, not CARER. That handicap is specific to this model -- LSTM, HiTANet,
+  # ODE-GAT, GT-BEHRT and KEDGN have no note branch in their own papers, so
+  # structured-only IS their native form. State the departure when the eICU and
+  # MIMIC-IV CARER rows are placed side by side.
+  #
+  # The rationale branch stays off, so no PrimeKG lookup and no OPENAI_API_KEY is
+  # involved. With it off the model sets z_r = z_e, which is why training.gamma
+  # must be 0.
+  #
+  # note_mode must be `patient`: plain CARERModel feeds batch["note_ids"]
+  # straight to the Longformer and pools the result against the patient-level
+  # zS, so it needs one (B, L) sequence -- not the (B, T, L) tensor that
+  # note_mode: visit produces for HACED and TFT-BCE.
+  carer:
+    run_name: BL_carer
+    model:
+      type: carer
+      use_rationale: false
+      use_notes: true
+      note_mode: patient
+      icd_embed_dim: 64
+      freeze_reason_layers: 9
+    training:
+      epochs: 100
+      batch_size: 8
+      learning_rate: 0.0001
+      weight_decay: 1.0e-05
+      gamma: 0.0
+      num_workers: 0
+      # Patient mode packs the whole history into one sequence. Longformer pads
+      # to a multiple of its 512 attention window, so 1024 is the first budget
+      # above 512 that actually buys more context.
+      max_note_tokens: 1024
+
+  # ---- multimodal (reads clinical notes, like HACED) ----------------------
+  tft_bce:
+    run_name: BL_tft_bce
+    model:
+      type: tft_bce
+      use_notes: true
+      icd_embed_dim: 64
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      freeze_reason_layers: 9
+      tft_model_dim: 64
+      tft_hidden_dim: 128
+      tft_heads: 4
+    training: {batch_size: 4}
