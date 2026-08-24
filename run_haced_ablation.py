@@ -34,6 +34,7 @@ from src.haced.benchmark import (
     build_haced_model,
     compute_lab_stats,
     load_haced_bundle,
+    select_records_view,
     load_rationale_map,
     make_collate,
     resolve_rationales_path,
@@ -66,8 +67,9 @@ def align_meta(meta_df: pd.DataFrame, labels: np.ndarray, masks: np.ndarray, hor
     return meta
 
 
-def select_records(records: list[dict], indices: np.ndarray) -> list[dict]:
-    return [records[int(index)] for index in np.asarray(indices, dtype=np.int64)]
+def select_records(records, indices: np.ndarray):
+    # Lazy view when the bundle is lazy; see LazyRecordStore in benchmark.py.
+    return select_records_view(records, indices)
 
 
 def merge_experiment_config(config: dict, experiment: str) -> dict:

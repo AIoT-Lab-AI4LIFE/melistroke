@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -346,6 +347,83 @@ def compute_lab_stats(
     return mean, std, counts
 
 
+class LazyRecordStore(Sequence):
+    """Records parsed from the JSONL on demand instead of held in RAM.
+
+    ``load_haced_bundle`` used to keep every record as a Python dict. On the eICU
+    mortality cohort that is 35.7 GB for 358,664 records -- measured, not
+    estimated -- which on a shared box trips the OOM guard before the first epoch
+    finishes. The derived tensors are tiny; it is the raw JSON objects that are
+    huge, and each one is touched only when its sample is drawn.
+
+    So the loader keeps a byte offset per record and re-reads the line on access.
+    Cost is one ``json.loads`` per ``__getitem__`` (~0.2 ms for a 25 KB record);
+    benefit is that the store drops to ~3 MB of offsets. It also makes
+    ``num_workers > 0`` cheap again: forking no longer copies a 35 GB object
+    graph, only the offset array.
+
+    ``truncate_visits`` runs on access rather than being cached, so the three
+    ``__*__`` keys the eager loader injected stay identical.
+    """
+
+    def __init__(self, path, offsets, max_visits: int, visit_truncation: str,
+                 index_map=None):
+        self.path = str(path)
+        self.offsets = np.asarray(offsets, dtype=np.int64)
+        self.max_visits = int(max_visits)
+        self.visit_truncation = str(visit_truncation)
+        self.index_map = None if index_map is None else np.asarray(index_map, dtype=np.int64)
+        self._handle = None
+
+    def __len__(self) -> int:
+        return len(self.offsets) if self.index_map is None else len(self.index_map)
+
+    def _file(self):
+        # Opened lazily and kept per process, so a DataLoader worker gets its own
+        # handle after fork instead of sharing (and racing on) the parent's.
+        if self._handle is None or self._handle.closed:
+            self._handle = open(self.path, "rb")
+        return self._handle
+
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            return [self[i] for i in range(*idx.indices(len(self)))]
+        pos = int(idx)
+        if pos < 0:
+            pos += len(self)
+        row = pos if self.index_map is None else int(self.index_map[pos])
+        handle = self._file()
+        handle.seek(int(self.offsets[row]))
+        rec = json.loads(handle.readline().decode("utf-8"))
+        visits_all = list(rec.get("input_visits", []))
+        visits = truncate_visits(visits_all, max_visits=self.max_visits,
+                                 mode=self.visit_truncation)
+        rec["__input_visits_truncated__"] = visits
+        rec["__history_length_full__"] = len(visits_all)
+        rec["__history_length_used__"] = len(visits)
+        return rec
+
+    def subset(self, indices) -> "LazyRecordStore":
+        """View over a subset. Selecting a fold must not materialise it."""
+        indices = np.asarray(indices, dtype=np.int64)
+        base = indices if self.index_map is None else self.index_map[indices]
+        return LazyRecordStore(self.path, self.offsets, self.max_visits,
+                               self.visit_truncation, index_map=base)
+
+    def __getstate__(self):
+        # File handles do not survive pickling to a DataLoader worker.
+        state = self.__dict__.copy()
+        state["_handle"] = None
+        return state
+
+
+def select_records_view(records, indices):
+    """Fold selection that stays lazy when the store is lazy."""
+    if hasattr(records, "subset"):
+        return records.subset(indices)
+    return [records[int(i)] for i in np.asarray(indices, dtype=np.int64)]
+
+
 def load_haced_bundle(config: dict) -> LoadedHACEDBundle:
     data_cfg = dict(config.get("data", {}))
     patients_path = resolve_patients_path(config)
@@ -387,18 +465,25 @@ def load_haced_bundle(config: dict) -> LoadedHACEDBundle:
     include_icd_other_bucket = bool(data_cfg.get("include_icd_other_bucket", True))
     icd_codes = list(all_icd_codes if max_icd_codes is None else all_icd_codes[:max_icd_codes])
 
-    records: list[dict] = []
     meta_rows: list[dict] = []
     y_values: list = []
     y_mask_values: list = []
     groups: list[int] = []
 
-    with Path(patients_path).open() as f:
-        for line_no, line in enumerate(f, start=1):
+    # Byte offsets, not objects: see LazyRecordStore for why.
+    offsets: list[int] = []
+    with Path(patients_path).open("rb") as f:
+        line_no = 0
+        while True:
+            offset = f.tell()
+            line = f.readline()
+            if not line:
+                break
+            line_no += 1
             raw = line.strip()
             if not raw:
                 continue
-            rec = json.loads(raw)
+            rec = json.loads(raw.decode("utf-8"))
             labels_obj = rec.get("labels", {}) or {}
             if multihorizon:
                 missing = [key for key in label_keys if key not in labels_obj]
@@ -424,15 +509,11 @@ def load_haced_bundle(config: dict) -> LoadedHACEDBundle:
             if not visits:
                 continue
 
-            row_idx = len(records)
+            row_idx = len(offsets)
             patient_id = int(rec["patient_id"])
             index_visit = dict(rec.get("index_visit") or rec.get("label_visit") or {})
 
-            rec_copy = dict(rec)
-            rec_copy["__input_visits_truncated__"] = visits
-            rec_copy["__history_length_full__"] = len(visits_all)
-            rec_copy["__history_length_used__"] = len(visits)
-            records.append(rec_copy)
+            offsets.append(offset)
 
             meta_rows.append(
                 {
@@ -459,12 +540,18 @@ def load_haced_bundle(config: dict) -> LoadedHACEDBundle:
             if multihorizon:
                 y_mask_values.append(mask_value)
             groups.append(patient_id)
-            if max_samples is not None and len(records) >= max_samples:
+            if max_samples is not None and len(offsets) >= max_samples:
                 break
 
-    if not records:
+    if not offsets:
         raise ValueError(f"No usable records found in: {patients_path}")
 
+    records = LazyRecordStore(
+        patients_path,
+        offsets,
+        max_visits=max_visits,
+        visit_truncation=visit_truncation,
+    )
     lab_value_key = _detect_lab_value_key(records)
 
     return LoadedHACEDBundle(

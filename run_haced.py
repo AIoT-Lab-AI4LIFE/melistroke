@@ -16,6 +16,7 @@ from src.haced.benchmark import (
     build_haced_model,
     compute_lab_stats,
     load_haced_bundle,
+    select_records_view,
     load_rationale_map,
     resolve_rationales_path,
 )
@@ -60,7 +61,9 @@ def align_meta(meta_df, labels, masks, horizon_keys):
 
 
 def select_records(records, indices):
-    return [records[int(i)] for i in np.asarray(indices, dtype=np.int64)]
+    # Delegates to the bundle's lazy view so picking a fold does not copy
+    # 250k parsed records into a new list.
+    return select_records_view(records, indices)
 
 
 def log_param_counts(logger, model):

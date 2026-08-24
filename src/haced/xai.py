@@ -16,6 +16,7 @@ import yaml
 
 from src.haced.cv import iter_grouped_cv_splits
 from src.haced.benchmark import (
+    select_records_view,
     CANONICAL_RACE_CATEGORIES,
     HACEDDataset,
     HARD_NEGATIVE_TAG_NAMES,
@@ -992,8 +993,9 @@ def _resolve_fold_split(config: dict, y: np.ndarray, groups: np.ndarray, fold_id
     raise ValueError(f"Fold {fold_id} not found in CV splits.")
 
 
-def _select_records(records: list[dict], indices: np.ndarray) -> list[dict]:
-    return [records[int(i)] for i in np.asarray(indices, dtype=np.int64)]
+def _select_records(records, indices: np.ndarray):
+    # Lazy view when the bundle is lazy; see LazyRecordStore in benchmark.py.
+    return select_records_view(records, indices)
 
 
 def _select_candidate_indices(
