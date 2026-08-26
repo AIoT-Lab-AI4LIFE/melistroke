@@ -374,15 +374,22 @@ class LazyRecordStore(Sequence):
         self.visit_truncation = str(visit_truncation)
         self.index_map = None if index_map is None else np.asarray(index_map, dtype=np.int64)
         self._handle = None
+        self._handle_pid = None
 
     def __len__(self) -> int:
         return len(self.offsets) if self.index_map is None else len(self.index_map)
 
     def _file(self):
-        # Opened lazily and kept per process, so a DataLoader worker gets its own
-        # handle after fork instead of sharing (and racing on) the parent's.
-        if self._handle is None or self._handle.closed:
+        # Opened lazily and kept PER PROCESS. __getstate__ covers the spawn path,
+        # but a DataLoader on Linux forks by default, and fork inherits an already
+        # open handle instead of pickling. Several workers then seek and read the
+        # same descriptor, so one worker moves the offset out from under another
+        # and readline() returns a fragment or the wrong record. Comparing the pid
+        # forces a private handle in each worker.
+        pid = os.getpid()
+        if self._handle is None or self._handle.closed or self._handle_pid != pid:
             self._handle = open(self.path, "rb")
+            self._handle_pid = pid
         return self._handle
 
     def __getitem__(self, idx):
@@ -414,6 +421,7 @@ class LazyRecordStore(Sequence):
         # File handles do not survive pickling to a DataLoader worker.
         state = self.__dict__.copy()
         state["_handle"] = None
+        state["_handle_pid"] = None
         return state
 
 

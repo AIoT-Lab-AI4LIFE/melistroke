@@ -9,18 +9,27 @@
 # the same pos_weight rule, the same selection metric. A row here differs from
 # the HACED row only in architecture.
 #
-# Three things are set to match how these baselines were actually run for the
-# MIMIC-IV table on `main`, not to this branch's internal-cohort defaults:
+# Two things follow how these baselines were actually run for the MIMIC-IV
+# table on `main`; the third is a deliberate departure:
 #
 #   * time_unit: hours. Without it HACEDDataset quantises every intra-stay gap
 #     to whole days (benchmark.py:655,662), so the baselines would see 0/1 where
 #     HACED sees real hours. That alone would invalidate the table.
-#   * monotonic_weight: 0.01, exactly as in
-#     configs/sequence_stroke_v2_1_existing_methods_config.yaml on `main`,
-#     where every baseline carried it. Setting it to 0 here would both deviate
-#     from the published MIMIC runs and handicap the baselines.
-#   * pair_ranking_weight and gate_prior_weight stay 0. Those two ARE HACED
-#     contributions and no baseline had them.
+#   * monotonic_weight, pair_ranking_weight and gate_prior_weight are all 0.
+#     All three belong to HACED's objective, so a baseline row is plain masked
+#     BCE and the contribution boundary stays clean.
+#
+#     The MIMIC-IV runs on `main` are not uniform on this point: the six models
+#     in sequence_*_v2_1_existing_methods_config.yaml and the CARER models in
+#     sequence_*_v2_1_carer_existing_methods_config.yaml carry monotonic_weight
+#     0.01, while TFT-BCE in sequence_*_v2_1_additional_baselines_config.yaml
+#     carries 0.0. There is no single published setting to match.
+#
+#     On the internal cohort the choice measured as close to inert: trained with
+#     0.0, LSTM, ODE-GAT and TFT-BCE violate p_h <= p_h+1 on 0.00% of pooled
+#     out-of-fold predictions and HiTANet on 4.19%, because the horizon
+#     prevalences already order themselves. Re-check that on these cohorts before
+#     assuming it carries over.
 #
 # Only tft_bce reads clinical notes, matching the paper. Report structured-only
 # rows and note-reading rows as clearly distinct.
@@ -87,7 +96,7 @@ defaults:
     gate_prior_weight: 0.0
   loss:
     objective: bce
-    monotonic_weight: 0.01
+    monotonic_weight: 0.0
 
 baselines:
 
