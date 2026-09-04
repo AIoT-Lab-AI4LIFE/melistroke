@@ -1228,7 +1228,8 @@ class HACEDTrainer:
         self.model.eval()
         total_loss = 0.0
         all_scores, all_labels, all_masks = [], [], []
-        for batch in loader:
+        progress_every = int((self.cfg.get("_evaluation", {}) or {}).get("log_every_batches", 0))
+        for batch_idx, batch in enumerate(loader, start=1):
             batch = self._move_batch(batch)
             out = self.model(batch)
             loss = self._compute_loss(out, batch)
@@ -1239,6 +1240,12 @@ class HACEDTrainer:
             all_scores.append(probs.cpu().numpy())
             all_labels.append(batch["targets"].cpu().numpy())
             all_masks.append(batch["target_masks"].cpu().numpy())
+            if progress_every > 0 and batch_idx % progress_every == 0:
+                total_batches = len(loader) if hasattr(loader, "__len__") else "?"
+                self.logger.info(
+                    f"Evaluation progress: batch {batch_idx}/{total_batches} | "
+                    f"samples={batch_idx * self.batch_size}"
+                )
         scores = np.vstack(all_scores) if all_scores else np.zeros((0, len(self.horizon_keys)), dtype=np.float32)
         labels = np.vstack(all_labels) if all_labels else np.zeros_like(scores)
         masks = np.vstack(all_masks) if all_masks else np.zeros_like(scores)
@@ -1250,7 +1257,8 @@ class HACEDTrainer:
         self.model.eval()
         all_scores, all_labels, all_masks, all_idxs = [], [], [], []
         all_hazards, all_gates, all_pmfs = [], [], []
-        for batch in loader:
+        progress_every = int((self.cfg.get("_evaluation", {}) or {}).get("log_every_batches", 0))
+        for batch_idx, batch in enumerate(loader, start=1):
             batch = self._move_batch(batch)
             out = self.model(batch)
             probs = out.get("probabilities")
@@ -1266,6 +1274,12 @@ class HACEDTrainer:
                 all_gates.append(out["stream_gate"].cpu().numpy())
             if "pmf" in out:
                 all_pmfs.append(out["pmf"].cpu().numpy())
+            if progress_every > 0 and batch_idx % progress_every == 0:
+                total_batches = len(loader) if hasattr(loader, "__len__") else "?"
+                self.logger.info(
+                    f"Prediction progress: batch {batch_idx}/{total_batches} | "
+                    f"samples={batch_idx * self.batch_size}"
+                )
         if not all_scores:
             return
         df = build_prediction_frame(
