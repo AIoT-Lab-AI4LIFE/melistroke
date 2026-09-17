@@ -80,7 +80,13 @@ from src.haced.multihorizon import (  # noqa: E402
     save_multihorizon_summary as save_haced_multihorizon_summary,
 )
 from src.haced.utils import set_seed, setup_logger  # noqa: E402
-from src.baselines import build_baseline_model  # noqa: E402
+from src.baselines import (  # noqa: E402
+    FITTED_VIEW_BASELINES,
+    build_baseline_model,
+    fit_view_encoder,
+)
+from src.baselines.graph_builder import build_adjacency_matrix_from_sequences  # noqa: E402
+from src.baselines.wrappers import dense_visit_features  # noqa: E402
 
 
 SUPPORTED_MODEL_TYPES = {"lstm", "ode_gat", "hitanet"}
@@ -250,6 +256,31 @@ def select_records(records: list[dict], indices: np.ndarray) -> list[dict]:
     return [records[int(i)] for i in np.asarray(indices, dtype=np.int64)]
 
 
+def _training_dense(dataset):
+    """Materialize the train-fold view used to fit baseline-specific encoders."""
+    seqs, lengths, statics, times = [], [], [], []
+    for i in range(len(dataset)):
+        sample = dataset[i]
+        seqs.append(
+            dense_visit_features(
+                {
+                    key: value.unsqueeze(0)
+                    for key, value in sample.items()
+                    if key in ("icd_seq", "lab_seq", "lab_mask")
+                }
+            )[0].numpy()
+        )
+        lengths.append(int(sample["visit_mask"].sum().item()))
+        statics.append(sample["demo"].numpy())
+        times.append(sample["time_intervals"].squeeze(-1).numpy())
+    return (
+        np.stack(seqs),
+        np.asarray(lengths, dtype=np.int64),
+        np.stack(statics),
+        np.stack(times),
+    )
+
+
 def align_haced_meta(meta_df, labels: np.ndarray, masks: np.ndarray, horizon_keys: list[str]):
     """Add the prediction columns expected by HACED's prediction CSV schema."""
     meta = meta_df.copy()
@@ -377,16 +408,50 @@ def evaluate_current_baseline_fold(
         **common_ds,
     )
 
+    # GT-BEHRT, KEDGN and ETHOS derive their input vocabulary/view from the
+    # training fold. Refit that state exactly as run_baselines.py does before
+    # constructing the model; otherwise GT-BEHRT cannot reproduce the checkpoint
+    # (and its token ids would not match the learned embedding rows).
+    baseline_name = str(config.get("_baseline_name", config["model"].get("type", "carer"))).lower()
+    model_cfg = config["model"]
+    view_encoder = None
+    if baseline_name in FITTED_VIEW_BASELINES:
+        dense, dense_lengths, dense_static, dense_times = _training_dense(train_ds)
+        view_encoder, extra_cfg = fit_view_encoder(
+            baseline=baseline_name,
+            model_cfg=model_cfg,
+            data_cfg=config["data"],
+            train_dense=dense,
+            train_lengths=dense_lengths,
+            icd_codes=bundle.icd_codes,
+            include_icd_other_bucket=bundle.include_icd_other_bucket,
+            lab_names=bundle.lab_names,
+            train_static=dense_static,
+            train_times=dense_times,
+            logger=logger,
+        )
+        model_cfg = {**model_cfg, **extra_cfg}
+
     tokenizer = AutoTokenizer.from_pretrained(config["model"]["clinical_longformer"])
     model = build_baseline_model(
-        model_cfg=config["model"],
+        model_cfg=model_cfg,
         data_cfg=config["data"],
         num_icd_features=len(bundle.icd_codes) + int(bundle.include_icd_other_bucket),
         num_lab_items=len(bundle.lab_names),
         demo_input_dim=1 + 2 + len(HACED_CANONICAL_RACE_CATEGORIES),
         num_horizons=num_horizons,
     )
-    baseline_name = str(config.get("_baseline_name", config["model"].get("type", "carer")))
+    if baseline_name == "ode_gat":
+        dense, dense_lengths, _, _ = _training_dense(train_ds)
+        adjacency = build_adjacency_matrix_from_sequences(
+            dense,
+            dense_lengths,
+            threshold=float(config["model"].get("adj_threshold", 0.3)),
+        )
+        model.set_adj_matrix(adjacency)
+    if view_encoder is not None:
+        model.set_view_encoder(view_encoder)
+
     trainer = HACEDTrainer(
         model=model,
         train_ds=train_ds,
@@ -1045,12 +1110,10 @@ def main() -> None:
     if _is_haced_config(config):
         evaluator = evaluate_haced_fold
         summary_saver = save_haced_multihorizon_summary
-    elif (
-        str(config.get("data", {}).get("format", "")).strip().lower() == "carer_jsonl_benchmark"
-        and str(config.get("model", {}).get("type", "")).strip().lower() in {"carer", "tft_bce"}
-    ):
+    elif "_baseline_name" in config:
         # These are the current baselines from run_baselines.py.  They use the
-        # HACED data/trainer stack, not the removed src.sequence stack.
+        # HACED data/trainer stack, not the removed src.sequence stack. This
+        # includes fitted-view baselines such as GT-BEHRT.
         evaluator = evaluate_current_baseline_fold
         summary_saver = save_haced_multihorizon_summary
     elif _is_carer_config(config):

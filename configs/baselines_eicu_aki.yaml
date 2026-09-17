@@ -78,7 +78,7 @@ defaults:
     note_mode: visit
     clinical_longformer: yikuan8/Clinical-Longformer
   training:
-    epochs: 50
+    epochs: 10
     batch_size: 4
     learning_rate: 0.0001
     weight_decay: 0.00001
@@ -169,7 +169,7 @@ baselines:
       time_vocab_size: 367
       type_vocab_size: 11
     training:
-      epochs: 50
+      epochs: 10
       batch_size: 32
       learning_rate: 3.0e-05
       weight_decay: 0.01
@@ -204,7 +204,7 @@ baselines:
         batch_size: 16
         max_length: 128
     training:
-      epochs: 50
+      epochs: 10
       batch_size: 8
       learning_rate: 0.001
       weight_decay: 1.0e-05
@@ -230,11 +230,11 @@ baselines:
     training:
       # Two stages, exactly as MultiHorizonEthosTrainer runs them on `main`:
       # prefix-LM pre-training first, then supervised with cls + 0.1 * lm.
-      pretrain_epochs: 20
+      pretrain_epochs: 5
       pretrain_patience: 5
       pretrain_learning_rate: 0.0008
       pretrain_weight_decay: 0.01
-      epochs: 50
+      epochs: 5
       batch_size: 64
       learning_rate: 0.0003
 
@@ -265,7 +265,7 @@ baselines:
       icd_embed_dim: 64
       freeze_reason_layers: 9
     training:
-      epochs: 100
+      epochs: 10
       batch_size: 8
       learning_rate: 0.0001
       weight_decay: 1.0e-05

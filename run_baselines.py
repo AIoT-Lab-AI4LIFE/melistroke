@@ -145,6 +145,8 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
     logger = setup_logger(log_dir, f"baseline_{baseline}")
     logger.info(f"Baseline={baseline} | run_name={run_name} | seed={config['cv']['random_state']}")
     logger.info(f"Uses clinical notes: {baseline in MULTIMODAL_BASELINES}")
+    time_unit = str(config.get("data", {}).get("time_unit", "days")).strip().lower()
+    logger.info(f"Temporal feature time_unit={time_unit}")
 
     bundle = load_haced_bundle(config)
     if bundle.y_masks is None:
@@ -201,6 +203,7 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
             note_char_per_visit=config["data"].get("note_char_per_visit", 700),
             note_mode=str(config["model"].get("note_mode", "visit")),
             horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
+            time_unit=time_unit,
         )
         datasets = {}
         for split, idx in (("train", fold.train_idx), ("val", fold.val_idx), ("test", fold.test_idx)):
