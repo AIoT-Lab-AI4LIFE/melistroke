@@ -1,0 +1,143 @@
+# Bach Mai admission-indexed external validation and transfer benchmark.
+#
+# All experiments consume one canonical cohort.  zero_shot uses the exact
+# MIMIC-IV input space; finetune and scratch share the same hybrid source plus
+# target-residual ICD space so their difference isolates HACED initialisation.
+
+project_name: HACED_Stroke_Internal_Admission
+default_experiment: scratch
+default_cv_profile: five_fold
+mimic_checkpoint_path: &mimic_checkpoint results/sequence_stroke_v2_1_haced_rank/exp21_haced_rank_no_historical/models/carer_fold_1_best.pth
+mimic_lab_stats_path: &mimic_lab_stats data/internal_stroke_admission_v3/mimic_lab_stats.json
+
+data:
+  format: carer_jsonl_benchmark
+  patients_jsonl: data/internal_stroke_admission_v3/patients_multihorizon.jsonl
+  icd_vocab_json: data/internal_stroke_admission_v3/icd_vocab_hybrid.json
+  label_keys: [stroke_7d, stroke_30d, stroke_90d, stroke_180d, stroke_365d]
+  drop_all_zero_mask: true
+  max_visits: 50
+  visit_truncation: tail
+  note_sources: [discharge, radiology]
+  notes_language: en_qwen_faithful_translation
+  note_char_per_visit: 2000
+  max_icd_codes: null
+  include_icd_other_bucket: true
+  icd_source_prefix_size: 256
+  activate_other_for_residual_icd: true
+  lab_names: [glucose, hba1c, creatinine, blood_urea_nitrogen, total_cholesterol, ldl_c, hdl_c, triglycerides, pt, inr, aptt, hemoglobin, platelet_count, white_blood_cells, c_reactive_protein]
+  time_unit: days
+
+task:
+  name: stroke
+  type: multi_horizon
+  horizons_days: [7, 30, 90, 180, 365]
+  num_horizons: 5
+  primary_horizons_days: [7, 30, 90]
+
+paths:
+  root_output_dir: results/haced/stroke_internal_admission_v3
+  output: data/internal_stroke_admission_v3
+
+cv:
+  strategy: stratified_grouped
+  split_path: null
+  n_folds: 5
+  random_state: 42
+  val_ratio: 0.1
+
+cv_profiles:
+  one_fold:
+    strategy: fixed_split
+    n_folds: 1
+    random_state: 42
+    val_ratio: 0.1
+    split_path: data/internal_stroke_admission_v3/split.json
+    run_suffix: _1Fold
+  five_fold:
+    strategy: stratified_grouped
+    n_folds: 5
+    random_state: 42
+    val_ratio: 0.1
+    split_path: null
+    run_suffix: _5Fold
+
+rationale:
+  enabled: false
+
+model:
+  type: haced
+  icd_embed_dim: 64
+  hidden_dim: 256
+  dropout: 0.3
+  clinical_longformer: yikuan8/Clinical-Longformer
+  freeze_reason_layers: 9
+  use_notes: true
+  note_mode: visit
+  time_attn_dim: 64
+  transformer_heads: 4
+  transformer_layers: 1
+  prediction_head: bce
+  hist_feature_dim: 6
+  use_evidence_decomposition: true
+  use_chronic_stream: true
+  use_acute_stream: true
+  use_historical_stream: false
+
+training:
+  epochs: 50
+  batch_size: 4
+  learning_rate: 0.0001
+  weight_decay: 0.00001
+  early_stopping_patience: 7
+  gamma: 0.0
+  grad_clip: 1.0
+  device: cuda
+  num_workers: 4
+  max_reason_tokens: 8
+  max_note_tokens: 384
+  pos_weight: auto
+  selection_metric: macro_AUPRC
+  pair_ranking_weight: 0.05
+  pair_ranking_horizons: [0, 1, 2]
+  gate_prior_weight: 0.01
+  pair_margin: 0.02
+  init_checkpoint: null
+
+loss:
+  objective: bce
+  monotonic_weight: 0.01
+
+experiments:
+  zero_shot:
+    run_name: HACED_Internal_Admission_ZeroShot
+    execution: checkpoint_eval
+    checkpoint_path: *mimic_checkpoint
+    data:
+      icd_vocab_json: data/internal_stroke_admission_v3/icd_vocab_mimic_source.json
+      max_icd_codes: 256
+      icd_source_prefix_size: null
+      activate_other_for_residual_icd: false
+      lab_stats_json: *mimic_lab_stats
+
+  finetune:
+    run_name: HACED_Internal_Admission_Finetune
+    execution: train_init_checkpoint
+    training:
+      epochs: 50
+      learning_rate: 0.00001
+      init_checkpoint: *mimic_checkpoint
+      transfer_adapter:
+        enabled: true
+        source_num_icd_codes: 257
+        source_lab_stats_json: *mimic_lab_stats
+
+  scratch:
+    run_name: HACED_Internal_Admission_Scratch
+    execution: train_from_scratch
+    training:
+      epochs: 50
+      learning_rate: 0.0001
+      init_checkpoint: null
+      transfer_adapter:
+        enabled: false

@@ -188,12 +188,19 @@ def extract_formula_features(record: dict) -> dict:
     heart_failure = _has_condition(history_visits, _is_heart_failure_dx)
     diabetes = _has_condition(history_visits, _is_diabetes_dx)
     afib = _has_condition(history_visits, _is_afib_dx)
-    prior_stroke_tia = _has_condition(history_visits, _is_prior_stroke_tia_dx)
+    prior_stroke = _has_condition(history_visits, _is_prior_stroke_dx)
+    prior_tia = _has_condition(history_visits, _is_tia_dx)
+    prior_stroke_tia = prior_stroke or prior_tia
     myocardial_infarction = _has_condition(history_visits, _is_myocardial_infarction_dx)
     coronary_disease = _has_condition(history_visits, _is_coronary_disease_dx)
     peripheral_vascular = _has_condition(history_visits, _is_peripheral_vascular_dx)
     vascular_disease = myocardial_infarction or peripheral_vascular
-    cardiovascular_disease = heart_failure or myocardial_infarction or coronary_disease
+    # Framingham's prior cardiovascular-disease term includes coronary heart
+    # disease, cardiac failure, and intermittent claudication.  The latter is
+    # represented by the peripheral-vascular ICD family in this extractor.
+    cardiovascular_disease = (
+        heart_failure or myocardial_infarction or coronary_disease or peripheral_vascular
+    )
     lvh = _has_condition(history_visits, _is_lvh_dx)
 
     hypertension_treatment = _has_antihypertensive_medication(current_visit)
@@ -222,6 +229,8 @@ def extract_formula_features(record: dict) -> dict:
         "diabetes": diabetes,
         "atrial_fibrillation": afib,
         "prior_stroke_tia": prior_stroke_tia,
+        "prior_stroke": prior_stroke,
+        "prior_tia": prior_tia,
         "vascular_disease": vascular_disease,
         "cardiovascular_disease": cardiovascular_disease,
         "lvh": lvh,
@@ -281,7 +290,9 @@ def extract_history_only_features(record: dict) -> dict:
     heart_failure = _has_condition(all_history, _is_heart_failure_dx)
     diabetes = _has_condition(all_history, _is_diabetes_dx)
     afib = _has_condition(all_history, _is_afib_dx)
-    prior_stroke_tia = _has_condition(all_history, _is_prior_stroke_tia_dx)
+    prior_stroke = _has_condition(all_history, _is_prior_stroke_dx)
+    prior_tia = _has_condition(all_history, _is_tia_dx)
+    prior_stroke_tia = prior_stroke or prior_tia
     myocardial_infarction = _has_condition(all_history, _is_myocardial_infarction_dx)
     coronary_disease = _has_condition(all_history, _is_coronary_disease_dx)
     peripheral_vascular = _has_condition(all_history, _is_peripheral_vascular_dx)
@@ -294,7 +305,9 @@ def extract_history_only_features(record: dict) -> dict:
     sepsis = _has_condition(all_history, _is_sepsis_dx)
 
     vascular_disease = myocardial_infarction or peripheral_vascular
-    cardiovascular_disease = heart_failure or myocardial_infarction or coronary_disease
+    cardiovascular_disease = (
+        heart_failure or myocardial_infarction or coronary_disease or peripheral_vascular
+    )
     lvh = _has_condition(all_history, _is_lvh_dx)
 
     hypertension_treatment = _has_antihypertensive_medication(current_visit)
@@ -349,6 +362,8 @@ def extract_history_only_features(record: dict) -> dict:
         "diabetes": diabetes,
         "atrial_fibrillation": afib,
         "prior_stroke_tia": prior_stroke_tia,
+        "prior_stroke": prior_stroke,
+        "prior_tia": prior_tia,
         "vascular_disease": vascular_disease,
         "cardiovascular_disease": cardiovascular_disease,
         "myocardial_infarction": myocardial_infarction,
@@ -653,13 +668,27 @@ def _is_afib_dx(dx: dict) -> bool:
 
 
 def _is_prior_stroke_tia_dx(dx: dict) -> bool:
+    return _is_prior_stroke_dx(dx) or _is_tia_dx(dx)
+
+
+def _is_tia_dx(dx: dict) -> bool:
     version, code = _split_code(dx.get("code"))
     name = _normalize_text(dx.get("name") or dx.get("long_title"))
-    if version == "9" and code.startswith(("430", "431", "432", "433", "434", "435", "436", "4371", "438")):
+    if version == "9" and code.startswith("435"):
         return True
-    if version == "10" and code.startswith(("I60", "I61", "I62", "I63", "I64", "G45")):
+    if version == "10" and code.startswith("G45"):
         return True
-    if "transient ischemic attack" in name or " tia" in f" {name}" or "cerebral infarction" in name:
+    return "transient ischemic attack" in name or " tia" in f" {name}"
+
+
+def _is_prior_stroke_dx(dx: dict) -> bool:
+    version, code = _split_code(dx.get("code"))
+    name = _normalize_text(dx.get("name") or dx.get("long_title"))
+    if version == "9" and code.startswith(("430", "431", "432", "433", "434", "436", "4371", "438")):
+        return True
+    if version == "10" and code.startswith(("I60", "I61", "I62", "I63", "I64", "I69")):
+        return True
+    if "cerebral infarction" in name:
         return True
     return (
         "subarachnoid hemorrhage" in name

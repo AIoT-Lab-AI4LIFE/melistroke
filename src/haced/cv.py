@@ -10,6 +10,7 @@ import pandas as pd
 from sklearn.model_selection import (
     GroupKFold,
     GroupShuffleSplit,
+    StratifiedGroupKFold,
     StratifiedKFold,
     StratifiedShuffleSplit,
 )
@@ -33,6 +34,7 @@ def iter_grouped_cv_splits(
     random_state: int,
     strategy: str = "grouped",
     split_path: str | None = None,
+    masks: np.ndarray | None = None,
 ):
     y = np.asarray(y)
     groups = np.asarray(groups)
@@ -88,6 +90,48 @@ def iter_grouped_cv_splits(
         )
         return
 
+    if strategy == "stratified_grouped":
+        y_array = np.asarray(y)
+        mask_array = None if masks is None else np.asarray(masks)
+        if y_array.ndim not in (1, 2):
+            raise ValueError("stratified_grouped expects a 1-D or 2-D label array.")
+        if y_array.ndim == 2 and mask_array is not None and mask_array.shape != y_array.shape:
+            raise ValueError(
+                f"stratified_grouped masks shape {mask_array.shape} does not match labels {y_array.shape}."
+            )
+
+        stratification_labels = _multihorizon_stratification_labels(y_array, mask_array)
+        outer = StratifiedGroupKFold(
+            n_splits=int(n_folds),
+            shuffle=True,
+            random_state=int(random_state),
+        )
+        outer_iter = outer.split(x_dummy, stratification_labels, groups=groups)
+        for fold_id, (train_val_idx, test_idx) in enumerate(outer_iter, start=1):
+            inner_bins = max(2, int(round(1.0 / float(val_ratio))))
+            inner_labels = stratification_labels[train_val_idx]
+            inner = StratifiedGroupKFold(
+                n_splits=inner_bins,
+                shuffle=True,
+                random_state=int(random_state) + fold_id - 1,
+            )
+            _, inner_val_idx = next(
+                inner.split(
+                    x_dummy[train_val_idx],
+                    inner_labels,
+                    groups=groups[train_val_idx],
+                )
+            )
+            val_idx = train_val_idx[inner_val_idx].astype(np.int64)
+            train_idx = np.setdiff1d(train_val_idx, val_idx, assume_unique=False).astype(np.int64)
+            yield BenchmarkFold(
+                fold_id=fold_id,
+                train_idx=train_idx,
+                val_idx=val_idx,
+                test_idx=test_idx,
+            )
+        return
+
     if strategy == "grouped":
         outer = GroupKFold(n_splits=int(n_folds))
         outer_iter = outer.split(x_dummy, y, groups=groups)
@@ -140,8 +184,28 @@ def iter_grouped_cv_splits(
         return
 
     raise ValueError(
-        f"Unsupported CV strategy '{strategy}'. Choose from {{'grouped', 'stratified'}}."
+        f"Unsupported CV strategy '{strategy}'. Choose from {{'grouped', 'stratified', 'stratified_grouped'}}."
     )
+
+
+def _multihorizon_stratification_labels(
+    y: np.ndarray,
+    masks: np.ndarray | None,
+) -> np.ndarray:
+    """Encode observed-negative/positive/censored states for group stratification."""
+
+    labels = np.asarray(y)
+    if labels.ndim == 1:
+        return labels.astype(np.int64)
+    if masks is None:
+        observed = np.ones_like(labels, dtype=bool)
+    else:
+        observed = np.asarray(masks).astype(bool)
+    states = np.where(observed, 1 + (labels > 0).astype(np.int64), 0)
+    # Base-3 encoding keeps the complete five-horizon observation/event pattern
+    # while avoiding a separate class for every horizon metric.
+    powers = (3 ** np.arange(states.shape[1], dtype=np.int64)).reshape(1, -1)
+    return (states * powers).sum(axis=1).astype(np.int64)
 
 
 def save_test_metrics_and_confusion_matrix(

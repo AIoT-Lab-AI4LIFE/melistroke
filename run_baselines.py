@@ -1,13 +1,13 @@
 #!/usr/bin/env python
-"""Run the paper's baselines on the internal benchmark, inside the HACED harness.
+"""Run the paper baselines through the same harness as HACED.
 
-One config holds every baseline (configs/baselines_internal.yaml). Each block
+One config holds every baseline. Each block
 inherits a shared `defaults` section and overrides only its own model settings,
 so the cohort, folds, masking, loss and metrics are provably identical to a
 HACED run -- the architecture is the only thing that changes.
 
-    python run_baselines.py --config configs/baselines_internal.yaml --baseline hitanet
-    python run_baselines.py --config configs/baselines_internal.yaml --list
+    python run_baselines.py --config configs/baselines_stroke_internal_admission_v3.yaml --baseline hitanet
+    python run_baselines.py --config configs/baselines_stroke_internal_admission_v3.yaml --list
 """
 
 from __future__ import annotations
@@ -35,7 +35,6 @@ from src.haced.benchmark import (
     CANONICAL_RACE_CATEGORIES,
     HACEDDataset,
     HACEDTrainer,
-    compute_lab_stats,
     load_haced_bundle,
 )
 from src.haced.cv import iter_grouped_cv_splits
@@ -43,10 +42,11 @@ from src.haced.multihorizon import (
     compute_pos_weight,
     resolve_horizon_keys,
     save_multihorizon_metrics,
+    save_oof_summary,
     save_multihorizon_summary,
 )
 from src.haced.utils import set_seed, setup_logger
-from run_haced import align_meta, log_param_counts, select_records
+from run_haced import align_meta, log_param_counts, resolve_lab_stats, select_records
 
 
 def _deep_merge(base: dict, override: dict) -> dict:
@@ -111,7 +111,7 @@ def _training_dense(train_ds: HACEDDataset):
 
 def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
          end_fold: int | None, max_samples: int | None, epochs: int | None,
-         batch_size: int | None) -> None:
+         batch_size: int | None, pretrain_epochs: int | None) -> None:
     with open(config_path) as f:
         raw = yaml.safe_load(f)
     config, run_name = resolve_baseline_config(raw, baseline)
@@ -122,6 +122,8 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
         config["training"]["epochs"] = int(epochs)
     if batch_size is not None:
         config["training"]["batch_size"] = int(batch_size)
+    if pretrain_epochs is not None:
+        config["training"]["pretrain_epochs"] = int(pretrain_epochs)
     if seed is not None:
         config["cv"]["random_state"] = int(seed)
         run_name = f"{run_name}_s{seed}" if int(seed) != 42 else run_name
@@ -166,16 +168,19 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
 
     n_folds = int(config["cv"].get("n_folds", 1))
     end_fold = n_folds if end_fold is None else int(end_fold)
+    stratified_grouped = str(config["cv"].get("strategy", "")).lower() == "stratified_grouped"
+    cv_labels = y if stratified_grouped else y[:, -1].astype(np.int64)
     all_test_metrics = []
 
     for fold in iter_grouped_cv_splits(
-        y=y[:, -1].astype(np.int64),
+        y=cv_labels,
         groups=bundle.groups,
         n_folds=n_folds,
         val_ratio=float(config["cv"].get("val_ratio", 0.1)),
         random_state=int(config["cv"]["random_state"]),
         strategy=str(config["cv"].get("strategy", "grouped")),
         split_path=config["cv"].get("split_path"),
+        masks=y_masks if stratified_grouped else None,
     ):
         if fold.fold_id < int(start_fold) or fold.fold_id > end_fold:
             continue
@@ -185,7 +190,12 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
 
         train_records = select_records(bundle.records, fold.train_idx)
         normalize_labs = bundle.lab_value_key != "z_value"
-        lab_mean, lab_std, _ = compute_lab_stats(train_records, bundle.lab_names, value_key=bundle.lab_value_key)
+        lab_mean, lab_std, _ = resolve_lab_stats(
+            config,
+            train_records,
+            bundle.lab_names,
+            value_key=bundle.lab_value_key,
+        )
 
         common_ds = dict(
             icd_codes=bundle.icd_codes,
@@ -204,6 +214,10 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
             note_mode=str(config["model"].get("note_mode", "visit")),
             horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
             time_unit=time_unit,
+            icd_source_prefix_size=config.get("data", {}).get("icd_source_prefix_size"),
+            activate_other_for_residual_icd=bool(
+                config.get("data", {}).get("activate_other_for_residual_icd", False)
+            ),
         )
         datasets = {}
         for split, idx in (("train", fold.train_idx), ("val", fold.val_idx), ("test", fold.test_idx)):
@@ -290,11 +304,22 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
 
     if save_multihorizon_summary(all_test_metrics, output_dir):
         logger.info(f"Summary written under {output_dir}")
+    if n_folds > 1 and len(all_test_metrics) == n_folds:
+        oof_metrics = save_oof_summary(
+            os.path.join(output_dir, "predictions"),
+            output_dir,
+            horizon_keys,
+            n_folds,
+        )
+        logger.info(
+            f"OOF summary saved | samples={oof_metrics['macro']['samples']} "
+            f"macro_AUPRC={oof_metrics['macro']['macro_AUPRC']:.4f}"
+        )
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--config", default="configs/baselines_internal.yaml")
+    p.add_argument("--config", default="configs/baselines_stroke_internal_admission_v3.yaml")
     p.add_argument("--baseline", default=None)
     p.add_argument("--list", action="store_true", help="print the baselines defined in the config")
     p.add_argument("--seed", type=int, default=None)
@@ -303,6 +328,8 @@ if __name__ == "__main__":
     p.add_argument("--max-samples", type=int, default=None)
     p.add_argument("--epochs", type=int, default=None)
     p.add_argument("--batch-size", type=int, default=None)
+    p.add_argument("--pretrain-epochs", type=int, default=None,
+                   help="override ETHOS stage-1 epochs (mainly for smoke tests)")
     a = p.parse_args()
     if a.list:
         with open(a.config) as f:
@@ -314,4 +341,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if not a.baseline:
         raise SystemExit("--baseline is required (or use --list)")
-    main(a.config, a.baseline, a.seed, a.start_fold, a.end_fold, a.max_samples, a.epochs, a.batch_size)
+    main(
+        a.config, a.baseline, a.seed, a.start_fold, a.end_fold,
+        a.max_samples, a.epochs, a.batch_size, a.pretrain_epochs,
+    )

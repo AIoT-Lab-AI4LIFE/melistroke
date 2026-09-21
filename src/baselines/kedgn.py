@@ -21,6 +21,8 @@ hand-made file: the MIMIC ``kedgn_semantics/`` directory is just such a cache.
 from __future__ import annotations
 
 import hashlib
+import csv
+import gzip
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -59,6 +61,13 @@ OMR_DESCRIPTIONS = {
     "egfr": "Estimated glomerular filtration rate, a marker of chronic kidney function.",
 }
 
+# WHO category I64 is present in the Vietnamese cohort but absent from the US
+# billing dictionary distributed with MIMIC-IV because ICD-10-CM generally
+# requires a more specific billable descendant.
+ICD_TITLE_OVERRIDES = {
+    "10:I64": "Stroke, not specified as hemorrhage or infarction",
+}
+
 
 @dataclass
 class KEDGNVariableSpec:
@@ -86,6 +95,7 @@ class KEDGNFeatureAdapter:
         feature_names: list[str],
         *,
         patients_jsonl: str | Path | None = None,
+        icd_descriptions_path: str | Path | None = None,
         include_icd: bool = True,
         include_labs: bool = True,
         include_omr: bool = True,
@@ -95,6 +105,9 @@ class KEDGNFeatureAdapter:
         self.feature_names = [str(name) for name in feature_names]
         self.feature_index = {name: i for i, name in enumerate(self.feature_names)}
         self.patients_jsonl = None if patients_jsonl is None else Path(patients_jsonl)
+        self.icd_descriptions_path = (
+            None if icd_descriptions_path is None else Path(icd_descriptions_path)
+        )
         self.include_icd = bool(include_icd)
         self.include_labs = bool(include_labs)
         self.include_omr = bool(include_omr)
@@ -300,7 +313,12 @@ class KEDGNFeatureAdapter:
             for spec in self.specs
             if spec.kind == "icd" and spec.name != "icd::OTHER"
         }
-        icd_lookup = _scan_icd_descriptions(self.patients_jsonl, icd_codes)
+        # Admission-v3 intentionally keeps only codes in the canonical JSONL.
+        # Load the MIMIC-IV ICD dictionary first (standard English titles), then
+        # let any titles explicitly present in the cohort fill remaining gaps.
+        icd_lookup = _load_icd_dictionary(self.icd_descriptions_path, icd_codes)
+        missing_codes = icd_codes.difference(icd_lookup)
+        icd_lookup.update(_scan_icd_descriptions(self.patients_jsonl, missing_codes))
         for spec in self.specs:
             short = spec.name.split("::", 1)[1] if "::" in spec.name else spec.name
             if spec.kind == "icd":
@@ -509,6 +527,44 @@ def _scan_icd_descriptions(patients_jsonl: Path | None, target_codes: set[str]) 
                         remaining.discard(code)
                 if not remaining:
                     break
+    return out
+
+
+def _load_icd_dictionary(path: Path | None, target_codes: set[str]) -> dict[str, str]:
+    """Load standard ICD titles from MIMIC's d_icd_diagnoses CSV(.gz)."""
+    if path is None or not path.exists() or not target_codes:
+        return {}
+    opener = gzip.open if path.suffix == ".gz" else open
+    out: dict[str, str] = {
+        code: title for code, title in ICD_TITLE_OVERRIDES.items() if code in target_codes
+    }
+    category_titles: dict[tuple[str, str], str] = {}
+    with opener(path, "rt", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        required = {"icd_code", "icd_version", "long_title"}
+        if not required.issubset(reader.fieldnames or []):
+            raise ValueError(
+                f"KEDGN ICD dictionary {path} needs columns {sorted(required)}; "
+                f"found {reader.fieldnames}"
+            )
+        for row in reader:
+            version = str(row["icd_version"]).strip()
+            body = str(row["icd_code"]).strip().upper()
+            code = f"{version}:{body}"
+            title = str(row.get("long_title") or "").strip()
+            if len(body) == 3 and title:
+                category_titles[(version, body)] = title
+            if code in target_codes:
+                if title:
+                    out[code] = title
+    # Bach Mai sometimes records WHO four-character categories that are not
+    # independently billable in ICD-10-CM.  Using the official three-character
+    # parent title is clinically meaningful and safer than a fabricated label.
+    for code in target_codes.difference(out):
+        version, _, body = code.partition(":")
+        parent_title = category_titles.get((version, body[:3]))
+        if parent_title:
+            out[code] = f"{parent_title} (category {body})"
     return out
 
 

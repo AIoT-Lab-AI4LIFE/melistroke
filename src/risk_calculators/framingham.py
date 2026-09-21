@@ -155,21 +155,54 @@ class FraminghamStrokeCalculator(StrokeRiskCalculator):
         sex = patient_data.get("sex")
         systolic_bp = patient_data.get("systolic_bp")
 
+        # Age and sex establish whether the patient belongs to the published
+        # population; SBP is then a required scoring field within that group.
         missing = []
         if age is None:
             missing.append("age")
         if sex not in {"male", "female"}:
             missing.append("sex")
-        if systolic_bp is None:
-            missing.append("systolic_bp")
         if missing:
+            return self._result(
+                score=None,
+                risk_score=None,
+                default_pred=None,
+                eligible=False,
+                scorable=False,
+                missing_fields=missing,
+                assumptions=["official_population_eligibility_unknown"],
+            )
+
+        # The published Framingham stroke profile is a primary-prevention,
+        # 10-year score for people aged 55--84 who are stroke-free at baseline.
+        # Applying the point table outside that population (or inventing an
+        # extra prior-stroke term) is not the published formula.
+        if not 55 <= float(age) <= 84:
+            return self._result(
+                score=None,
+                risk_score=None,
+                default_pred=None,
+                eligible=False,
+                scorable=False,
+                assumptions=["official_population_age_55_to_84"],
+            )
+        if patient_data.get("prior_stroke", patient_data.get("prior_stroke_tia", False)):
+            return self._result(
+                score=None,
+                risk_score=None,
+                default_pred=None,
+                eligible=False,
+                scorable=False,
+                assumptions=["official_population_stroke_free_at_baseline"],
+            )
+        if systolic_bp is None:
             return self._result(
                 score=None,
                 risk_score=None,
                 default_pred=None,
                 eligible=True,
                 scorable=False,
-                missing_fields=missing,
+                missing_fields=["systolic_bp"],
             )
 
         treated = bool(patient_data.get("hypertension_treatment", False))
@@ -177,12 +210,19 @@ class FraminghamStrokeCalculator(StrokeRiskCalculator):
         lvh_known = patient_data.get("lvh")
         assumptions = []
 
+        if not patient_data.get("hypertension_treatment_documented", False):
+            assumptions.append("antihypertensive_treatment_undocumented_assumed_untreated")
+        elif patient_data.get("hypertension_treatment_inferred_from_note", False):
+            assumptions.append("antihypertensive_name_in_latest_note_assumed_current_treatment")
+
         if current_smoker is None:
             current_smoker = False
             assumptions.append("smoking_undocumented_assumed_noncurrent")
         if lvh_known is None:
             lvh_known = False
             assumptions.append("lvh_unobserved_assumed_absent")
+        elif not lvh_known:
+            assumptions.append("ecg_lvh_unobserved_assumed_absent")
 
         age_points = _lookup_points(age, MALE_AGE_POINTS if sex == "male" else FEMALE_AGE_POINTS)
         sbp_table = _resolve_sbp_table(sex=sex, treated=treated)
@@ -196,11 +236,9 @@ class FraminghamStrokeCalculator(StrokeRiskCalculator):
         if patient_data.get("cardiovascular_disease", False):
             points += 4 if sex == "male" else 2
         if patient_data.get("atrial_fibrillation", False):
-            points += 4
+            points += 4 if sex == "male" else 6
         if lvh_known:
             points += 5
-        if patient_data.get("prior_stroke_tia", False):
-            points += 6
 
         risk = _lookup_risk(points, MALE_RISK_TABLE if sex == "male" else FEMALE_RISK_TABLE)
         components = {
@@ -211,7 +249,6 @@ class FraminghamStrokeCalculator(StrokeRiskCalculator):
             "current_smoker": current_smoker,
             "cardiovascular_disease": bool(patient_data.get("cardiovascular_disease", False)),
             "atrial_fibrillation": bool(patient_data.get("atrial_fibrillation", False)),
-            "prior_stroke_tia": bool(patient_data.get("prior_stroke_tia", False)),
             "lvh": bool(lvh_known),
             "total_points": points,
         }

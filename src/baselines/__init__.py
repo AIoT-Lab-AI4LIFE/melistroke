@@ -408,6 +408,7 @@ def fit_view_encoder(
         adapter = KEDGNFeatureAdapter(
             feature_names=feature_names,
             patients_jsonl=data_cfg.get("patients_jsonl"),
+            icd_descriptions_path=data_cfg.get("icd_descriptions_path"),
             include_icd=bool(model_cfg.get("include_icd", True)),
             include_labs=bool(model_cfg.get("include_labs", True)),
             include_omr=bool(model_cfg.get("include_omr", has_omr)),

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 
 import numpy as np
@@ -14,7 +15,7 @@ from src.haced.benchmark import (
     HACEDDataset,
     HACEDTrainer,
     build_haced_model,
-    compute_lab_stats,
+    resolve_lab_stats,
     load_haced_bundle,
     select_records_view,
     load_rationale_map,
@@ -25,8 +26,10 @@ from src.haced.multihorizon import (
     resolve_horizon_keys,
     save_multihorizon_metrics,
     save_multihorizon_summary,
+    save_oof_summary,
 )
 from src.haced.utils import set_seed, setup_logger
+from src.haced.checkpoints import load_haced_checkpoint, load_haced_transfer_checkpoint
 
 
 def deep_merge(base: dict, override: dict) -> dict:
@@ -43,6 +46,26 @@ def deep_merge(base: dict, override: dict) -> dict:
         else:
             out[key] = value
     return out
+
+
+def apply_cv_profile(config: dict, profile_name: str | None) -> str | None:
+    """Layer a named CV profile without changing the legacy one-fold default."""
+
+    profiles = config.get("cv_profiles") or {}
+    selected = profile_name or config.get("default_cv_profile")
+    if not profiles:
+        if selected:
+            raise ValueError(f"CV profile '{selected}' requested, but config has no cv_profiles block.")
+        return None
+    if selected is None:
+        selected = next(iter(profiles))
+    if selected not in profiles:
+        raise ValueError(f"CV profile '{selected}' not found. Available: {sorted(profiles)}")
+    profile = dict(profiles[selected] or {})
+    profile.pop("run_suffix", None)
+    config["cv"] = deep_merge(config.get("cv", {}), profile)
+    config["_cv_profile"] = str(selected)
+    return str(selected)
 
 
 def align_meta(meta_df, labels, masks, horizon_keys):
@@ -81,8 +104,10 @@ def main(
     epochs: int | None = None,
     batch_size: int | None = None,
     cv_strategy: str | None = None,
+    cv_profile: str | None = None,
     resume: bool = False,
     resume_path: str | None = None,
+    init_checkpoint: str | None = None,
     seed: int | None = None,
 ):
     with open(config_path, "r") as f:
@@ -90,9 +115,6 @@ def main(
 
     if max_samples is not None:
         config.setdefault("data", {})["max_samples"] = int(max_samples)
-    if cv_strategy is not None:
-        config.setdefault("cv", {})["strategy"] = str(cv_strategy)
-
     if "experiments" in config:
         blocks = config["experiments"] or {}
         exp_key = experiment or config.get("default_experiment")
@@ -109,10 +131,39 @@ def main(
             if section in exp_cfg:
                 config[section] = deep_merge(config.get(section, {}), exp_cfg[section])
         exp_name = str(exp_cfg.get("run_name", exp_key))
+        execution = str(exp_cfg.get("execution", "")).strip().lower()
+        if execution == "checkpoint_eval":
+            raise ValueError(
+                f"Experiment '{exp_key}' is checkpoint-only evaluation, not training. "
+                "Run it with tools/evaluate_multihorizon_checkpoint.py "
+                f"--config {config_path} --experiment {exp_key} --cv-profile five_fold "
+                "--all-folds."
+            )
+        if execution and execution not in {"train_init_checkpoint", "train_from_scratch"}:
+            raise ValueError(
+                f"Unsupported execution mode '{execution}' for run_haced.py."
+            )
+        if execution == "train_init_checkpoint" and not config.get("training", {}).get("init_checkpoint"):
+            raise ValueError(
+                f"Experiment '{exp_key}' requires training.init_checkpoint."
+            )
+        if execution == "train_from_scratch" and config.get("training", {}).get("init_checkpoint"):
+            raise ValueError(
+                f"Experiment '{exp_key}' is configured for scratch training but has "
+                "training.init_checkpoint set."
+            )
     else:
         exp_name = experiment or config.get("run_name", "HACED")
         if "model" not in config or "training" not in config:
             raise ValueError("A HACED config must define top-level model and training sections.")
+
+    selected_cv_profile = apply_cv_profile(config, cv_profile)
+    if cv_strategy is not None:
+        config.setdefault("cv", {})["strategy"] = str(cv_strategy)
+    if selected_cv_profile:
+        suffix = str((config.get("cv_profiles", {}).get(selected_cv_profile) or {}).get("run_suffix", ""))
+        if suffix and not exp_name.endswith(suffix):
+            exp_name = f"{exp_name}{suffix}"
 
     if seed is not None:
         base_seed = int(config["cv"].get("random_state", 42))
@@ -132,6 +183,8 @@ def main(
         config["training"]["resume_path"] = str(resume_path)
     elif resume:
         config["training"]["resume_path"] = "auto"
+    if init_checkpoint is not None:
+        config["training"]["init_checkpoint"] = str(init_checkpoint)
 
     horizon_keys = resolve_horizon_keys(config)
     num_horizons = len(horizon_keys)
@@ -180,29 +233,41 @@ def main(
     n_folds = int(config["cv"].get("n_folds", 1))
     end_fold = n_folds if end_fold is None else int(end_fold)
     split_y = y[:, -1].astype(np.int64)
+    stratified_grouped = str(config["cv"].get("strategy", "")).lower() == "stratified_grouped"
+    cv_labels = y if stratified_grouped else split_y
     all_test_metrics = []
 
     for fold in iter_grouped_cv_splits(
-        y=split_y,
+        y=cv_labels,
         groups=bundle.groups,
         n_folds=n_folds,
         val_ratio=float(config["cv"].get("val_ratio", 0.1)),
         random_state=int(config["cv"]["random_state"]),
         strategy=str(config["cv"].get("strategy", "fixed_split")),
         split_path=config["cv"].get("split_path"),
+        masks=y_masks if stratified_grouped else None,
     ):
         if fold.fold_id < int(start_fold) or fold.fold_id > end_fold:
             logger.info(f"Skipping fold {fold.fold_id}/{n_folds}")
             continue
         logger.info(f"\n=== FOLD {fold.fold_id}/{n_folds} ===")
         logger.info(f"Split sizes | train={len(fold.train_idx)} | val={len(fold.val_idx)} | test={len(fold.test_idx)}")
+        logger.info(
+            f"Test observed={y_masks[fold.test_idx].sum(axis=0).astype(int).tolist()} | "
+            f"positive={(y[fold.test_idx] * y_masks[fold.test_idx]).sum(axis=0).astype(int).tolist()}"
+        )
         logger.info(f"Train pos_weight={compute_pos_weight(y[fold.train_idx], y_masks[fold.train_idx]).round(4).tolist()}")
 
         train_records = select_records(bundle.records, fold.train_idx)
         val_records = select_records(bundle.records, fold.val_idx)
         test_records = select_records(bundle.records, fold.test_idx)
         normalize_labs = bundle.lab_value_key != "z_value"
-        lab_mean, lab_std, lab_counts = compute_lab_stats(train_records, bundle.lab_names, value_key=bundle.lab_value_key)
+        lab_mean, lab_std, lab_counts = resolve_lab_stats(
+            config,
+            train_records,
+            bundle.lab_names,
+            value_key=bundle.lab_value_key,
+        )
         logger.info(
             f"Lab source={bundle.lab_value_key} | normalize_labs={normalize_labs} | "
             f"observed_counts={lab_counts.astype(int).tolist()}"
@@ -225,6 +290,10 @@ def main(
             note_mode=note_mode,
             horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
             time_unit=str(config.get("data", {}).get("time_unit", "days")),
+            icd_source_prefix_size=config.get("data", {}).get("icd_source_prefix_size"),
+            activate_other_for_residual_icd=bool(
+                config.get("data", {}).get("activate_other_for_residual_icd", False)
+            ),
         )
         train_ds = HACEDDataset(
             records=train_records,
@@ -255,6 +324,49 @@ def main(
             demo_input_dim=1 + 2 + len(CANONICAL_RACE_CATEGORIES),
             output_dim=num_horizons,
         )
+        init_path = config.get("training", {}).get("init_checkpoint")
+        if init_path:
+            init_path = os.path.abspath(os.path.expanduser(str(init_path)))
+            if not os.path.exists(init_path):
+                raise FileNotFoundError(f"Initial HACED checkpoint not found: {init_path}")
+            checkpoint = torch.load(init_path, map_location="cpu", weights_only=False)
+            transfer_cfg = dict(config.get("training", {}).get("transfer_adapter", {}) or {})
+            if transfer_cfg.get("enabled"):
+                source_stats_path = os.path.abspath(
+                    os.path.expanduser(str(transfer_cfg.get("source_lab_stats_json", "")))
+                )
+                if not os.path.exists(source_stats_path):
+                    raise FileNotFoundError(
+                        f"Transfer source lab-stat artifact not found: {source_stats_path}"
+                    )
+                with open(source_stats_path, encoding="utf-8") as handle:
+                    source_stats = json.load(handle)
+                expected_lab_names = [str(name) for name in bundle.lab_names]
+                if [str(name) for name in source_stats.get("lab_names", [])] != expected_lab_names:
+                    raise ValueError(
+                        "Transfer source lab names do not match the configured target lab order."
+                    )
+                compatibility = load_haced_transfer_checkpoint(
+                    model,
+                    checkpoint,
+                    source_num_icd_codes=int(transfer_cfg.get("source_num_icd_codes", 257)),
+                    target_num_icd_codes=len(bundle.icd_codes) + int(bundle.include_icd_other_bucket),
+                    num_lab_items=len(bundle.lab_names),
+                    demo_input_dim=1 + 2 + len(CANONICAL_RACE_CATEGORIES),
+                    source_lab_mean=np.asarray(source_stats["mean"], dtype=np.float32),
+                    source_lab_std=np.asarray(source_stats["std"], dtype=np.float32),
+                    target_lab_mean=lab_mean,
+                    target_lab_std=lab_std,
+                    strict=True,
+                )
+            else:
+                compatibility = load_haced_checkpoint(model, checkpoint, strict=True)
+            logger.info(
+                f"Initialized HACED weights from {init_path} | "
+                f"renamed={len(compatibility['renamed'])} "
+                f"ignored={len(compatibility['ignored'])} "
+                f"adapted={len(compatibility.get('adapted', []))}"
+            )
         log_param_counts(logger, model)
         trainer = HACEDTrainer(
             model=model,
@@ -278,6 +390,17 @@ def main(
     summary = save_multihorizon_summary(all_test_metrics, output_dir)
     if summary:
         logger.info("Final HACED multi-horizon summary saved.")
+    if n_folds > 1 and len(all_test_metrics) == n_folds:
+        oof_metrics = save_oof_summary(
+            os.path.join(output_dir, "predictions"),
+            output_dir,
+            horizon_keys,
+            n_folds,
+        )
+        logger.info(
+            f"OOF summary saved | samples={oof_metrics['macro']['samples']} "
+            f"macro_AUPRC={oof_metrics['macro']['macro_AUPRC']:.4f}"
+        )
 
 
 if __name__ == "__main__":
@@ -290,6 +413,12 @@ if __name__ == "__main__":
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--cv-strategy", type=str, default=None)
+    parser.add_argument(
+        "--cv-profile",
+        type=str,
+        default=None,
+        help="Named cv_profiles entry in the config, e.g. one_fold or five_fold.",
+    )
     parser.add_argument(
         "--seed",
         type=int,
@@ -308,6 +437,16 @@ if __name__ == "__main__":
         default=None,
         help="Explicit checkpoint path to resume from. Overrides --resume auto-detection.",
     )
+    parser.add_argument(
+        "--init-checkpoint",
+        type=str,
+        default=None,
+        help=(
+            "Load model weights before training without restoring optimizer, scheduler, "
+            "epoch, or early-stopping state. Use this for HACED fine-tuning; use --resume-path "
+            "only to continue an interrupted internal run."
+        ),
+    )
     args = parser.parse_args()
     main(
         args.config,
@@ -318,7 +457,9 @@ if __name__ == "__main__":
         epochs=args.epochs,
         batch_size=args.batch_size,
         cv_strategy=args.cv_strategy,
+        cv_profile=args.cv_profile,
         resume=args.resume,
         resume_path=args.resume_path,
+        init_checkpoint=args.init_checkpoint,
         seed=args.seed,
     )

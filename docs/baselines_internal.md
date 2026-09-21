@@ -1,35 +1,56 @@
-# Baselines on the Internal Benchmark
+# Baselines for Internal Stroke Admission-v3
 
-`run_baselines.py` runs the paper's comparison methods against the internal cohort using the HACED harness itself: `load_haced_bundle`, `HACEDDataset`, `iter_grouped_cv_splits`, `MaskedMultiHorizonBCELoss` and `compute_multihorizon_metrics` are shared, so cohort, folds, masking, loss and metrics are identical to a HACED run and the architecture is the only thing that varies. Model code under `src/baselines/` is copied verbatim from `src/sequence/` on the `main` branch; only import paths changed. Forward conventions follow `MultiHorizonSequenceTrainer` on that branch: a tuple output means element zero is the logits, and three-dimensional logits are read at the last valid visit.
+The single comparison config is
+`configs/baselines_stroke_internal_admission_v3.yaml`. It targets the same
+admission-indexed cohort as `configs/haced_stroke_internal_admission.yaml`.
 
-Every baseline lives in one file, `configs/baselines_internal.yaml`. A `defaults` block holds everything the comparison must keep constant and each entry under `baselines:` overrides only its own model section.
+The runner uses the shared HACED loader, dataset, masked multi-horizon BCE,
+metrics, and `stratified_grouped` splitter. Direct verification gives 2,579
+samples from 1,466 patients, test-fold sizes 516/516/516/516/515, and identical
+train/validation/test indices for every fold. Only the architecture and its
+published architecture-specific optimization settings vary.
 
-## Ported
+## Learned comparators
 
-| Baseline | Source on `main` | Notes | Modality |
-|---|---|---|---|
-| LSTM | `src/sequence/model.py` | packed sequence, static concat | structured |
-| HiTANet | `src/sequence/hitanet.py` | local/global time attention | structured |
-| ODE-GAT | `src/sequence/ode_gat.py` | needs `torchdiffeq`, fixed-step `rk4`, feature-correlation graph estimated on training folds only | structured |
-| TFT-BCE | `src/sequence/additional_baselines.py` | reuses this branch's `HiTANetStructuredEncoder` and `ClinicalNoteEncoder` | multimodal |
+| Name | Modalities | Special handling |
+|---|---|---|
+| LSTM | ICD, labs, demographics, time | Packed recurrent sequence |
+| HiTANet | ICD, labs, demographics, time | Local/global time attention |
+| ODE-GAT | ICD, labs, demographics, time | Feature graph estimated on the training fold only |
+| GT-BEHRT | ICD, labs, demographics, time | Quantile/token vocabulary fit on the training fold only |
+| KEDGN | ICD, labs, demographics, time | Train-fold normalization; semantic embeddings use all 487 English ICD titles from MIMIC's dictionary and are cached |
+| ETHOS | ICD, labs, demographics, time | Train-fold tokenizer and stage-1 prefix-LM pretraining |
+| CARER | Above plus English notes | Patient-level note branch, no generated rationale |
+| TFT-BCE | Above plus English notes | Visit-level note branch |
 
-The structured channels are flattened to one `(B, T, F)` matrix in the order diagnoses, laboratory values, laboratory observation mask. The mask is a feature because an unmeasured lab is not a measured zero. `times` is the reverse time-to-last-visit channel, which is what HiTANet's time projector expects.
+HACED-specific pair ranking, gate-prior, and monotonic penalties are disabled
+for the baselines. They are method contributions, not shared task settings.
+Structured-only and note-reading rows should be identified separately in any
+comparison because their information access differs.
 
-## Not yet ported
+## Commands
 
-Four of the eight rows in Table 1 need an input view the shared harness does not produce, so each needs its own adapter before it can be run:
+```bash
+python run_baselines.py \
+  --config configs/baselines_stroke_internal_admission_v3.yaml \
+  --list
 
-- **GT-BEHRT** (`gt_behrt.py`, `gt_behrt_dataset.py`) expects per-visit node graphs with age, time, type and position identifiers. The visit tokenizer has to be ported and re-fitted on the internal ICD vocabulary.
-- **KEDGN** (`kedgn.py`, `kedgn_dataset.py`) expects variable-level irregular series plus 768-dimensional language-model embeddings of each variable name. The MIMIC cache under `data/stroke_prediction_standard_v2_1/kedgn_semantics/` does not cover the internal channel names, so the embeddings must be regenerated.
-- **ETHOS** (`ethos_model.py`, `ethos_tokenizer.py`, `ethos_dataset.py`) consumes an event-token stream built by a tokenizer written against MIMIC event tables.
-- **CARER** (`carer-pipeline/models/carer.py`) reads LLM-generated clinical rationales. None exist for Vietnamese notes, and generating them is a separate data-collection step, not an adaptation.
+python run_baselines.py \
+  --config configs/baselines_stroke_internal_admission_v3.yaml \
+  --baseline lstm
+```
 
-## Fairness caveats to carry into any table
+Replace `lstm` with `hitanet`, `ode_gat`, `gt_behrt`, `kedgn`, `ethos`,
+`carer`, or `tft_bce`. A safe one-fold smoke command is:
 
-Two settings deliberately differ from `configs/haced_internal.yaml` and must be stated wherever these numbers appear.
+```bash
+python run_baselines.py \
+  --config configs/baselines_stroke_internal_admission_v3.yaml \
+  --baseline ethos --max-samples 120 --pretrain-epochs 1 \
+  --epochs 1 --start-fold 1 --end-fold 1
+```
 
-The monotonic penalty, the hard-negative ranking loss and the gate prior are all set to zero for baselines. They are HACED contributions, not part of the shared task definition.
-
-Only TFT-BCE reads clinical notes, matching the paper. On this cohort that distinction dominates everything else: removing notes drops HACED from 0.646 to 0.552 AUROC at ninety days, close to chance. Structured-only rows are therefore not comparable to HACED with notes. Report a structured-only table (LSTM, HiTANet, ODE-GAT, plus `HACED_nonotes` and the logistic-regression floor) separately from a multimodal table (TFT-BCE against full HACED).
-
-Seed variance on this cohort is large, 0.032 AUROC at seven days. Any baseline compared against the three-seed HACED ensemble must also be run with three seeds and pooled the same way, otherwise the ranking is an artefact.
+Smoke outputs receive a `_smoke` suffix and cannot overwrite full runs. Full
+five-fold results are written under
+`results/haced/stroke_internal_admission_v3/<run_name>` and include fold
+metrics/predictions plus pooled OOF metrics and predictions.

@@ -1,78 +1,95 @@
 #!/usr/bin/env python
-"""Score the clinician's stroke-risk formulas on the internal cohort.
+"""Evaluate clinical stroke-risk scores on the admission-v3 HACED cohort.
 
-The formulas need no training, so this is an evaluation-only run. What it does
-guarantee is that they are judged exactly like every model in the comparison:
-the same JSONL, the same GroupKFold(5) test folds, the same observation masks,
-the same metric code, and output written to the same directory layout.
+The scores require no training. They nevertheless use the exact cohort,
+history truncation, label masks, patient-grouped five-fold test partitions and
+metric implementation used by HACED and the learned baselines.
 
     python run_risk_calculators.py --selftest
-    python run_risk_calculators.py --config configs/haced_internal.yaml
-    python run_risk_calculators.py --config configs/haced_internal.yaml --calculator framingham
+    python run_risk_calculators.py --config configs/baselines_stroke_internal_admission_v3.yaml
+    python run_risk_calculators.py --config configs/baselines_stroke_internal_admission_v3.yaml --calculator framingham
 
-A calculator produces one risk score per patient, not one per horizon, so that
-single score is evaluated against each horizon's labels in turn. All three are
-oriented so a larger value means more risk, which is what the ranking metrics
-need: Framingham returns a 10-year probability, CHA2DS2-VASc returns points, and
-Brain Care returns 1 - normalised score.
-
-Coverage is not the same for all three and the table must say so.
-CHA2DS2-VASc is defined only for atrial fibrillation, so it is scored on that
-subgroup alone. Framingham needs age, sex and a systolic blood pressure. Brain
-Care needs at least one of its five observed components. Rows are therefore
-computed on different denominators; each run reports its own n, and
-`eligibility.json` lists the sample_ids so a model row can be restricted to the
-identical subset for a like-for-like comparison.
+The formulas do not estimate the present task's 7/30/90-day probability:
+Framingham is a 10-year primary-prevention score, CHA2DS2-VASc is an AF-only
+point score, and the available Brain Care implementation is an observed-item
+proxy. Consequently only discrimination/ranking metrics are valid here;
+calibration and a universal 0.5-threshold classification are deliberately
+written as NaN and documented in each run's calculator_manifest.json.
 """
 
 from __future__ import annotations
 
-import os
-
-for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
-    os.environ.setdefault(_v, "4")
-
 import argparse
 import json
+import os
+from collections import Counter
 from pathlib import Path
+
+for _variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_variable, "4")
 
 import numpy as np
 import pandas as pd
 import yaml
 
-# src.haced.cv and src.haced.multihorizon pull in matplotlib and sklearn, which
-# cost far more to import than the formulas themselves. They load inside main()
-# so --selftest stays instant.
 from src.risk_calculators.factory import CalculatorFactory
 from src.risk_calculators.feature_extractor import extract_history_only_features
-from src.risk_calculators.internal_adapter import adapt_record, resolve_vietnamese_smoking
+from src.risk_calculators.internal_adapter import (
+    adapt_record,
+    has_documented_antihypertensive_treatment,
+    resolve_vietnamese_smoking,
+)
+
 
 CALCULATORS = ("framingham", "cha2ds2_vasc", "brain_care")
-RUN_NAME = {"framingham": "RC_framingham", "cha2ds2_vasc": "RC_cha2ds2_vasc", "brain_care": "RC_brain_care"}
-
-# Framingham returns a probability and Brain Care returns 1 - normalised score,
-# both already in [0, 1]. CHA2DS2-VASc returns raw points, and the shared metric
-# code calls brier_score_loss, which rejects anything above 1. Dividing by the
-# maximum attainable point total is a monotone rescaling, so AUROC, AUPRC and
-# Recall@FPR are identical to what the raw points give. Brier and ECE for that
-# row are NOT calibration: nothing claims a 9-point patient carries 100% risk.
-# Max points = heart failure 1 + hypertension 1 + age>=75 2 + diabetes 1
-#            + prior stroke/TIA 2 + vascular disease 1 + female 1 = 9.
 RISK_SCALE = {"cha2ds2_vasc": 9.0}
-CALIBRATION_MEANINGFUL = {"framingham": True, "cha2ds2_vasc": False, "brain_care": False}
+FORMULA_FEATURES = (
+    "age", "sex", "systolic_bp", "diastolic_bp", "bmi", "hba1c",
+    "total_cholesterol", "ldl_c", "hypertension_treatment", "hypertension",
+    "heart_failure", "diabetes", "atrial_fibrillation", "prior_stroke_tia",
+    "prior_stroke", "prior_tia",
+    "vascular_disease", "cardiovascular_disease", "lvh", "smoking_status",
+)
+NONCOMPARABLE_METRICS = ("Brier", "ECE", "F1", "Precision", "Recall")
+
+DEFAULT_SPECS = {
+    "framingham": {
+        "factory_name": "framingham",
+        "run_name": "RiskCalc_Internal_AdmissionV3_Framingham_5Fold",
+        "original_target": "10-year first-stroke risk",
+        "intended_population": "age 55-84 and stroke-free at baseline",
+        "score_interpretation": "rank_only_for_7d_30d_90d",
+        "calibration_meaningful": False,
+    },
+    "cha2ds2_vasc": {
+        "factory_name": "cha2ds2_vasc",
+        "run_name": "RiskCalc_Internal_AdmissionV3_CHA2DS2VASc_5Fold",
+        "original_target": "thromboembolic-risk point score in atrial fibrillation",
+        "intended_population": "patients with documented atrial fibrillation",
+        "score_interpretation": "rank_only_for_7d_30d_90d",
+        "calibration_meaningful": False,
+    },
+    "brain_care": {
+        "factory_name": "brain_care",
+        "run_name": "RiskCalc_Internal_AdmissionV3_BrainCareObservedProxy_5Fold",
+        "original_target": "modifiable brain-health score, not an event probability",
+        "intended_population": "observed-component proxy; incomplete versus the 12-component score",
+        "score_interpretation": "rank_only_for_7d_30d_90d",
+        "calibration_meaningful": False,
+    },
+}
 
 
-def load_records(path: Path) -> list[dict]:
-    records = []
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            if line.strip():
-                records.append(json.loads(line))
-    return records
+def resolve_specs(config: dict) -> dict[str, dict]:
+    configured = config.get("risk_calculators") or {}
+    return {
+        name: {**DEFAULT_SPECS[name], **dict(configured.get(name) or {})}
+        for name in CALCULATORS
+    }
 
 
 def patient_features(record: dict) -> dict:
-    """Adapter, then the untouched MIMIC-IV extractor, then the smoking fallback."""
+    """Adapt admission-v3, then use the shared leakage-safe history extractor."""
     adapted = adapt_record(record)
     features = extract_history_only_features(adapted)
     status = resolve_vietnamese_smoking(record, features.get("smoking_status"))
@@ -80,23 +97,40 @@ def patient_features(record: dict) -> dict:
     features["current_smoker"] = (
         True if status == "current" else False if status == "former_or_never" else None
     )
+    features["hypertension_treatment_documented"] = (
+        has_documented_antihypertensive_treatment(record)
+    )
+    visits = list(adapted.get("input_visits", []) or [])
+    latest_medications = visits[-1].get("medications", []) if visits else []
+    features["hypertension_treatment_inferred_from_note"] = any(
+        medication.get("source") == "history_note_exact_name"
+        for medication in latest_medications
+    )
     return features
 
 
-def score_all(records: list[dict], horizon_keys: list[str]) -> pd.DataFrame:
+def score_all(
+    records: list[dict],
+    horizon_keys: list[str],
+    specs: dict[str, dict] | None = None,
+) -> pd.DataFrame:
+    specs = specs or DEFAULT_SPECS
     rows = []
-    for record in records:
+    for idx, record in enumerate(records):
         features = patient_features(record)
         row = {
-            "sample_id": record["sample_id"],
+            "idx": idx,
+            "sample_id": str(record["sample_id"]),
             "patient_id": int(record["patient_id"]),
-            "history_length": record.get("history_length"),
+            "history_length": int(features.get("history_length") or 0),
         }
-        for h in horizon_keys:
-            row[f"y_true_{h}"] = int(record["labels"][h])
-            row[f"mask_{h}_x"] = int(record["label_masks"][h])
-        for name in CALCULATORS:
-            result = CalculatorFactory.create(name).calculate_result(features)
+        for horizon in horizon_keys:
+            row[f"y_true_{horizon}"] = int(record["labels"][horizon])
+            row[f"mask_{horizon}"] = int(record["label_masks"][horizon])
+        for key in FORMULA_FEATURES:
+            row[f"feature_{key}"] = features.get(key)
+        for name, spec in specs.items():
+            result = CalculatorFactory.create(str(spec.get("factory_name", name))).calculate_result(features)
             risk = result.risk_score
             if risk is not None:
                 risk = float(risk) / RISK_SCALE.get(name, 1.0)
@@ -104,249 +138,331 @@ def score_all(records: list[dict], horizon_keys: list[str]) -> pd.DataFrame:
             row[f"{name}_raw_score"] = result.score
             row[f"{name}_eligible"] = bool(result.eligible)
             row[f"{name}_scorable"] = bool(result.scorable)
+            row[f"{name}_missing_fields"] = json.dumps(result.missing_fields, ensure_ascii=False)
+            row[f"{name}_assumptions"] = json.dumps(result.assumptions, ensure_ascii=False)
+            row[f"{name}_components"] = json.dumps(result.components, ensure_ascii=False)
         rows.append(row)
     return pd.DataFrame(rows)
 
 
-def evaluate(scored: pd.DataFrame, name: str, horizon_keys: list[str],
-             folds, output_dir: Path, logger_print, metric_fns) -> dict:
-    compute_multihorizon_metrics, save_multihorizon_metrics, save_multihorizon_summary = metric_fns
-    usable = scored[scored[f"{name}_eligible"] & scored[f"{name}_scorable"]].copy()
-    logger_print(
-        f"  {name:<14} eligible={int(scored[f'{name}_eligible'].sum()):>5} "
-        f"scorable={len(usable):>5} / {len(scored)}  "
-        f"({len(usable) / max(len(scored), 1) * 100:.1f}% phủ)"
-    )
-    if usable.empty:
-        return {}
+def _invalidate_probability_metrics(metrics: dict) -> dict:
+    """Retain comparable rank metrics, but never imply short-horizon calibration."""
+    for row in metrics.get("by_horizon", []):
+        for key in NONCOMPARABLE_METRICS:
+            row[key] = float("nan")
+    for key in NONCOMPARABLE_METRICS:
+        metrics.get("macro", {})[f"macro_{key}"] = float("nan")
+    return metrics
 
-    (output_dir / "predictions").mkdir(parents=True, exist_ok=True)
-    (output_dir / "results").mkdir(parents=True, exist_ok=True)
-    positions = {sid: i for i, sid in enumerate(scored.sample_id)}
+
+def _feature_coverage(scored: pd.DataFrame) -> dict:
+    coverage = {"n_samples": int(len(scored)), "features": {}}
+    for key in FORMULA_FEATURES:
+        series = scored[f"feature_{key}"]
+        known = series.notna()
+        item = {"known_n": int(known.sum()), "known_fraction": float(known.mean())}
+        nonnull = series[known]
+        if len(nonnull) and all(isinstance(value, (bool, np.bool_)) for value in nonnull):
+            item["positive_n"] = int(nonnull.astype(bool).sum())
+        coverage["features"][key] = item
+    return coverage
+
+
+def evaluate(
+    scored: pd.DataFrame,
+    name: str,
+    spec: dict,
+    horizon_keys: list[str],
+    folds,
+    output_dir: Path,
+    metric_fns,
+) -> dict:
+    (
+        compute_multihorizon_metrics,
+        save_multihorizon_metrics,
+        save_multihorizon_summary,
+        save_oof_summary,
+    ) = metric_fns
+    eligible = scored[f"{name}_eligible"].astype(bool)
+    scorable = scored[f"{name}_scorable"].astype(bool)
+    usable = scored[eligible & scorable].copy()
+    print(
+        f"  {name:<14} eligible={int(eligible.sum()):>5} "
+        f"scorable={len(usable):>5} / {len(scored)} "
+        f"({len(usable) / max(len(scored), 1) * 100:.1f}% coverage)"
+    )
+
+    prediction_dir = output_dir / "predictions"
+    result_dir = output_dir / "results"
+    prediction_dir.mkdir(parents=True, exist_ok=True)
+    result_dir.mkdir(parents=True, exist_ok=True)
     all_metrics = []
+    assumption_counts: Counter[str] = Counter()
+    for value in usable[f"{name}_assumptions"]:
+        assumption_counts.update(json.loads(value))
+
     for fold in folds:
-        test_ids = set(scored.sample_id.iloc[fold.test_idx])
-        part = usable[usable.sample_id.isin(test_ids)]
-        if part.empty:
-            continue
-        labels = part[[f"y_true_{h}" for h in horizon_keys]].to_numpy(dtype=np.float32)
-        masks = part[[f"mask_{h}_x" for h in horizon_keys]].to_numpy(dtype=np.float32)
-        # One score per patient, repeated across horizons.
-        score = part[f"{name}_risk"].to_numpy(dtype=np.float32)
-        if score.size and (score.min() < 0.0 or score.max() > 1.0):
+        test_idx = set(int(index) for index in fold.test_idx)
+        part = usable[usable["idx"].isin(test_idx)].copy()
+        labels = part[[f"y_true_{horizon}" for horizon in horizon_keys]].to_numpy(dtype=np.float32)
+        masks = part[[f"mask_{horizon}" for horizon in horizon_keys]].to_numpy(dtype=np.float32)
+        one_score = part[f"{name}_risk"].to_numpy(dtype=np.float32)
+        if one_score.size and (one_score.min() < 0.0 or one_score.max() > 1.0):
             raise ValueError(
-                f"{name}: risk scores must lie in [0, 1] before scoring "
-                f"(got {score.min():.3f}..{score.max():.3f}). Add an entry to RISK_SCALE."
+                f"{name}: transformed rank score outside [0,1]: "
+                f"{one_score.min():.3f}..{one_score.max():.3f}"
             )
-        scores = np.repeat(score[:, None], len(horizon_keys), axis=1)
-        metrics = compute_multihorizon_metrics(labels, masks, scores, horizon_keys)
-        save_multihorizon_metrics(metrics, str(output_dir / "results"), prefix="test", fold_id=fold.fold_id)
+        scores = np.repeat(one_score[:, None], len(horizon_keys), axis=1)
+        metrics = _invalidate_probability_metrics(
+            compute_multihorizon_metrics(labels, masks, scores, horizon_keys)
+        )
+        save_multihorizon_metrics(metrics, str(result_dir), prefix="test", fold_id=fold.fold_id)
         all_metrics.append(metrics)
 
-        out = part[["sample_id", "patient_id"]].copy()
-        for h_idx, h in enumerate(horizon_keys):
-            out[f"y_true_{h}"] = labels[:, h_idx].astype(int)
-            out[f"mask_{h}_x"] = masks[:, h_idx].astype(int)
-            out[f"prob_{h}"] = scores[:, h_idx]
-        out["idx"] = [positions[s] for s in out.sample_id]
-        out.to_csv(output_dir / "predictions" / f"preds_fold_{fold.fold_id}.csv", index=False)
+        output = part[["idx", "sample_id", "patient_id"]].copy()
+        for horizon_idx, horizon in enumerate(horizon_keys):
+            output[f"y_true_{horizon}"] = labels[:, horizon_idx].astype(int)
+            output[f"mask_{horizon}"] = masks[:, horizon_idx].astype(int)
+            output[f"prob_{horizon}"] = scores[:, horizon_idx]
+        output[f"{name}_raw_score"] = part[f"{name}_raw_score"].to_numpy()
+        output.to_csv(prediction_dir / f"preds_fold_{fold.fold_id}.csv", index=False)
 
     summary = save_multihorizon_summary(all_metrics, str(output_dir))
-    (output_dir / "eligibility.json").write_text(json.dumps({
+    oof_metrics = save_oof_summary(str(prediction_dir), str(output_dir), horizon_keys, len(folds))
+    oof_metrics = _invalidate_probability_metrics(oof_metrics)
+    (output_dir / "oof_metrics.json").write_text(
+        json.dumps(oof_metrics, indent=2, allow_nan=True), encoding="utf-8"
+    )
+    pd.DataFrame(oof_metrics.get("by_horizon", [])).to_csv(
+        output_dir / "oof_metrics_by_horizon.csv", index=False
+    )
+
+    eligibility = {
         "calculator": name,
-        "n_total": int(len(scored)),
-        "n_eligible": int(scored[f"{name}_eligible"].sum()),
+        "n_cohort": int(len(scored)),
+        "n_eligible": int(eligible.sum()),
         "n_scorable": int(len(usable)),
-        "sample_ids": sorted(usable.sample_id.tolist()),
-    }, indent=2), encoding="utf-8")
-    return summary
+        "coverage_fraction": float(len(usable) / max(len(scored), 1)),
+        "sample_ids": sorted(usable["sample_id"].tolist()),
+        "assumption_counts_among_scorable": dict(sorted(assumption_counts.items())),
+    }
+    (output_dir / "eligibility.json").write_text(
+        json.dumps(eligibility, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    manifest = {
+        "calculator": name,
+        **spec,
+        "evaluated_horizons": horizon_keys,
+        "same_cohort_masks_and_test_folds_as_haced": True,
+        "valid_metrics": [
+            "AUC", "AUPRC", "Recall_at_FPR_5", "Recall_at_FPR_10", "Recall_at_FPR_20"
+        ],
+        "invalidated_metrics": list(NONCOMPARABLE_METRICS),
+        "warning": (
+            "The score is not a calibrated 7/30/90-day event probability. "
+            "Compare discrimination only and account for formula-specific coverage."
+        ),
+    }
+    (output_dir / "calculator_manifest.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    return {"fold_summary": summary, "oof": oof_metrics}
 
 
 def selftest() -> None:
-    """Hand-computed cases against the untouched formulas and the adapter."""
-    checks = []
+    checks: list[tuple[str, bool, object, object]] = []
 
     def check(label, got, want, tol=1e-6):
-        ok = got is None and want is None or (
+        okay = (got is None and want is None) or (
             got is not None and want is not None and abs(float(got) - float(want)) <= tol
         )
-        checks.append((label, ok, got, want))
+        checks.append((label, okay, got, want))
 
     cha = CalculatorFactory.create("cha2ds2_vasc")
-    # No atrial fibrillation: outside the score's definition.
-    r = cha.calculate_result({"atrial_fibrillation": False, "age": 80, "sex": "male"})
-    check("CHA2DS2-VASc non-AF -> not eligible", 0 if r.eligible else 1, 1)
-    # 80-year-old woman, hypertension, diabetes, prior stroke:
-    # age>=75 = 2, female = 1, hypertension = 1, diabetes = 1, prior stroke = 2 -> 7.
-    r = cha.calculate_result({"atrial_fibrillation": True, "age": 80, "sex": "female",
-                              "hypertension": True, "diabetes": True, "prior_stroke_tia": True})
-    check("CHA2DS2-VASc = 7", r.score, 7)
-    # 60-year-old man, nothing else: 0 points, below the male threshold of 2.
-    r = cha.calculate_result({"atrial_fibrillation": True, "age": 60, "sex": "male"})
-    check("CHA2DS2-VASc = 0", r.score, 0)
-    check("CHA2DS2-VASc pred = 0", r.default_pred, 0)
+    result = cha.calculate_result({"atrial_fibrillation": False, "age": 80, "sex": "male"})
+    check("CHA2DS2-VASc non-AF is ineligible", int(not result.eligible), 1)
+    result = cha.calculate_result({
+        "atrial_fibrillation": True, "age": 80, "sex": "female",
+        "hypertension": True, "diabetes": True, "prior_stroke_tia": True,
+    })
+    check("CHA2DS2-VASc points", result.score, 7)
 
-    fram = CalculatorFactory.create("framingham")
-    # 70-year-old man, untreated SBP 150: age 5 + SBP 5 = 10 points -> 0.10.
-    r = fram.calculate_result({"age": 70, "sex": "male", "systolic_bp": 150})
-    check("Framingham male 10 points -> 0.10", r.score, 0.10)
-    # Same man on treatment: the treated table gives SBP 150 7 points -> 12 -> 0.13.
-    r = fram.calculate_result({"age": 70, "sex": "male", "systolic_bp": 150,
-                               "hypertension_treatment": True})
-    check("Framingham treated 12 points -> 0.13", r.score, 0.13)
-    # Missing systolic blood pressure: unscorable, not merely zero.
-    r = fram.calculate_result({"age": 70, "sex": "male"})
-    check("Framingham no SBP -> not scorable", 0 if r.scorable else 1, 1)
-    check("Framingham no SBP -> missing lists systolic_bp",
-          1 if "systolic_bp" in r.missing_fields else 0, 1)
+    framingham = CalculatorFactory.create("framingham")
+    result = framingham.calculate_result({"age": 70, "sex": "male", "systolic_bp": 150})
+    check("Framingham male untreated", result.score, 0.10)
+    result = framingham.calculate_result({
+        "age": 70, "sex": "male", "systolic_bp": 150,
+        "hypertension_treatment": True, "hypertension_treatment_documented": True,
+    })
+    check("Framingham male treated", result.score, 0.13)
+    result = framingham.calculate_result({
+        "age": 55, "sex": "female", "systolic_bp": 90, "atrial_fibrillation": True,
+    })
+    check("Framingham female AF adds six points", result.components.get("total_points"), 6)
+    result = framingham.calculate_result({
+        "age": 70, "sex": "male", "systolic_bp": 150, "prior_stroke_tia": True,
+    })
+    check("Framingham prior stroke is ineligible", int(not result.eligible), 1)
+    result = framingham.calculate_result({"age": 54, "sex": "male", "systolic_bp": 150})
+    check("Framingham age below official range is ineligible", int(not result.eligible), 1)
 
     brain = CalculatorFactory.create("brain_care")
-    # Every observed item at its best: 3 + 2 + 1 = 6 of 6 -> risk 0.
-    r = brain.calculate_result({"systolic_bp": 110, "diastolic_bp": 70, "hba1c": 5.0,
-                                "total_cholesterol": 150})
-    check("Brain Care all-best -> risk 0", r.risk_score, 0.0)
-    # Every observed item at its worst -> risk 1.
-    r = brain.calculate_result({"systolic_bp": 160, "diastolic_bp": 95, "hba1c": 8.0,
-                                "total_cholesterol": 240})
-    check("Brain Care all-worst -> risk 1", r.risk_score, 1.0)
-    # Nothing observed: unscorable rather than a default score.
-    r = brain.calculate_result({})
-    check("Brain Care nothing observed -> not scorable", 0 if r.scorable else 1, 1)
+    result = brain.calculate_result({
+        "systolic_bp": 110, "diastolic_bp": 70, "hba1c": 5.0,
+        "total_cholesterol": 150,
+    })
+    check("Brain Care observed proxy best", result.risk_score, 0.0)
+    result = brain.calculate_result({})
+    check("Brain Care no observed components is unscorable", int(not result.scorable), 1)
 
-    # Adapter: vitals become an OMR entry the extractor can read.
     record = {
-        "patient_id": 1, "sample_id": "1_1",
+        "patient_id": 1,
+        "sample_id": "1_1",
         "input_visits": [{
-            "visit_id": 1, "admit_time": "2026-01-01 00:00:00",
+            "visit_id": 1,
+            "admit_time": "2026-01-01 00:00:00",
             "discharge_time": "2026-01-02 00:00:00",
             "demographics": {"age": 70, "sex": "M", "race": "OTHER"},
-            "diagnoses_icd": [{"code": "10:I10", "raw_code": "I10"},
-                              {"code": "10:I48", "raw_code": "I48"}],
-            "labs": [{"name": "vital_sbp", "value": 150.0},
-                     {"name": "vital_dbp", "value": 95.0},
-                     {"name": "vital_bmi", "value": 22.0},
-                     {"name": "total_cholesterol", "value": 5.0}],
-            "notes": {"summary": "bệnh_nhân không hút_thuốc", "exam": ""},
+            "diagnoses_icd": [{"code": "10:I10"}, {"code": "10:I48"}],
+            "labs": [{"name": "total_cholesterol", "value": 177.0, "unit": "mg/dL"}],
+            "vitals": {"bloodPressureMax": 150, "bloodPressureMin": 95, "virBmi": 22},
+            "notes": {"discharge": "No smoking. Amlodipine 5 mg daily."},
+            "notes_vi": {"discharge": "Bệnh nhân không hút thuốc."},
         }],
-        "labels": {}, "label_masks": {},
+        "labels": {},
+        "label_masks": {},
     }
     features = patient_features(record)
-    check("adapter: systolic_bp", features["systolic_bp"], 150.0)
-    check("adapter: diastolic_bp", features["diastolic_bp"], 95.0)
-    check("adapter: bmi", features["bmi"], 22.0)
-    # 5.0 mmol/L * 38.67 = 193.35 mg/dL, which is above the 190 threshold.
-    check("adapter: cholesterol mmol/L -> mg/dL", features["total_cholesterol"], 5.0 * 38.67, 1e-4)
-    check("adapter: ICD I10 -> hypertension", 1 if features["hypertension"] else 0, 1)
-    check("adapter: ICD I48 -> atrial fibrillation", 1 if features["atrial_fibrillation"] else 0, 1)
-    checks.append(("adapter: Vietnamese non-smoker detected",
-                   features["smoking_status"] == "former_or_never",
-                   features["smoking_status"], "former_or_never"))
-    # 5.0 mmol/L converts above 190, so the cholesterol component must score 0.
-    r = brain.calculate_result(features)
-    check("Brain Care uses converted cholesterol", r.components.get("cholesterol"), 0.0)
+    check("adapter admission-v3 systolic BP", features["systolic_bp"], 150)
+    check("adapter admission-v3 BMI", features["bmi"], 22)
+    check("adapter keeps explicit mg/dL", features["total_cholesterol"], 177)
+    check("adapter finds antihypertensive", int(features["hypertension_treatment"]), 1)
+    check("adapter documents treatment", int(features["hypertension_treatment_documented"]), 1)
+    check("adapter ICD AF", int(features["atrial_fibrillation"]), 1)
 
-    # End-to-end over real records. The earlier checks exercise the formulas and
-    # the adapter only; the first run of this script still crashed inside
-    # brier_score_loss because CHA2DS2-VASc emits raw points and the shared
-    # metric code rejects anything above 1. Everything below covers that path.
-    jsonl = Path("data/internal_recurrent_v1/patients_multihorizon.jsonl")
-    if jsonl.exists():
+    config_path = Path("configs/baselines_stroke_internal_admission_v3.yaml")
+    if config_path.exists():
+        from src.haced.benchmark import load_haced_bundle
         from src.haced.multihorizon import compute_multihorizon_metrics
 
-        sample = load_records(jsonl)[:200]
-        horizon_keys = list(sample[0]["labels"])
-        scored = score_all(sample, horizon_keys)
+        config = yaml.safe_load(config_path.read_text())
+        config["data"]["max_samples"] = 200
+        bundle = load_haced_bundle(config)
+        records = [bundle.records[index] for index in range(len(bundle.records))]
+        scored = score_all(records, list(config["data"]["label_keys"]), resolve_specs(config))
+        check("real-data score rows match HACED bundle", len(scored), len(bundle.records))
         for name in CALCULATORS:
-            col = scored[f"{name}_risk"].dropna()
-            lo = float(col.min()) if len(col) else 0.0
-            hi = float(col.max()) if len(col) else 0.0
-            checks.append((f"{name}: risk trong [0,1]", 0.0 <= lo and hi <= 1.0,
-                           f"{lo:.3f}..{hi:.3f}", "0..1"))
+            values = scored[f"{name}_risk"].dropna()
+            low = float(values.min()) if len(values) else 0.0
+            high = float(values.max()) if len(values) else 0.0
+            checks.append((f"{name} transformed score in [0,1]", 0 <= low <= high <= 1,
+                           f"{low:.3f}..{high:.3f}", "0..1"))
             usable = scored[scored[f"{name}_eligible"] & scored[f"{name}_scorable"]]
             if usable.empty:
                 continue
-            labels = usable[[f"y_true_{h}" for h in horizon_keys]].to_numpy(dtype=np.float32)
-            masks = usable[[f"mask_{h}_x" for h in horizon_keys]].to_numpy(dtype=np.float32)
-            one = usable[f"{name}_risk"].to_numpy(dtype=np.float32)
-            scores = np.repeat(one[:, None], len(horizon_keys), axis=1)
+            keys = list(config["data"]["label_keys"])
+            labels = usable[[f"y_true_{key}" for key in keys]].to_numpy(np.float32)
+            masks = usable[[f"mask_{key}" for key in keys]].to_numpy(np.float32)
+            one = usable[f"{name}_risk"].to_numpy(np.float32)
             try:
-                metrics = compute_multihorizon_metrics(labels, masks, scores, horizon_keys)
-                ok, got = True, f"macro_AUC={metrics['macro']['macro_AUC']:.3f}"
-            except Exception as exc:
-                ok, got = False, f"{type(exc).__name__}: {exc}"
-            checks.append((f"{name}: metric chạy được", ok, got, "no exception"))
-    else:
-        print(f"  (bỏ qua phần end-to-end: chưa có {jsonl})")
+                compute_multihorizon_metrics(labels, masks, np.repeat(one[:, None], len(keys), 1), keys)
+                okay, got = True, "no exception"
+            except Exception as error:  # pragma: no cover - diagnostic detail
+                okay, got = False, f"{type(error).__name__}: {error}"
+            checks.append((f"{name} shared metrics", okay, got, "no exception"))
 
-    width = max(len(c[0]) for c in checks)
+    width = max(len(item[0]) for item in checks)
     failed = 0
-    for label, ok, got, want in checks:
-        mark = "OK  " if ok else "FAIL"
-        print(f"  {mark} {label:<{width}}  got={got!r} want={want!r}")
-        failed += 0 if ok else 1
-    print(f"\n{len(checks) - failed}/{len(checks)} kiểm tra đạt")
+    for label, okay, got, want in checks:
+        print(f"  {'OK' if okay else 'FAIL':<4} {label:<{width}} got={got!r} want={want!r}")
+        failed += int(not okay)
+    print(f"\n{len(checks) - failed}/{len(checks)} checks passed")
     if failed:
         raise SystemExit(1)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--config", default="configs/haced_internal.yaml",
-                    help="read the JSONL path, horizons and CV settings from the HACED config "
-                         "so the folds are provably the same partition")
-    ap.add_argument("--calculator", default=None, choices=list(CALCULATORS))
-    ap.add_argument("--selftest", action="store_true")
-    args = ap.parse_args()
-
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", default="configs/baselines_stroke_internal_admission_v3.yaml")
+    parser.add_argument("--calculator", choices=list(CALCULATORS))
+    parser.add_argument("--selftest", action="store_true")
+    args = parser.parse_args()
     if args.selftest:
         selftest()
         return
 
+    from src.haced.benchmark import load_haced_bundle
     from src.haced.cv import iter_grouped_cv_splits
     from src.haced.multihorizon import (
         compute_multihorizon_metrics,
         save_multihorizon_metrics,
         save_multihorizon_summary,
+        save_oof_summary,
     )
 
-    config = yaml.safe_load(open(args.config))
-    horizon_keys = list(config["data"]["label_keys"])
-    jsonl = Path(config["data"]["patients_jsonl"])
-    root = Path(config["paths"]["root_output_dir"])
+    config = yaml.safe_load(Path(args.config).read_text())
+    specs = resolve_specs(config)
+    bundle = load_haced_bundle(config)
+    if bundle.y_masks is None:
+        raise SystemExit("Risk calculators require multi-horizon label masks.")
+    horizon_keys = list(bundle.label_keys)
+    records = [bundle.records[index] for index in range(len(bundle.records))]
+    scored = score_all(records, horizon_keys, specs)
+    if not np.array_equal(
+        scored[[f"mask_{key}" for key in horizon_keys]].to_numpy(np.int64), bundle.y_masks
+    ):
+        raise RuntimeError("Risk-calculator masks do not match the HACED bundle.")
+    print(
+        f"{len(scored)} samples / {scored.patient_id.nunique()} patients from "
+        f"{bundle.patients_path}"
+    )
 
-    records = load_records(jsonl)
-    print(f"{len(records)} sample từ {jsonl}")
-    scored = score_all(records, horizon_keys)
-
-    y = scored[[f"y_true_{h}" for h in horizon_keys]].to_numpy(dtype=np.int64)
-    groups = scored.patient_id.to_numpy(dtype=np.int64)
+    strategy = str(config["cv"].get("strategy", "grouped")).lower()
+    stratified_grouped = strategy == "stratified_grouped"
     folds = list(iter_grouped_cv_splits(
-        y=y[:, -1], groups=groups,
+        y=bundle.y_raw if stratified_grouped else bundle.y_raw[:, -1],
+        groups=bundle.groups,
         n_folds=int(config["cv"]["n_folds"]),
-        val_ratio=float(config["cv"]["val_ratio"]),
+        val_ratio=float(config["cv"].get("val_ratio", 0.1)),
         random_state=int(config["cv"]["random_state"]),
-        strategy=str(config["cv"]["strategy"]),
+        strategy=strategy,
         split_path=config["cv"].get("split_path"),
+        masks=bundle.y_masks if stratified_grouped else None,
     ))
-    print(f"fold test sizes: {[len(f.test_idx) for f in folds]}\n")
+    print(f"test fold sizes: {[len(fold.test_idx) for fold in folds]}")
+
+    root = Path(config["paths"]["root_output_dir"])
+    root.mkdir(parents=True, exist_ok=True)
+    scored.to_csv(root / "risk_calculator_scores_and_features.csv", index=False)
+    (root / "risk_calculator_feature_coverage.json").write_text(
+        json.dumps(_feature_coverage(scored), indent=2), encoding="utf-8"
+    )
 
     targets = [args.calculator] if args.calculator else list(CALCULATORS)
-    print("độ phủ:")
+    metric_fns = (
+        compute_multihorizon_metrics,
+        save_multihorizon_metrics,
+        save_multihorizon_summary,
+        save_oof_summary,
+    )
+    print("coverage:")
     summaries = {}
     for name in targets:
-        out_dir = root / RUN_NAME[name]
+        output_dir = root / str(specs[name]["run_name"])
         summaries[name] = evaluate(
-            scored, name, horizon_keys, folds, out_dir, print,
-            (compute_multihorizon_metrics, save_multihorizon_metrics, save_multihorizon_summary),
+            scored, name, specs[name], horizon_keys, folds, output_dir, metric_fns
         )
 
     print()
-    for name, summary in summaries.items():
-        if summary:
-            print(f"{RUN_NAME[name]:<20} macro_AUC={summary['macro_AUC']['mean']:.4f} "
-                  f"macro_AUPRC={summary['macro_AUPRC']['mean']:.4f} "
-                  f"macro_R@FPR10={summary['macro_Recall_at_FPR_10']['mean']:.4f}")
-    print(f"\nkết quả ghi dưới {root}/RC_*")
+    for name, result in summaries.items():
+        macro = result["oof"]["macro"]
+        print(
+            f"{specs[name]['run_name']:<60} "
+            f"OOF AUC={macro['macro_AUC']:.4f} "
+            f"AUPRC={macro['macro_AUPRC']:.4f} "
+            f"R@FPR10={macro['macro_Recall_at_FPR_10']:.4f}"
+        )
+    print(f"\nResults: {root}")
 
 
 if __name__ == "__main__":

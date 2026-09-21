@@ -145,6 +145,7 @@ def _binary_horizon_metrics(y_true: np.ndarray, y_score: np.ndarray, threshold: 
         "observed": int(len(y_true)),
         "positive": int(y_true.sum()),
         "negative": int(len(y_true) - int(y_true.sum())),
+        "valid_binary": bool(len(y_true) and np.unique(y_true).size >= 2),
         "prevalence": float(y_true.mean()) if len(y_true) else 0.0,
         "F1": float(f1_score(y_true, y_pred, zero_division=0)) if len(y_true) else 0.0,
         "Precision": float(precision_score(y_true, y_pred, zero_division=0)) if len(y_true) else 0.0,
@@ -161,12 +162,18 @@ def _binary_horizon_metrics(y_true: np.ndarray, y_score: np.ndarray, threshold: 
     else:
         out.update(
             {
-                "AUC": 0.0,
-                "AUPRC": 0.0,
-                "Brier": 0.0,
-                "Recall_at_FPR_5": 0.0,
-                "Recall_at_FPR_10": 0.0,
-                "Recall_at_FPR_20": 0.0,
+                # A single-class horizon has no discrimination metric.  NaN is
+                # deliberate: recording zero incorrectly penalises macro scores
+                # and previously made unsupported long horizons look like model
+                # failures rather than unavailable outcomes.
+                "AUC": float("nan"),
+                "AUPRC": float("nan"),
+                "Brier": (
+                    float(brier_score_loss(y_true, y_score)) if len(y_true) else float("nan")
+                ),
+                "Recall_at_FPR_5": float("nan"),
+                "Recall_at_FPR_10": float("nan"),
+                "Recall_at_FPR_20": float("nan"),
             }
         )
     return out
@@ -206,7 +213,7 @@ def compute_multihorizon_metrics(
     macro = {}
     for key in numeric_keys:
         values = [row[key] for row in rows if row["observed"] > 0 and not math.isnan(row[key])]
-        macro[f"macro_{key}"] = float(np.mean(values)) if values else 0.0
+        macro[f"macro_{key}"] = float(np.mean(values)) if values else float("nan")
     macro["observed_total"] = int(m.sum())
     macro["samples"] = int(y.shape[0])
     return {"macro": macro, "by_horizon": rows}
@@ -246,10 +253,111 @@ def save_multihorizon_summary(all_metrics: list[dict], output_dir: str) -> dict:
         if col == "fold":
             continue
         values = df[col].to_numpy(dtype=np.float64)
-        summary[col] = {"mean": float(np.mean(values)), "std": float(np.std(values))}
+        valid = values[~np.isnan(values)]
+        summary[col] = {
+            "mean": float(np.mean(valid)) if len(valid) else float("nan"),
+            "std": float(np.std(valid)) if len(valid) else float("nan"),
+        }
     with open(os.path.join(output_dir, "final_summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
     return summary
+
+
+def save_oof_summary(
+    prediction_dir: str,
+    output_dir: str,
+    horizon_keys: Iterable[str],
+    n_folds: int,
+) -> dict:
+    """Aggregate one non-overlapping test prediction per sample across folds."""
+
+    prediction_paths = [
+        Path(prediction_dir) / f"preds_fold_{fold_id}.csv"
+        for fold_id in range(1, int(n_folds) + 1)
+    ]
+    missing = [str(path) for path in prediction_paths if not path.exists()]
+    if missing:
+        raise FileNotFoundError(
+            "Cannot build OOF summary; missing fold prediction files: " + ", ".join(missing)
+        )
+    frames = [pd.read_csv(path) for path in prediction_paths]
+    oof = pd.concat(frames, ignore_index=True)
+    if "idx" not in oof.columns:
+        raise ValueError("Fold prediction files must contain an 'idx' column for OOF aggregation.")
+    if oof["idx"].duplicated().any():
+        raise ValueError("OOF aggregation found duplicate sample indices across test folds.")
+
+    keys = [str(key) for key in horizon_keys]
+
+    def _columns_with_legacy_aliases(prefix: str) -> list[str]:
+        """Resolve columns from both the canonical and pre-fix prediction schema.
+
+        Older prediction files were made by merging a metadata frame that already
+        contained ``mask_<horizon>`` with the prediction frame.  Pandas therefore
+        renamed the two copies to ``mask_<horizon>_x`` and ``mask_<horizon>_y``.
+        The prediction copy (``_x``) and metadata copy (``_y``) are equivalent for
+        this dataset, but the OOF aggregator must accept those completed files so
+        that five-fold experiments do not need to be retrained.
+        """
+
+        candidates_by_key = {
+            key: [
+                f"{prefix}_{key}",
+                f"{prefix}_{key}_x",
+                f"stroke_{prefix}_{key}",
+                f"{prefix}_{key}_y",
+                f"label_{prefix}_{key}",
+            ]
+            for key in keys
+        }
+        resolved = []
+        missing = []
+        for key, candidates in candidates_by_key.items():
+            match = next((column for column in candidates if column in oof.columns), None)
+            if match is None:
+                missing.append(f"{prefix}_{key}")
+            else:
+                resolved.append(match)
+        if missing:
+            raise KeyError(
+                f"OOF prediction files are missing required {prefix} columns: {missing}. "
+                f"Available columns: {list(oof.columns)}"
+            )
+        return resolved
+
+    label_columns = _columns_with_legacy_aliases("y_true")
+    mask_columns = _columns_with_legacy_aliases("mask")
+    score_columns = _columns_with_legacy_aliases("prob")
+    labels = oof[label_columns].to_numpy(dtype=np.float32)
+    masks = oof[mask_columns].to_numpy(dtype=np.float32)
+    scores = oof[score_columns].to_numpy(dtype=np.float32)
+    metrics = compute_multihorizon_metrics(labels, masks, scores, keys)
+
+    # Normalize the persisted OOF table as well.  This keeps the output stable
+    # for downstream audit scripts even when it was assembled from legacy fold
+    # files containing ``*_x``/``*_y`` columns.
+    for prefix, columns in (
+        ("y_true", label_columns),
+        ("mask", mask_columns),
+        ("prob", score_columns),
+    ):
+        for key, source_column in zip(keys, columns):
+            canonical = f"{prefix}_{key}"
+            if source_column != canonical:
+                oof[canonical] = oof[source_column]
+            for suffix in ("_x", "_y"):
+                legacy = f"{prefix}_{key}{suffix}"
+                if legacy in oof.columns:
+                    oof.drop(columns=legacy, inplace=True)
+    os.makedirs(output_dir, exist_ok=True)
+    metrics_path = Path(output_dir) / "oof_metrics.json"
+    metrics_path.write_text(json.dumps(metrics, indent=2))
+    pd.DataFrame(metrics.get("by_horizon", [])).to_csv(
+        Path(output_dir) / "oof_metrics_by_horizon.csv",
+        index=False,
+    )
+    oof.to_csv(Path(output_dir) / "oof_predictions.csv", index=False)
+    return metrics
 
 
 def build_prediction_frame(
@@ -271,7 +379,18 @@ def build_prediction_frame(
         data[f"y_pred_{key}"] = preds[:, h].astype(np.int64)
     df = pd.DataFrame(data)
     if meta_df is not None:
-        df = df.merge(meta_df, on="idx", how="left")
+        # ``meta_df`` contains diagnostic columns named ``mask_<horizon>``.  Do
+        # not let pandas suffix the prediction columns to ``_x``/``_y`` again;
+        # preserve the canonical prediction schema and retain all other metadata.
+        metadata = meta_df.drop(
+            columns=[
+                column
+                for column in data
+                if column != "idx" and column in meta_df.columns
+            ],
+            errors="ignore",
+        )
+        df = df.merge(metadata, on="idx", how="left")
     return df
 
 

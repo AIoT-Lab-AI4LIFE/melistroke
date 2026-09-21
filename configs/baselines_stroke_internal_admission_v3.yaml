@@ -1,13 +1,12 @@
-# Table 1 baselines from the paper, on the internal-hospital recurrent-stroke cohort.
+# Learned baselines and clinical scores for the Bach Mai admission-v3 task.
 #
-#   python run_baselines.py --config configs/baselines_internal.yaml --list
-#   python run_baselines.py --config configs/baselines_internal.yaml --baseline hitanet
+#   python run_baselines.py --config configs/baselines_stroke_internal_admission_v3.yaml --list
+#   python run_baselines.py --config configs/baselines_stroke_internal_admission_v3.yaml --baseline hitanet
+#   python run_risk_calculators.py --config configs/baselines_stroke_internal_admission_v3.yaml
 #
-# FAIRNESS CONTRACT. Everything a comparison must hold constant lives in
-# `defaults` and is byte-identical to configs/haced_internal.yaml: the same
-# JSONL, the same patient-grouped 5-fold split, the same horizons, the same
-# masking, the same pos_weight rule, the same selection metric. A row here
-# differs from the HACED row only in architecture.
+# FAIRNESS CONTRACT: cohort, admission index, patient-grouped folds, censoring
+# masks, lab normalization, ICD space, text encoder/budget, pos_weight and
+# checkpoint-selection metric match haced_stroke_internal_admission.yaml.
 #
 #   * monotonic_weight, pair_ranking_weight and gate_prior_weight are all 0.
 #     All three belong to HACED's objective, so a baseline row is plain masked
@@ -20,59 +19,52 @@
 #     sequence_stroke_v2_1_additional_baselines_config.yaml carries 0.0. There is
 #     no single published setting to match.
 #
-#     On this cohort the choice is close to inert either way. Measured on the
-#     4912 pooled out-of-fold predictions of runs trained with 0.0, the baselines
-#     are already monotone: LSTM, ODE-GAT and TFT-BCE violate
-#     p_7d <= p_30d <= p_90d on 0.00% of samples and HiTANet on 4.19%. Prevalence
-#     of 1.02 / 3.77 / 11.72% orders the horizons on its own, so the penalty has
-#     nothing left to correct. No baseline had pair_ranking or gate_prior in any
-#     config on `main`.
-#   * time is in DAYS here (no data.time_unit override), so every time_scale and
-#     max_delta_t is expressed against the 365-day horizon span.
+#   * time is in days, matching admission-v3 and HACED.
 #
-# Note-reading rows are tft_bce and carer. On this cohort the note channel
-# dominates -- removing it drops HACED from 0.646 to 0.552 AUROC at 90 days --
-# so structured-only rows and note-reading rows must be reported as clearly
-# distinct tables, not merged into one ranking.
-#
-# The Vietnamese encoder caps at 258 positions, so max_note_tokens is 256
-# everywhere, including carer. That is the hard ceiling of the encoder, not a
-# budget choice: the 1024 used for eICU carer relies on Clinical-Longformer's
-# 512-token attention window, which has no equivalent here.
+# Note-reading rows are TFT-BCE and CARER. Their input is the same faithful
+# English translation and Clinical-Longformer family used by HACED. Structured
+# and multimodal comparisons must still be identified separately.
 
-project_name: HACED_Internal_Baselines
+project_name: HACED_Stroke_Internal_AdmissionV3_Baselines
+reference_haced_config: configs/haced_stroke_internal_admission.yaml
 
 data:
   format: carer_jsonl_benchmark
-  patients_jsonl: data/internal_recurrent_v1/patients_multihorizon.jsonl
+  patients_jsonl: data/internal_stroke_admission_v3/patients_multihorizon.jsonl
+  icd_vocab_json: data/internal_stroke_admission_v3/icd_vocab_hybrid.json
+  # Standard English ICD titles used only by KEDGN's semantic-variable encoder.
+  icd_descriptions_path: data/raw/physionet.org/files/mimiciv/3.1/hosp/d_icd_diagnoses.csv.gz
   label_keys: [stroke_7d, stroke_30d, stroke_90d, stroke_180d, stroke_365d]
   drop_all_zero_mask: true
   max_visits: 50
   visit_truncation: tail
-  note_sources: [summary, exam]
-  note_char_per_visit: 700
-  max_icd_codes: 256
+  note_sources: [discharge, radiology]
+  notes_language: en_qwen_faithful_translation
+  note_char_per_visit: 2000
+  max_icd_codes: null
   include_icd_other_bucket: true
+  icd_source_prefix_size: 256
+  activate_other_for_residual_icd: true
   lab_names: [glucose, hba1c, creatinine, blood_urea_nitrogen, total_cholesterol, ldl_c, hdl_c, triglycerides, pt, inr, aptt, hemoglobin, platelet_count, white_blood_cells, c_reactive_protein]
+  time_unit: days
 
 task:
   name: stroke
   type: multi_horizon
   horizons_days: [7, 30, 90, 180, 365]
   num_horizons: 5
+  primary_horizons_days: [7, 30, 90]
 
 paths:
-  # Same tree as the HACED runs, so baseline and HACED rows sit side by side
-  # under results/haced/internal/<run_name>.
-  root_output_dir: results/haced/internal
-  output: data/internal_recurrent_v1
+  root_output_dir: results/haced/stroke_internal_admission_v3
+  output: data/internal_stroke_admission_v3
 
 cv:
-  strategy: grouped
+  strategy: stratified_grouped
   n_folds: 5
   random_state: 42
-  val_ratio: 0.125
-  split_path: data/internal_recurrent_v1/split.json
+  val_ratio: 0.1
+  split_path: null
 
 rationale:
   enabled: false
@@ -83,19 +75,19 @@ defaults:
     hidden_dim: 256
     use_notes: false
     note_mode: visit
-    clinical_longformer: demdecuong/vihealthbert-base-word
+    clinical_longformer: yikuan8/Clinical-Longformer
   training:
     epochs: 50
     batch_size: 4
     learning_rate: 0.0001
     weight_decay: 0.00001
-    early_stopping_patience: 5
+    early_stopping_patience: 7
     gamma: 0.0
     grad_clip: 1.0
     device: cuda
     num_workers: 4
     max_reason_tokens: 8
-    max_note_tokens: 256
+    max_note_tokens: 384
     pos_weight: auto
     selection_metric: macro_AUPRC
     # HACED-only auxiliary losses. No baseline in the paper had either.
@@ -109,11 +101,11 @@ baselines:
 
   # ---- structured-only (no clinical notes) --------------------------------
   lstm:
-    run_name: BL_lstm
+    run_name: Baseline_Internal_AdmissionV3_LSTM_5Fold
     model: {type: lstm, num_layers: 1, bidirectional: false}
 
   hitanet:
-    run_name: BL_hitanet
+    run_name: Baseline_Internal_AdmissionV3_HiTANet_5Fold
     model:
       type: hitanet
       time_hidden_dim: 64
@@ -126,7 +118,7 @@ baselines:
       use_static: true
 
   ode_gat:
-    run_name: BL_ode_gat
+    run_name: Baseline_Internal_AdmissionV3_ODEGAT_5Fold
     model:
       type: ode_gat
       ode_hidden: 128
@@ -141,12 +133,12 @@ baselines:
       ode_lambda_1: 0.0
       ode_lambda_2: 0.0
     training:
-      # The GAT attends over all 287 structured features per visit, so it
-      # materialises a (B, 50, 287, 287) tensor.
+      # The GAT attends over the 518 admission-v3 structured features per visit,
+      # so a conservative batch keeps its feature graph tractable.
       batch_size: 2
 
   gt_behrt:
-    run_name: BL_gt_behrt
+    run_name: Baseline_Internal_AdmissionV3_GTBEHRT_5Fold
     model:
       type: gt_behrt
       # Tokeniser: ICD slots become code nodes, labs become quantile-bin nodes.
@@ -178,7 +170,7 @@ baselines:
       weight_decay: 0.01
 
   kedgn:
-    run_name: BL_kedgn
+    run_name: Baseline_Internal_AdmissionV3_KEDGN_5Fold
     model:
       type: kedgn
       kedgn_hidden_dim: 12
@@ -193,19 +185,17 @@ baselines:
       include_omr: false
       normalize_continuous: true
       time_scale: 365.0
-      # Variable embeddings come from the variable-NAME text, which is English
-      # here (glucose, creatinine, ...), so Clinical-Longformer is the right
-      # encoder even though the clinical notes are Vietnamese. Cached by a hash
-      # of the variable list, so this cohort builds its own on first run.
-      # No API key and no hand-made file is involved.
+      # Variable embeddings use English lab descriptions plus all 487 standard
+      # ICD titles from d_icd_diagnoses (with official category fallback for
+      # non-billable WHO categories). They are content-addressed and cached.
       semantic:
         source: template
         encoder: plm
         model_name: yikuan8/Clinical-Longformer
         plm_rep_dim: 768
-        cache_dir: data/internal_recurrent_v1/kedgn_semantics
+        cache_dir: data/internal_stroke_admission_v3/kedgn_semantics
         local_files_only: true
-        device: cpu
+        device: cuda
         batch_size: 16
         max_length: 128
     training:
@@ -215,7 +205,7 @@ baselines:
       weight_decay: 1.0e-05
 
   ethos:
-    run_name: BL_ethos
+    run_name: Baseline_Internal_AdmissionV3_ETHOS_5Fold
     model:
       type: ethos
       # Tokeniser: continuous features become quantile tokens, so a visit is an
@@ -258,10 +248,10 @@ baselines:
   # note_mode must be `patient`: plain CARERModel feeds batch["note_ids"]
   # straight to the encoder and pools against the patient-level zS, so it needs
   # one (B, L) sequence, not the (B, T, L) tensor note_mode: visit produces.
-  # Unlike eICU there is no 1024-token option: the Vietnamese encoder stops at
-  # 256, so patient mode compresses the whole history into that budget.
+  # Patient mode compresses the history into the same 384-token budget used by
+  # the admission-v3 HACED experiments.
   carer:
-    run_name: BL_carer
+    run_name: Baseline_Internal_AdmissionV3_CARER_5Fold
     model:
       type: carer
       use_rationale: false
@@ -270,16 +260,16 @@ baselines:
       icd_embed_dim: 64
       freeze_reason_layers: 9
     training:
-      epochs: 100
+      epochs: 50
       batch_size: 8
       learning_rate: 0.0001
       weight_decay: 1.0e-05
       gamma: 0.0
       num_workers: 0
-      max_note_tokens: 256
+      max_note_tokens: 384
 
   tft_bce:
-    run_name: BL_tft_bce
+    run_name: Baseline_Internal_AdmissionV3_TFTBCE_5Fold
     model:
       type: tft_bce
       use_notes: true
@@ -291,3 +281,32 @@ baselines:
       tft_model_dim: 64
       tft_hidden_dim: 128
       tft_heads: 4
+
+# Evaluation-only clinical comparators. These use the same cohort and outer
+# folds, but each formula retains its official eligibility population. None is
+# a calibrated probability for the admission-v3 7/30/90-day target, so the
+# runner reports discrimination only and writes coverage/assumption artifacts.
+risk_calculators:
+  framingham:
+    factory_name: framingham
+    run_name: RiskCalc_Internal_AdmissionV3_Framingham_5Fold
+    original_target: 10-year first-stroke risk
+    intended_population: age 55-84 and stroke-free at baseline
+    score_interpretation: rank_only_for_7d_30d_90d
+    calibration_meaningful: false
+
+  cha2ds2_vasc:
+    factory_name: cha2ds2_vasc
+    run_name: RiskCalc_Internal_AdmissionV3_CHA2DS2VASc_5Fold
+    original_target: thromboembolic-risk point score in atrial fibrillation
+    intended_population: patients with documented atrial fibrillation
+    score_interpretation: rank_only_for_7d_30d_90d
+    calibration_meaningful: false
+
+  brain_care:
+    factory_name: brain_care
+    run_name: RiskCalc_Internal_AdmissionV3_BrainCareObservedProxy_5Fold
+    original_target: modifiable brain-health score, not an event probability
+    intended_population: observed-component proxy; incomplete versus the 12-component score
+    score_interpretation: rank_only_for_7d_30d_90d
+    calibration_meaningful: false

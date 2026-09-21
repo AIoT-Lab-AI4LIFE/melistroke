@@ -347,6 +347,49 @@ def compute_lab_stats(
     return mean, std, counts
 
 
+def resolve_lab_stats(
+    config: dict,
+    train_records,
+    lab_names: list[str],
+    value_key: str = "value",
+):
+    """Use an optional source-domain normalization artifact, otherwise fit stats.
+
+    Zero-shot and MIMIC-initialised runs must retain the source preprocessing
+    scale.  Scratch runs omit ``data.lab_stats_json`` and fit statistics on the
+    internal training partition as before.
+    """
+
+    stats_path = dict(config.get("data", {})).get("lab_stats_json")
+    if not stats_path:
+        return compute_lab_stats(train_records, lab_names, value_key=value_key)
+    path = Path(str(stats_path))
+    if not path.exists():
+        raise FileNotFoundError(f"Configured lab_stats_json not found: {path}")
+    with path.open(encoding="utf-8") as handle:
+        payload = json.load(handle)
+    expected_names = [str(name) for name in lab_names]
+    actual_names = [str(name) for name in payload.get("lab_names", [])]
+    if actual_names != expected_names:
+        raise ValueError(
+            f"Lab-stat artifact names do not match config: artifact={actual_names} "
+            f"config={expected_names}"
+        )
+    artifact_key = str(payload.get("value_key", value_key))
+    if artifact_key != str(value_key):
+        raise ValueError(
+            f"Lab-stat value_key mismatch: artifact={artifact_key} current={value_key}"
+        )
+    mean = np.asarray(payload.get("mean"), dtype=np.float32)
+    std = np.asarray(payload.get("std"), dtype=np.float32)
+    counts = np.asarray(payload.get("counts", np.zeros(len(expected_names))), dtype=np.int64)
+    if mean.shape != (len(expected_names),) or std.shape != mean.shape or counts.shape != mean.shape:
+        raise ValueError(f"Malformed lab-stat artifact: {path}")
+    std = std.copy()
+    std[std < 1e-6] = 1.0
+    return mean, std, counts
+
+
 class LazyRecordStore(Sequence):
     """Records parsed from the JSONL on demand instead of held in RAM.
 
@@ -656,6 +699,8 @@ class HACEDDataset(Dataset):
         note_mode: str = "patient",
         horizon_days: list[int] | tuple[int, ...] | None = None,
         time_unit: str = "days",
+        icd_source_prefix_size: int | None = None,
+        activate_other_for_residual_icd: bool = False,
     ):
         self.records = records
         self.labels = np.asarray(labels)
@@ -669,6 +714,18 @@ class HACEDDataset(Dataset):
         self.include_icd_other_bucket = bool(include_icd_other_bucket)
         self.other_icd_idx = len(icd_codes) if self.include_icd_other_bucket else None
         self.num_codes = len(icd_codes) + (1 if self.include_icd_other_bucket else 0)
+        self.icd_source_prefix_size = (
+            None if icd_source_prefix_size in (None, 0) else int(icd_source_prefix_size)
+        )
+        self.activate_other_for_residual_icd = bool(activate_other_for_residual_icd)
+        if (
+            self.icd_source_prefix_size is not None
+            and not 0 < self.icd_source_prefix_size <= len(icd_codes)
+        ):
+            raise ValueError(
+                "icd_source_prefix_size must be within the configured ICD vocabulary: "
+                f"prefix={self.icd_source_prefix_size} vocab={len(icd_codes)}"
+            )
         self.lab_name2idx = {name: i for i, name in enumerate(lab_names)}
         self.num_labs = len(lab_names)
         self.rationale_map = rationale_map
@@ -730,6 +787,17 @@ class HACEDDataset(Dataset):
                 code_idx = self.icd_name_to_idx.get(str(code).strip())
                 if code_idx is not None:
                     icd[i, code_idx] = 1.0
+                    # A hybrid transfer view retains the source checkpoint's
+                    # binary OTHER signal while exposing target-native residual
+                    # columns.  Residual projection weights are zero at transfer
+                    # initialisation, so this makes the expanded model exactly
+                    # reproduce the source representation before fine-tuning.
+                    if (
+                        self.activate_other_for_residual_icd
+                        and self.icd_source_prefix_size is not None
+                        and code_idx >= self.icd_source_prefix_size
+                    ):
+                        has_other_icd = True
                 else:
                     has_other_icd = True
             if has_other_icd and self.include_icd_other_bucket and self.other_icd_idx is not None:

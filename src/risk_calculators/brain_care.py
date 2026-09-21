@@ -8,21 +8,20 @@ OBSERVED_COMPONENT_MAX = {
     "hba1c": 2.0,
     "cholesterol": 1.0,
     "bmi": 2.0,
-    "smoking": 3.0,
+    "smoking": 2.0,
 }
-TOTAL_OFFICIAL_SCORE = 21.0
-LDL_SECONDARY_PREVENTION_TARGET = 70.0
 
 
 class BrainCareScoreCalculator(StrokeRiskCalculator):
     def __init__(self):
-        super().__init__("Brain_Care_Score")
+        super().__init__("Brain_Care_Observed_Component_Proxy")
 
     def calculate_result(self, patient_data: dict) -> CalculatorResult:
         component_scores = {}
         assumptions = [
             "adapted_observed_items_only",
             "unobserved_lifestyle_and_social_domains_excluded",
+            "not_the_official_total_brain_care_score",
         ]
 
         bp_score = _score_blood_pressure(
@@ -36,15 +35,9 @@ class BrainCareScoreCalculator(StrokeRiskCalculator):
         if hba1c_score is not None:
             component_scores["hba1c"] = hba1c_score
 
-        cholesterol_score, used_ldl_fallback = _score_cholesterol(
-            total_cholesterol=patient_data.get("total_cholesterol"),
-            cardiovascular_disease=patient_data.get("cardiovascular_disease", False),
-            ldl_c=patient_data.get("ldl_c"),
-        )
+        cholesterol_score = _score_cholesterol(patient_data.get("total_cholesterol"))
         if cholesterol_score is not None:
             component_scores["cholesterol"] = cholesterol_score
-        if used_ldl_fallback:
-            assumptions.append("cholesterol_component_used_ldl_secondary_prevention_proxy")
 
         bmi_score = _score_bmi(patient_data.get("bmi"))
         if bmi_score is not None:
@@ -68,17 +61,15 @@ class BrainCareScoreCalculator(StrokeRiskCalculator):
             )
 
         normalized = observed_points / observed_max
-        equivalent_score = normalized * TOTAL_OFFICIAL_SCORE
         risk_score = 1.0 - normalized
         components = {
             **component_scores,
             "observed_points": float(observed_points),
             "observed_max_points": float(observed_max),
             "normalized_score": float(normalized),
-            "equivalent_21_point_score": float(equivalent_score),
         }
         return self._result(
-            score=float(equivalent_score),
+            score=float(normalized),
             risk_score=float(risk_score),
             default_pred=int(risk_score >= 0.5),
             eligible=True,
@@ -108,16 +99,10 @@ def _score_hba1c(hba1c: float | None) -> float | None:
     return 0.0
 
 
-def _score_cholesterol(
-    total_cholesterol: float | None,
-    cardiovascular_disease: bool,
-    ldl_c: float | None,
-) -> tuple[float | None, bool]:
-    if total_cholesterol is not None:
-        return (1.0 if total_cholesterol < 190.0 else 0.0), False
-    if cardiovascular_disease and ldl_c is not None:
-        return (1.0 if ldl_c < LDL_SECONDARY_PREVENTION_TARGET else 0.0), True
-    return None, False
+def _score_cholesterol(total_cholesterol: float | None) -> float | None:
+    if total_cholesterol is None:
+        return None
+    return 1.0 if total_cholesterol < 190.0 else 0.0
 
 
 def _score_bmi(bmi: float | None) -> float | None:
@@ -136,5 +121,5 @@ def _score_smoking(smoking_status: str | None) -> float | None:
     if smoking_status == "current":
         return 0.0
     if smoking_status == "former_or_never":
-        return 3.0
+        return 2.0
     return None

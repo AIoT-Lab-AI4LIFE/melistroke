@@ -67,6 +67,7 @@ from src.haced.benchmark import (  # noqa: E402
     HACEDTrainer,
     build_haced_model,
     compute_lab_stats as compute_haced_lab_stats,
+    resolve_lab_stats as resolve_haced_lab_stats,
     load_haced_bundle,
     load_rationale_map as load_haced_rationale_map,
     resolve_rationales_path as resolve_haced_rationales_path,
@@ -78,8 +79,10 @@ from src.haced.multihorizon import (  # noqa: E402
     resolve_horizon_keys as resolve_haced_horizon_keys,
     save_multihorizon_metrics as save_haced_multihorizon_metrics,
     save_multihorizon_summary as save_haced_multihorizon_summary,
+    save_oof_summary as save_haced_oof_summary,
 )
 from src.haced.utils import set_seed, setup_logger  # noqa: E402
+from src.haced.checkpoints import load_haced_checkpoint  # noqa: E402
 from src.baselines import (  # noqa: E402
     FITTED_VIEW_BASELINES,
     build_baseline_model,
@@ -120,6 +123,7 @@ def _load_config(
     experiment: str | None,
     baseline: str | None,
     batch_size: int | None,
+    cv_profile: str | None = None,
 ) -> tuple[dict, str]:
     with open(config_path, "r") as f:
         raw = yaml.safe_load(f)
@@ -158,10 +162,18 @@ def _load_config(
             raise ValueError(f"Experiment '{exp_name}' not found in config.")
 
         exp_cfg = config["experiments"][exp_name]
-        config["model"] = dict(exp_cfg["model"])
-        config["training"] = dict(exp_cfg["training"])
-        config["loss"] = dict(exp_cfg.get("loss", {}))
-        config["rationale"] = {**config.get("rationale", {}), **exp_cfg.get("rationale", {})}
+        # Match run_haced's experiment resolution. In particular, the
+        # zero-shot and fine-tune blocks intentionally select the
+        # MIMIC-aligned code view while scratch uses the local-code view.
+        for section in ("data", "cv", "model", "training", "loss", "rationale"):
+            if section in exp_cfg:
+                config[section] = _deep_merge(config.get(section, {}), exp_cfg[section])
+        exp_name = str(exp_cfg.get("run_name", exp_name))
+        # A checkpoint path is experiment metadata rather than a model/data
+        # section. Keep it available as the default for checkpoint-only
+        # evaluation, while still allowing --checkpoint to override it.
+        if exp_cfg.get("checkpoint_path"):
+            config["_checkpoint_path"] = str(exp_cfg["checkpoint_path"])
     else:
         # HACED disease/eICU configs define model and training at the top level
         # and use run_name (normally ``HACED``), not an experiments block.
@@ -171,6 +183,25 @@ def _load_config(
             raise ValueError("run_name is not set in config and --experiment was not provided.")
         if "model" not in config or "training" not in config:
             raise ValueError("A top-level config must define 'model' and 'training' sections.")
+
+    profiles = config.get("cv_profiles") or {}
+    selected_profile = cv_profile or config.get("default_cv_profile")
+    if profiles:
+        if selected_profile is None:
+            selected_profile = next(iter(profiles))
+        if selected_profile not in profiles:
+            raise ValueError(
+                f"CV profile '{selected_profile}' not found. Available: {sorted(profiles)}"
+            )
+        profile = dict(profiles[selected_profile] or {})
+        profile.pop("run_suffix", None)
+        config["cv"] = _deep_merge(config.get("cv", {}), profile)
+        config["_cv_profile"] = str(selected_profile)
+        suffix = str((profiles[selected_profile] or {}).get("run_suffix", ""))
+        if suffix and not exp_name.endswith(suffix):
+            exp_name = f"{exp_name}{suffix}"
+    elif selected_profile:
+        raise ValueError(f"CV profile '{selected_profile}' requested, but config has no cv_profiles block.")
 
     if batch_size is not None:
         config["training"]["batch_size"] = int(batch_size)
@@ -340,11 +371,15 @@ def evaluate_current_baseline_fold(
         f"lab_value_key={bundle.lab_value_key}"
     )
 
-    fold, n_folds = _find_haced_fold(config, y, bundle.groups, fold_id)
+    fold, n_folds = _find_haced_fold(config, y, bundle.groups, fold_id, masks=y_masks)
     logger.info(f"Evaluating baseline fold {fold.fold_id}/{n_folds}")
     logger.info(
         f"Split sizes | train={len(fold.train_idx)} | val={len(fold.val_idx)} | "
         f"test={len(fold.test_idx)}"
+    )
+    logger.info(
+        f"Test observed={y_masks[fold.test_idx].sum(axis=0).astype(int).tolist()} | "
+        f"positive={(y[fold.test_idx] * y_masks[fold.test_idx]).sum(axis=0).astype(int).tolist()}"
     )
     logger.info(
         f"Train pos_weight={compute_haced_pos_weight(y[fold.train_idx], y_masks[fold.train_idx]).round(4).tolist()}"
@@ -660,8 +695,15 @@ def evaluate_carer_fold(
     return test_metrics
 
 
-def _find_haced_fold(config: dict, y: np.ndarray, groups: np.ndarray, fold_id: int):
-    split_y = y[:, -1].astype(np.int64) if y.ndim > 1 else y.astype(np.int64)
+def _find_haced_fold(
+    config: dict,
+    y: np.ndarray,
+    groups: np.ndarray,
+    fold_id: int,
+    masks: np.ndarray | None = None,
+):
+    strategy = str(config["cv"].get("strategy", "fixed_split")).lower()
+    split_y = y if strategy == "stratified_grouped" else (y[:, -1].astype(np.int64) if y.ndim > 1 else y.astype(np.int64))
     n_folds = int(config["cv"].get("n_folds", 1))
     for fold in iter_haced_cv_splits(
         y=split_y,
@@ -671,6 +713,7 @@ def _find_haced_fold(config: dict, y: np.ndarray, groups: np.ndarray, fold_id: i
         random_state=int(config["cv"]["random_state"]),
         strategy=str(config["cv"].get("strategy", "fixed_split")),
         split_path=config["cv"].get("split_path"),
+        masks=masks if strategy == "stratified_grouped" else None,
     ):
         if fold.fold_id == int(fold_id):
             return fold, n_folds
@@ -714,11 +757,15 @@ def evaluate_haced_fold(
         f"lab_value_key={bundle.lab_value_key}"
     )
 
-    fold, n_folds = _find_haced_fold(config, y, bundle.groups, fold_id)
+    fold, n_folds = _find_haced_fold(config, y, bundle.groups, fold_id, masks=y_masks)
     logger.info(f"Evaluating HACED fold {fold.fold_id}/{n_folds}")
     logger.info(
         f"Split sizes | train={len(fold.train_idx)} | val={len(fold.val_idx)} | "
         f"test={len(fold.test_idx)}"
+    )
+    logger.info(
+        f"Test observed={y_masks[fold.test_idx].sum(axis=0).astype(int).tolist()} | "
+        f"positive={(y[fold.test_idx] * y_masks[fold.test_idx]).sum(axis=0).astype(int).tolist()}"
     )
     pos_weight = compute_haced_pos_weight(y[fold.train_idx], y_masks[fold.train_idx])
     logger.info(f"Train pos_weight={pos_weight.round(4).tolist()}")
@@ -739,7 +786,8 @@ def evaluate_haced_fold(
     val_records = select_records(bundle.records, fold.val_idx)
     test_records = select_records(bundle.records, fold.test_idx)
     normalize_labs = bundle.lab_value_key != "z_value"
-    lab_mean, lab_std, lab_counts = compute_haced_lab_stats(
+    lab_mean, lab_std, lab_counts = resolve_haced_lab_stats(
+        config,
         train_records,
         bundle.lab_names,
         value_key=bundle.lab_value_key,
@@ -766,6 +814,10 @@ def evaluate_haced_fold(
         note_mode=note_mode,
         horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
         time_unit=str(config.get("data", {}).get("time_unit", "days")),
+        icd_source_prefix_size=config.get("data", {}).get("icd_source_prefix_size"),
+        activate_other_for_residual_icd=bool(
+            config.get("data", {}).get("activate_other_for_residual_icd", False)
+        ),
     )
     train_ds = HACEDDataset(
         records=train_records,
@@ -816,8 +868,12 @@ def evaluate_haced_fold(
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 
     checkpoint = _torch_load(checkpoint_path, map_location=trainer.device)
-    trainer.model.load_state_dict(_state_dict_from_checkpoint(checkpoint), strict=True)
-    logger.info(f"Loaded HACED checkpoint: {checkpoint_path}")
+    compatibility = load_haced_checkpoint(trainer.model, checkpoint, strict=True)
+    logger.info(
+        f"Loaded HACED checkpoint: {checkpoint_path} | "
+        f"renamed={len(compatibility['renamed'])} "
+        f"ignored={len(compatibility['ignored'])}"
+    )
     if isinstance(checkpoint, dict) and "epoch" in checkpoint:
         logger.info(f"Checkpoint best epoch: {checkpoint['epoch']}")
 
@@ -1034,6 +1090,17 @@ def parse_args() -> argparse.Namespace:
         help="Experiment name. Also accepted as the baseline name for legacy baseline configs.",
     )
     parser.add_argument(
+        "--cv-profile",
+        type=str,
+        default=None,
+        help="Named cv_profiles entry in the config, e.g. one_fold or five_fold.",
+    )
+    parser.add_argument(
+        "--all-folds",
+        action="store_true",
+        help="Evaluate every configured outer fold and write fold plus pooled OOF metrics.",
+    )
+    parser.add_argument(
         "--baseline",
         type=str,
         default=None,
@@ -1080,7 +1147,13 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    config, exp_name = _load_config(args.config, args.experiment, args.baseline, args.batch_size)
+    config, exp_name = _load_config(
+        args.config,
+        args.experiment,
+        args.baseline,
+        args.batch_size,
+        cv_profile=args.cv_profile,
+    )
     set_seed(int(config["cv"]["random_state"]))
     if args.log_every_batches < 0:
         raise ValueError("--log-every-batches must be >= 0")
@@ -1106,7 +1179,9 @@ def main() -> None:
         for i in range(torch.cuda.device_count()):
             logger.info(f"GPU {i}: {torch.cuda.get_device_name(i)}")
 
-    checkpoint_path = Path(args.checkpoint) if args.checkpoint else None
+    configured_checkpoint = config.get("_checkpoint_path")
+    checkpoint_source = args.checkpoint or configured_checkpoint
+    checkpoint_path = Path(checkpoint_source) if checkpoint_source else None
     if _is_haced_config(config):
         evaluator = evaluate_haced_fold
         summary_saver = save_haced_multihorizon_summary
@@ -1122,16 +1197,49 @@ def main() -> None:
     else:
         evaluator = evaluate_fold
         summary_saver = save_multihorizon_summary
-    test_metrics = evaluator(
-        config=config,
-        exp_name=exp_name,
-        fold_id=args.fold,
-        checkpoint_path=checkpoint_path,
-        output_dir=output_dir,
-        logger=logger,
-        save_val_from_checkpoint=not args.no_save_val,
-    )
-    summary_saver([test_metrics], str(output_dir))
+    if args.all_folds:
+        if not _is_haced_config(config):
+            raise ValueError("--all-folds is currently supported for HACED configs only.")
+        n_folds = int(config["cv"].get("n_folds", 1))
+        if n_folds < 2:
+            raise ValueError("--all-folds requires cv.n_folds >= 2.")
+        fold_metrics = []
+        for fold_id in range(1, n_folds + 1):
+            fold_metrics.append(
+                evaluator(
+                    config=config,
+                    exp_name=exp_name,
+                    fold_id=fold_id,
+                    checkpoint_path=checkpoint_path,
+                    output_dir=output_dir,
+                    logger=logger,
+                    # A checkpoint's stored validation metrics belong to its
+                    # source run, not these internal outer folds.
+                    save_val_from_checkpoint=False,
+                )
+            )
+        summary_saver(fold_metrics, str(output_dir))
+        oof_metrics = save_haced_oof_summary(
+            str(output_dir / "predictions"),
+            str(output_dir),
+            resolve_haced_horizon_keys(config),
+            n_folds,
+        )
+        logger.info(
+            f"OOF summary saved | samples={oof_metrics['macro']['samples']} "
+            f"macro_AUPRC={oof_metrics['macro']['macro_AUPRC']:.4f}"
+        )
+    else:
+        test_metrics = evaluator(
+            config=config,
+            exp_name=exp_name,
+            fold_id=args.fold,
+            checkpoint_path=checkpoint_path,
+            output_dir=output_dir,
+            logger=logger,
+            save_val_from_checkpoint=not args.no_save_val,
+        )
+        summary_saver([test_metrics], str(output_dir))
     logger.info("Final multi-horizon summary saved.")
 
 

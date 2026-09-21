@@ -1,6 +1,6 @@
 # Internal-Hospital Dataset Contract
 
-tools/build_internal_dataset.py builds an external-validation cohort from the internal-hospital JSON export (one file per treatment code). It reuses the MIMIC-IV v2.1 rules verbatim so the two benchmarks stay comparable: target codes I60-I64 with G45 and I69 excluded, input visits admitted and discharged strictly before the index time, event defined as the first target-coded admission inside (index_time, index_time + horizon], and observed_only censoring.
+This document describes the retired admission-indexed internal cohort and is kept only for historical reproducibility. The active BN3 cohort is built by `tools/build_internal_postdischarge_dataset.py` with discharge-time indexing and semantic acute-stroke labels.
 
 Two things differ from the MIMIC builder and both are deliberate. The event additionally requires an acute admission, meaning an emergency arrival or an inpatient stay of at least two days; without that filter, scheduled outpatient follow-ups still coded I63 raise the 90-day event rate from 11.7 percent to 42.8 percent. And the 180-day and 365-day horizons are emitted but masked on every sample, because the seven-month extraction window observes only 12.5 percent and 7.1 percent of them. Keeping all five keys leaves num_horizons at five, so the horizon embedding table matches the MIMIC checkpoint row for row and zero-shot transfer needs no surgery.
 
