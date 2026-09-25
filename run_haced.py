@@ -290,6 +290,7 @@ def main(
             note_mode=note_mode,
             horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
             time_unit=str(config.get("data", {}).get("time_unit", "days")),
+            visit_time_key=str(config.get("data", {}).get("visit_time_key", "admit_time")),
             icd_source_prefix_size=config.get("data", {}).get("icd_source_prefix_size"),
             activate_other_for_residual_icd=bool(
                 config.get("data", {}).get("activate_other_for_residual_icd", False)
@@ -358,6 +359,9 @@ def main(
                     target_lab_mean=lab_mean,
                     target_lab_std=lab_std,
                     strict=True,
+                    allow_horizon_prefix=bool(
+                        config.get("checkpoint_adapter", {}).get("allow_horizon_prefix", False)
+                    ),
                 )
             else:
                 compatibility = load_haced_checkpoint(model, checkpoint, strict=True)

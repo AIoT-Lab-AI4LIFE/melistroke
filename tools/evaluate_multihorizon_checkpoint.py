@@ -420,6 +420,7 @@ def evaluate_current_baseline_fold(
         note_char_per_visit=config["data"].get("note_char_per_visit", 700),
         note_mode=str(config["model"].get("note_mode", "visit")),
         horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
+        visit_time_key=str(config.get("data", {}).get("visit_time_key", "admit_time")),
     )
     train_ds = HACEDDataset(
         records=train_records,
@@ -814,6 +815,7 @@ def evaluate_haced_fold(
         note_mode=note_mode,
         horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
         time_unit=str(config.get("data", {}).get("time_unit", "days")),
+        visit_time_key=str(config.get("data", {}).get("visit_time_key", "admit_time")),
         icd_source_prefix_size=config.get("data", {}).get("icd_source_prefix_size"),
         activate_other_for_residual_icd=bool(
             config.get("data", {}).get("activate_other_for_residual_icd", False)
@@ -868,11 +870,19 @@ def evaluate_haced_fold(
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 
     checkpoint = _torch_load(checkpoint_path, map_location=trainer.device)
-    compatibility = load_haced_checkpoint(trainer.model, checkpoint, strict=True)
+    compatibility = load_haced_checkpoint(
+        trainer.model,
+        checkpoint,
+        strict=True,
+        allow_horizon_prefix=bool(
+            config.get("checkpoint_adapter", {}).get("allow_horizon_prefix", False)
+        ),
+    )
     logger.info(
         f"Loaded HACED checkpoint: {checkpoint_path} | "
         f"renamed={len(compatibility['renamed'])} "
-        f"ignored={len(compatibility['ignored'])}"
+        f"ignored={len(compatibility['ignored'])} "
+        f"adapted={len(compatibility.get('adapted', []))}"
     )
     if isinstance(checkpoint, dict) and "epoch" in checkpoint:
         logger.info(f"Checkpoint best epoch: {checkpoint['epoch']}")

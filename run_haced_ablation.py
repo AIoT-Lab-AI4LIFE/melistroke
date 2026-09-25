@@ -301,6 +301,8 @@ def main(
             note_char_per_visit=config.get("data", {}).get("note_char_per_visit", 2000),
             note_mode=note_mode,
             horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
+            time_unit=str(config.get("data", {}).get("time_unit", "days")),
+            visit_time_key=str(config.get("data", {}).get("visit_time_key", "admit_time")),
         )
         collate = make_collate(
             tokenizer,

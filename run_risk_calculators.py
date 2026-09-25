@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Evaluate clinical stroke-risk scores on the admission-v3 HACED cohort.
+"""Evaluate clinical stroke-risk scores on an internal HACED cohort.
 
 The scores require no training. They nevertheless use the exact cohort,
 history truncation, label masks, patient-grouped five-fold test partitions and
@@ -7,7 +7,7 @@ metric implementation used by HACED and the learned baselines.
 
     python run_risk_calculators.py --selftest
     python run_risk_calculators.py --config configs/baselines_stroke_internal_admission_v3.yaml
-    python run_risk_calculators.py --config configs/baselines_stroke_internal_admission_v3.yaml --calculator framingham
+    python run_risk_calculators.py --config configs/baselines_stroke_internal_postdischarge_v3_1.yaml --calculator framingham
 
 The formulas do not estimate the present task's 7/30/90-day probability:
 Framingham is a 10-year primary-prevention score, CHA2DS2-VASc is an AF-only
@@ -55,7 +55,7 @@ NONCOMPARABLE_METRICS = ("Brier", "ECE", "F1", "Precision", "Recall")
 DEFAULT_SPECS = {
     "framingham": {
         "factory_name": "framingham",
-        "run_name": "RiskCalc_Internal_AdmissionV3_Framingham_5Fold",
+        "run_name": "RiskCalc_Internal_Framingham_5Fold",
         "original_target": "10-year first-stroke risk",
         "intended_population": "age 55-84 and stroke-free at baseline",
         "score_interpretation": "rank_only_for_7d_30d_90d",
@@ -63,7 +63,7 @@ DEFAULT_SPECS = {
     },
     "cha2ds2_vasc": {
         "factory_name": "cha2ds2_vasc",
-        "run_name": "RiskCalc_Internal_AdmissionV3_CHA2DS2VASc_5Fold",
+        "run_name": "RiskCalc_Internal_CHA2DS2VASc_5Fold",
         "original_target": "thromboembolic-risk point score in atrial fibrillation",
         "intended_population": "patients with documented atrial fibrillation",
         "score_interpretation": "rank_only_for_7d_30d_90d",
@@ -71,7 +71,7 @@ DEFAULT_SPECS = {
     },
     "brain_care": {
         "factory_name": "brain_care",
-        "run_name": "RiskCalc_Internal_AdmissionV3_BrainCareObservedProxy_5Fold",
+        "run_name": "RiskCalc_Internal_BrainCareObservedProxy_5Fold",
         "original_target": "modifiable brain-health score, not an event probability",
         "intended_population": "observed-component proxy; incomplete versus the 12-component score",
         "score_interpretation": "rank_only_for_7d_30d_90d",
@@ -88,8 +88,35 @@ def resolve_specs(config: dict) -> dict[str, dict]:
     }
 
 
+def _deep_merge(base: dict, override: dict) -> dict:
+    result = dict(base or {})
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+def load_config(path: str, _seen: set[Path] | None = None) -> dict:
+    """Load a YAML config with optional relative ``extends`` support."""
+    config_path = Path(path).resolve()
+    seen = set() if _seen is None else set(_seen)
+    if config_path in seen:
+        raise ValueError(f"Config inheritance cycle detected at {config_path}")
+    seen.add(config_path)
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    parent_name = raw.pop("extends", None)
+    if not parent_name:
+        return raw
+    parent_path = Path(str(parent_name))
+    if not parent_path.is_absolute():
+        parent_path = config_path.parent / parent_path
+    return _deep_merge(load_config(str(parent_path), seen), raw)
+
+
 def patient_features(record: dict) -> dict:
-    """Adapt admission-v3, then use the shared leakage-safe history extractor."""
+    """Adapt an internal record, then use the leakage-safe history extractor."""
     adapted = adapt_record(record)
     features = extract_history_only_features(adapted)
     status = resolve_vietnamese_smoking(record, features.get("smoking_status"))
@@ -400,7 +427,7 @@ def main() -> None:
         save_oof_summary,
     )
 
-    config = yaml.safe_load(Path(args.config).read_text())
+    config = load_config(args.config)
     specs = resolve_specs(config)
     bundle = load_haced_bundle(config)
     if bundle.y_masks is None:

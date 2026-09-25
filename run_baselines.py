@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import copy
 import os
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -57,6 +58,23 @@ def _deep_merge(base: dict, override: dict) -> dict:
         else:
             out[key] = copy.deepcopy(value)
     return out
+
+
+def _load_yaml_config(path: str, _seen: set[Path] | None = None) -> dict:
+    """Load a config with an optional relative ``extends`` parent config."""
+    config_path = Path(path).resolve()
+    seen = set() if _seen is None else set(_seen)
+    if config_path in seen:
+        raise ValueError(f"Config inheritance cycle detected at {config_path}")
+    seen.add(config_path)
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    parent_name = raw.pop("extends", None)
+    if not parent_name:
+        return raw
+    parent_path = Path(str(parent_name))
+    if not parent_path.is_absolute():
+        parent_path = config_path.parent / parent_path
+    return _deep_merge(_load_yaml_config(str(parent_path), seen), raw)
 
 
 def resolve_baseline_config(raw: dict, baseline: str) -> tuple[dict, str]:
@@ -112,8 +130,7 @@ def _training_dense(train_ds: HACEDDataset):
 def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
          end_fold: int | None, max_samples: int | None, epochs: int | None,
          batch_size: int | None, pretrain_epochs: int | None) -> None:
-    with open(config_path) as f:
-        raw = yaml.safe_load(f)
+    raw = _load_yaml_config(config_path)
     config, run_name = resolve_baseline_config(raw, baseline)
 
     if max_samples is not None:
@@ -214,6 +231,7 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
             note_mode=str(config["model"].get("note_mode", "visit")),
             horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
             time_unit=time_unit,
+            visit_time_key=str(config.get("data", {}).get("visit_time_key", "admit_time")),
             icd_source_prefix_size=config.get("data", {}).get("icd_source_prefix_size"),
             activate_other_for_residual_icd=bool(
                 config.get("data", {}).get("activate_other_for_residual_icd", False)
@@ -332,8 +350,7 @@ if __name__ == "__main__":
                    help="override ETHOS stage-1 epochs (mainly for smoke tests)")
     a = p.parse_args()
     if a.list:
-        with open(a.config) as f:
-            blocks = yaml.safe_load(f).get("baselines") or {}
+        blocks = _load_yaml_config(a.config).get("baselines") or {}
         for name, blk in blocks.items():
             print(f"  {name:<12} run_name={blk.get('run_name', 'BL_' + name):<14} "
                   f"type={blk.get('model', {}).get('type')}  "

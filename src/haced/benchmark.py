@@ -563,6 +563,7 @@ def load_haced_bundle(config: dict) -> LoadedHACEDBundle:
             row_idx = len(offsets)
             patient_id = int(rec["patient_id"])
             index_visit = dict(rec.get("index_visit") or rec.get("label_visit") or {})
+            index_time = rec.get("index_time") or index_visit.get("admit_time")
 
             offsets.append(offset)
 
@@ -573,7 +574,8 @@ def load_haced_bundle(config: dict) -> LoadedHACEDBundle:
                     "patient_id": patient_id,
                     "subject_id": patient_id,
                     "hadm_id": int(index_visit.get("visit_id", rec.get("index_visit_id", -1)) or -1),
-                    "admittime": index_visit.get("admit_time", rec.get("index_time")),
+                    "index_time": index_time,
+                    "admittime": index_visit.get("admit_time", index_time),
                     "subset_split": rec.get("subset_split", rec.get("split")),
                     "history_length": int(len(visits)),
                     "history_length_full": int(len(visits_all)),
@@ -699,6 +701,7 @@ class HACEDDataset(Dataset):
         note_mode: str = "patient",
         horizon_days: list[int] | tuple[int, ...] | None = None,
         time_unit: str = "days",
+        visit_time_key: str = "admit_time",
         icd_source_prefix_size: int | None = None,
         activate_other_for_residual_icd: bool = False,
     ):
@@ -761,6 +764,12 @@ class HACEDDataset(Dataset):
             raise ValueError(
                 f"Unsupported time_unit='{time_unit}'. Choose from {{'days', 'hours'}}."
             )
+        self.visit_time_key = str(visit_time_key).strip()
+        if self.visit_time_key not in {"admit_time", "discharge_time"}:
+            raise ValueError(
+                "visit_time_key must be 'admit_time' or 'discharge_time', "
+                f"got {visit_time_key!r}."
+            )
 
     def __len__(self):
         return len(self.records)
@@ -820,7 +829,14 @@ class HACEDDataset(Dataset):
                 note_sources=self.note_sources,
                 note_char_per_visit=self.note_char_per_visit,
             )
-            dates.append(_parse_timestamp(visit.get("admit_time")))
+            visit_time = visit.get(self.visit_time_key)
+            if not visit_time and self.visit_time_key == "discharge_time":
+                # Completed encounters normally have outTime. For a historical
+                # encounter missing it, its admission is the only defensible
+                # available timestamp; the index encounter itself is required
+                # to have a discharge time by the post-discharge builder.
+                visit_time = visit.get("admit_time")
+            dates.append(_parse_timestamp(visit_time))
 
         hourly = self.time_unit == "hours"
         gap_default = 6.0 if hourly else 30.0

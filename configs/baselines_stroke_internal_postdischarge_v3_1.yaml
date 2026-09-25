@@ -1,0 +1,59 @@
+# Post-discharge variants reuse the validated admission-v3 baseline definitions
+# and override only the cohort/task/output metadata. Relative `extends` is
+# resolved by run_baselines.py and run_risk_calculators.py.
+
+extends: baselines_stroke_internal_admission_v3.yaml
+project_name: HACED_Stroke_Internal_Postdischarge_V3_1_Baselines
+reference_haced_config: configs/haced_stroke_internal_postdischarge_v3_1.yaml
+
+data:
+  patients_jsonl: data/internal_stroke_postdischarge_v3_1/patients_multihorizon.jsonl
+  icd_vocab_json: data/internal_stroke_postdischarge_v3_1/icd_vocab_hybrid.json
+  label_keys: [stroke_7d, stroke_30d, stroke_90d]
+  drop_all_zero_mask: true
+  note_sources: [discharge, radiology]
+  notes_language: en_qwen_faithful_translation
+  # Keep the baseline time tensor on the same discharge landmark as HACED.
+  visit_time_key: discharge_time
+  max_icd_codes: null
+  icd_source_prefix_size: 256
+  activate_other_for_residual_icd: true
+
+task:
+  name: stroke_after_discharge
+  type: multi_horizon
+  horizons_days: [7, 30, 90]
+  num_horizons: 3
+  primary_horizons_days: [7, 30, 90]
+
+paths:
+  root_output_dir: results/baselines/stroke_internal_postdischarge_v3_1
+  output: data/internal_stroke_postdischarge_v3_1
+
+baselines:
+  lstm:
+    run_name: Baseline_Internal_PostdischargeV3_1_LSTM_5Fold
+  hitanet:
+    run_name: Baseline_Internal_PostdischargeV3_1_HiTANet_5Fold
+  ode_gat:
+    run_name: Baseline_Internal_PostdischargeV3_1_ODEGAT_5Fold
+  gt_behrt:
+    run_name: Baseline_Internal_PostdischargeV3_1_GTBEHRT_5Fold
+  kedgn:
+    run_name: Baseline_Internal_PostdischargeV3_1_KEDGN_5Fold
+  ethos:
+    run_name: Baseline_Internal_PostdischargeV3_1_ETHOS_5Fold
+  carer:
+    run_name: Baseline_Internal_PostdischargeV3_1_CARER_5Fold
+  tft_bce:
+    run_name: Baseline_Internal_PostdischargeV3_1_TFTBCE_5Fold
+
+risk_calculators:
+  framingham:
+    run_name: RiskCalc_Internal_PostdischargeV3_1_Framingham_5Fold
+    intended_population: age 55-84 and stroke-free at baseline; not recurrence-specific
+  cha2ds2_vasc:
+    run_name: RiskCalc_Internal_PostdischargeV3_1_CHA2DS2VASc_5Fold
+    intended_population: documented atrial fibrillation; score includes index-time prior stroke where documented
+  brain_care:
+    run_name: RiskCalc_Internal_PostdischargeV3_1_BrainCareObservedProxy_5Fold

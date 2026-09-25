@@ -39,12 +39,14 @@ def load_haced_checkpoint(
     checkpoint: Any,
     *,
     strict: bool = True,
+    allow_horizon_prefix: bool = False,
 ) -> dict[str, list[str]]:
     """Load a HACED checkpoint and report any explicit compatibility changes.
 
-    The loader only applies the two known HACED-Rank compatibility rules.  It
-    still performs a strict load after the conversion, so a changed tensor
-    shape or a missing current-model parameter fails loudly.
+    The loader applies only the audited HACED-Rank name conversion and, when
+    explicitly enabled, truncates an ordered horizon-embedding prefix. It
+    still performs a strict load after conversion, so every other changed
+    shape or missing current-model parameter fails loudly.
     """
 
     raw_state = state_dict_from_checkpoint(checkpoint)
@@ -52,6 +54,7 @@ def load_haced_checkpoint(
     mapped_state: dict[str, torch.Tensor] = {}
     renamed: list[str] = []
     ignored: list[str] = []
+    adapted: list[str] = []
 
     attention_names = {
         "note_attn_pool.Wq": "note_attn_pool.query",
@@ -83,10 +86,30 @@ def load_haced_checkpoint(
             ignored.append(key)
             continue
 
-        if tuple(value.shape) != tuple(model.state_dict()[new_key].shape):
-            raise RuntimeError(
-                f"Checkpoint shape mismatch for '{new_key}': "
-                f"checkpoint={tuple(value.shape)} model={tuple(model.state_dict()[new_key].shape)}"
+        expected = model.state_dict()[new_key]
+        if tuple(value.shape) != tuple(expected.shape):
+            # The post-discharge task has supported labels only for 7/30/90d,
+            # whereas the source MIMIC-IV checkpoint also learned 180/365d
+            # horizon embeddings. An explicit opt-in retains the ordered
+            # prefix and drops only unsupported later horizon rows. All other
+            # tensor mismatches remain fatal.
+            is_horizon_prefix = (
+                allow_horizon_prefix
+                and new_key == "evidence.horizon_embed.weight"
+                and value.ndim == 2
+                and expected.ndim == 2
+                and value.shape[1] == expected.shape[1]
+                and value.shape[0] > expected.shape[0]
+            )
+            if not is_horizon_prefix:
+                raise RuntimeError(
+                    f"Checkpoint shape mismatch for '{new_key}': "
+                    f"checkpoint={tuple(value.shape)} model={tuple(expected.shape)}"
+                )
+            original_shape = tuple(value.shape)
+            value = value[: expected.shape[0]].contiguous()
+            adapted.append(
+                f"{new_key}:{original_shape}->{tuple(value.shape)} (ordered horizon prefix)"
             )
         mapped_state[new_key] = value
 
@@ -99,7 +122,7 @@ def load_haced_checkpoint(
         )
 
     model.load_state_dict(mapped_state, strict=strict)
-    return {"renamed": renamed, "ignored": ignored, "missing": missing}
+    return {"renamed": renamed, "ignored": ignored, "missing": missing, "adapted": adapted}
 
 
 def load_haced_transfer_checkpoint(
@@ -115,6 +138,7 @@ def load_haced_transfer_checkpoint(
     target_lab_mean: np.ndarray | list[float],
     target_lab_std: np.ndarray | list[float],
     strict: bool = True,
+    allow_horizon_prefix: bool = False,
 ) -> dict[str, list[str]]:
     """Load a source HACED checkpoint into the hybrid internal feature space.
 
@@ -209,10 +233,15 @@ def load_haced_transfer_checkpoint(
 
     patched = dict(raw_state)
     patched[key] = new_weight
-    result = load_haced_checkpoint(model, {"model": patched}, strict=strict)
-    result["adapted"] = [
+    result = load_haced_checkpoint(
+        model,
+        {"model": patched},
+        strict=strict,
+        allow_horizon_prefix=allow_horizon_prefix,
+    )
+    result["adapted"].extend([
         f"{key}:{tuple(old_weight.shape)}->{tuple(new_weight.shape)}",
         f"lab_affine:{num_lab_items}",
         f"icd_residual_columns:{target_num_icd_codes-source_num_icd_codes}",
-    ]
+    ])
     return result
