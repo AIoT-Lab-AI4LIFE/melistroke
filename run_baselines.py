@@ -30,18 +30,19 @@ from src.baselines import (
     build_baseline_model,
     fit_view_encoder,
 )
-from src.baselines.graph_builder import build_adjacency_matrix_from_sequences
-from src.baselines.wrappers import dense_visit_features
+from src.baselines.graph_builder import build_adjacency_matrix_from_batches
+from src.baselines.wrappers import chronological_times, dense_visit_features
 from src.haced.benchmark import (
     CANONICAL_RACE_CATEGORIES,
     HACEDDataset,
     HACEDTrainer,
     load_haced_bundle,
 )
-from src.haced.cv import iter_grouped_cv_splits
+from src.haced.cv import iter_grouped_cv_splits, validate_hospital_disjoint_fold
 from src.haced.multihorizon import (
     compute_pos_weight,
     resolve_horizon_keys,
+    resolve_horizon_values,
     save_multihorizon_metrics,
     save_oof_summary,
     save_multihorizon_summary,
@@ -93,13 +94,22 @@ def resolve_baseline_config(raw: dict, baseline: str) -> tuple[dict, str]:
 
 def _training_adjacency(train_ds: HACEDDataset, threshold: float, logger) -> torch.Tensor:
     """ODE-GAT needs a feature-correlation graph estimated on training data only."""
-    seqs, lengths = [], []
-    for i in range(len(train_ds)):
-        sample = train_ds[i]
-        seqs.append(dense_visit_features({k: v.unsqueeze(0) for k, v in sample.items()
-                                          if k in ("icd_seq", "lab_seq", "lab_mask")})[0].numpy())
-        lengths.append(int(sample["visit_mask"].sum().item()))
-    adj = build_adjacency_matrix_from_sequences(np.stack(seqs), np.asarray(lengths), threshold=threshold)
+    def batches():
+        parts, count = [], 0
+        for i in range(len(train_ds)):
+            sample = train_ds[i]
+            n = int(sample["visit_mask"].sum())
+            x = dense_visit_features({k: sample[k].unsqueeze(0)
+                                      for k in ("icd_seq", "lab_seq", "lab_mask")})[0].numpy()
+            parts.append(x[:n])
+            count += n
+            if count >= 4096:
+                yield np.concatenate(parts)
+                parts, count = [], 0
+        if parts:
+            yield np.concatenate(parts)
+    n_features = train_ds.num_codes + 2 * len(train_ds.lab_name2idx)
+    adj = build_adjacency_matrix_from_batches(batches(), n_features, threshold=threshold)
     logger.info(f"ODE-GAT adjacency: {tuple(adj.shape)} | density={float(adj.mean()):.4f}")
     return adj
 
@@ -111,20 +121,24 @@ def _training_dense(train_ds: HACEDDataset):
     this. Both are train-fold-only quantities, so the matrix is built from the
     training dataset alone -- never from the bundle.
     """
-    seqs, lengths, statics, times = [], [], [], []
+    n = len(train_ds)
+    seqs = np.empty((n, train_ds.max_visits, train_ds.num_codes + 2 * len(train_ds.lab_name2idx)), dtype=np.float32)
+    lengths = np.empty(n, dtype=np.int64)
+    statics = np.empty((n, train_ds.demo_dim), dtype=np.float32)
+    times = np.empty((n, train_ds.max_visits), dtype=np.float32)
     for i in range(len(train_ds)):
         sample = train_ds[i]
-        seqs.append(
+        seqs[i] = (
             dense_visit_features(
                 {k: v.unsqueeze(0) for k, v in sample.items()
                  if k in ("icd_seq", "lab_seq", "lab_mask")}
             )[0].numpy()
         )
-        lengths.append(int(sample["visit_mask"].sum().item()))
-        statics.append(sample["demo"].numpy())
-        times.append(sample["time_intervals"].squeeze(-1).numpy())
-    return (np.stack(seqs), np.asarray(lengths, dtype=np.int64),
-            np.stack(statics), np.stack(times))
+        lengths[i] = int(sample["visit_mask"].sum().item())
+        statics[i] = sample["demo"].numpy()
+        times[i] = chronological_times({k: sample[k].unsqueeze(0)
+                                      for k in ("elapsed_time", "visit_mask")})[0].numpy()
+    return seqs, lengths, statics, times
 
 
 def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
@@ -203,6 +217,9 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
             continue
         logger.info(f"\n=== FOLD {fold.fold_id}/{n_folds} ===")
         logger.info(f"train={len(fold.train_idx)} val={len(fold.val_idx)} test={len(fold.test_idx)}")
+        if config["cv"].get("require_hospital_disjoint", False):
+            validate_hospital_disjoint_fold(meta_df, fold)
+            logger.info("Verified patient/hospital-disjoint train, validation and test partitions.")
         logger.info(f"Train pos_weight={compute_pos_weight(y[fold.train_idx], y_masks[fold.train_idx]).round(4).tolist()}")
 
         train_records = select_records(bundle.records, fold.train_idx)
@@ -229,7 +246,7 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
             note_sources=config["data"].get("note_sources", ["summary", "exam"]),
             note_char_per_visit=config["data"].get("note_char_per_visit", 700),
             note_mode=str(config["model"].get("note_mode", "visit")),
-            horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
+            horizon_days=resolve_horizon_values(config),
             time_unit=time_unit,
             visit_time_key=str(config.get("data", {}).get("visit_time_key", "admit_time")),
             icd_source_prefix_size=config.get("data", {}).get("icd_source_prefix_size"),
@@ -265,6 +282,7 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
                 logger=logger,
             )
             model_cfg = {**model_cfg, **extra_cfg}
+            del dense, dense_lengths, dense_static, dense_times
 
         model = build_baseline_model(
             model_cfg=model_cfg,
@@ -275,6 +293,10 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
             num_horizons=num_horizons,
         )
         if str(config["model"]["type"]).lower() == "ode_gat":
+            logger.info(
+                f"ODE-GAT integration | input_unit={time_unit} | "
+                f"time_scale={model.core.ode.time_scale} | step_size={model.core.ode.step_size}"
+            )
             model.set_adj_matrix(_training_adjacency(
                 datasets["train"], float(config["model"].get("adj_threshold", 0.3)), logger))
         if view_encoder is not None:

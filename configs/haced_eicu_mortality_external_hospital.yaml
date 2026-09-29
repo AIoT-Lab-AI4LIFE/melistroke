@@ -1,0 +1,89 @@
+# Hospital-held-out eICU mortality. Each sequence step is a historical 4h
+# window; predictions are at 24/48/96h after first ICU admission, not per visit.
+project_name: HACED_eICU_MORTALITY_EXTERNAL_HOSPITAL
+run_name: HACED
+
+data:
+  format: carer_jsonl_benchmark
+  patients_jsonl: data/eicu_mortality_external_hospital/patients_multihorizon.jsonl
+  icd_vocab_json: data/eicu_mortality_external_hospital/icd_vocab.json
+  label_keys: [mortality_6h, mortality_12h, mortality_24h, mortality_48h, mortality_72h]
+  drop_all_zero_mask: true
+  time_unit: hours
+  visit_time_key: admit_time    # Builder stamps the END of each historical window.
+  max_visits: 50
+  visit_truncation: tail
+  note_char_per_visit: 2000
+  max_icd_codes: 256
+  include_icd_other_bucket: true
+  lab_names: [creatinine, blood_urea_nitrogen, sodium, potassium, chloride, bicarbonate, anion_gap, glucose, white_blood_cells, hemoglobin, platelet_count, albumin, total_bilirubin, lactate, ph]
+
+task:
+  name: mortality
+  type: multi_horizon
+  horizons_hours: [6, 12, 24, 48, 72]
+  num_horizons: 5
+
+paths:
+  root_output_dir: results/haced/eicu_mortality_external_hospital
+  output: data/eicu_mortality_external_hospital
+
+cv:
+  strategy: fixed_split
+  require_hospital_disjoint: true
+  split_path: data/eicu_mortality_external_hospital/split_hospital.json
+  n_folds: 1
+  random_state: 42
+
+rationale:
+  enabled: false
+
+model:
+  type: haced
+  icd_embed_dim: 64
+  hidden_dim: 256
+  dropout: 0.3
+  clinical_longformer: yikuan8/Clinical-Longformer
+  use_notes: true
+  note_mode: visit
+  time_attn_dim: 64
+  transformer_heads: 4
+  transformer_layers: 1
+  prediction_head: bce
+  hist_feature_dim: 6
+  use_evidence_decomposition: true
+  use_chronic_stream: true
+  use_acute_stream: true
+  use_historical_stream: false
+
+training:
+  epochs: 50
+  batch_size: 4
+  # Every training sample is used exactly once per epoch. Reorder batches so
+  # observed positives meet observed hard negatives at a compatible horizon.
+  batch_sampler: hard_negative_pairs
+  learning_rate: 0.0001
+  weight_decay: 0.00001
+  early_stopping_patience: 5
+  gamma: 0.0
+  grad_clip: 1.0
+  device: cuda
+  num_workers: 4
+  max_reason_tokens: 8
+  max_note_tokens: 256
+  pos_weight: auto
+  selection_metric: macro_AUPRC
+  pair_ranking_weight: 0.05
+  pair_ranking_horizons: all
+  pair_margin: 0.02
+  gate_prior_weight: 0.01
+  # Explicitly retain the compact final objective in docs/method_haced.md.
+  note_contrastive_weight: 0.0
+  temporal_age_weight: 0.0
+  historical_cf_weight: 0.0
+  decorrelation_weight: 0.0
+  smoothness_weight: 0.0
+
+loss:
+  objective: bce
+  monotonic_weight: 0.01

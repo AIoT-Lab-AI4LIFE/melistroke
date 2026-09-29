@@ -42,6 +42,16 @@ def _visit_lengths(batch: dict) -> torch.Tensor:
     return batch["visit_mask"].sum(dim=1).clamp_min(1).long()
 
 
+def chronological_times(batch: dict) -> torch.Tensor:
+    """Elapsed clock from the first retained window, in the dataset time unit."""
+    if "elapsed_time" in batch:
+        times = batch["elapsed_time"].squeeze(-1).cumsum(dim=1)
+    else:
+        recency = batch["time_intervals"].squeeze(-1)
+        times = recency[:, :1] - recency
+    return times * batch["visit_mask"].to(times.dtype)
+
+
 def _extract_logits(outputs):
     """Mirror MultiHorizonSequenceTrainer._extract_logits_and_aux."""
     if isinstance(outputs, dict):
@@ -62,15 +72,17 @@ def _last_step_logits(logits: torch.Tensor, lengths: torch.Tensor) -> torch.Tens
 class DenseSequenceBaseline(nn.Module):
     """Wraps any model with a ``(x_seq, lengths, x_static, times)`` signature.
 
-    Covers LSTM, HiTANet and ODE-GAT. ``times`` is the reverse time-to-last-visit
-    channel, which is what HiTANet's time projector expects.
+    Covers LSTM, HiTANet and ODE-GAT. HiTANet reads reverse time-to-index;
+    ODE-GAT reads an increasing clock so integration gaps are nonnegative.
     """
 
-    def __init__(self, core: nn.Module, ode_lambda_1: float = 0.0, ode_lambda_2: float = 0.0):
+    def __init__(self, core: nn.Module, ode_lambda_1: float = 0.0, ode_lambda_2: float = 0.0,
+                 chronological: bool = False):
         super().__init__()
         self.core = core
         self.ode_lambda_1 = float(ode_lambda_1)
         self.ode_lambda_2 = float(ode_lambda_2)
+        self.chronological = bool(chronological)
 
     def set_adj_matrix(self, adj: torch.Tensor) -> None:
         if hasattr(self.core, "set_adj_matrix"):
@@ -112,7 +124,8 @@ class DenseSequenceBaseline(nn.Module):
             x_seq,
             lengths,
             batch["demo"],
-            times=batch["time_intervals"].squeeze(-1),
+            times=(chronological_times(batch) if self.chronological
+                   else batch["time_intervals"].squeeze(-1)),
         )
         logits, aux = _extract_logits(outputs)
         logits = _last_step_logits(logits, lengths)
@@ -270,6 +283,7 @@ class VariableViewBaseline(_NumpyViewBaseline):
         del return_explanations
         adapter = self._require_encoder()
         x, lengths, times, _ = self._numpy_view(batch)
+        times = chronological_times(batch).detach().cpu().numpy()
         rows = [
             adapter.transform_sequence(x[i], int(lengths[i].item()), times_days=times[i])
             for i in range(x.shape[0])
@@ -307,13 +321,21 @@ class TokenStreamBaseline(_NumpyViewBaseline):
     ``MultiHorizonEthosTrainer`` on `main`.
     """
 
-    def __init__(self, core: nn.Module, lm_weight: float = 0.1):
+    def __init__(self, core: nn.Module, lm_weight: float = 0.1, time_unit: str = "days"):
         super().__init__(core)
         self.lm_weight = float(lm_weight)
+        self.time_unit = str(time_unit).lower()
+        if self.time_unit not in {"days", "hours"}:
+            raise ValueError(f"Unsupported ETHOS time_unit={time_unit!r}.")
 
     def _tokenize(self, batch: dict):
         tokenizer = self._require_encoder()
         x, lengths, times, demo = self._numpy_view(batch)
+        times = chronological_times(batch).detach().cpu().numpy()
+        # ETHOS separator boundaries are explicitly defined in days. A 4h gap
+        # must produce a 2h-6h token, rather than a multi-day token.
+        if self.time_unit == "hours":
+            times = times / 24.0
         # Placeholder outcome token, exactly as the multi-horizon runner on
         # `main` does. Passing batch["targets"] here would both crash on the
         # (B, K) shape and put a label inside the stream.

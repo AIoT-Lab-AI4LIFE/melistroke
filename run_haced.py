@@ -9,7 +9,7 @@ import torch
 import yaml
 from transformers import AutoTokenizer
 
-from src.haced.cv import iter_grouped_cv_splits
+from src.haced.cv import iter_grouped_cv_splits, validate_hospital_disjoint_fold
 from src.haced.benchmark import (
     CANONICAL_RACE_CATEGORIES,
     HACEDDataset,
@@ -24,6 +24,7 @@ from src.haced.benchmark import (
 from src.haced.multihorizon import (
     compute_pos_weight,
     resolve_horizon_keys,
+    resolve_horizon_values,
     save_multihorizon_metrics,
     save_multihorizon_summary,
     save_oof_summary,
@@ -252,6 +253,9 @@ def main(
             continue
         logger.info(f"\n=== FOLD {fold.fold_id}/{n_folds} ===")
         logger.info(f"Split sizes | train={len(fold.train_idx)} | val={len(fold.val_idx)} | test={len(fold.test_idx)}")
+        if config["cv"].get("require_hospital_disjoint", False):
+            validate_hospital_disjoint_fold(meta_df, fold)
+            logger.info("Verified patient/hospital-disjoint train, validation and test partitions.")
         logger.info(
             f"Test observed={y_masks[fold.test_idx].sum(axis=0).astype(int).tolist()} | "
             f"positive={(y[fold.test_idx] * y_masks[fold.test_idx]).sum(axis=0).astype(int).tolist()}"
@@ -288,7 +292,7 @@ def main(
             note_sources=note_sources,
             note_char_per_visit=note_char_per_visit,
             note_mode=note_mode,
-            horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
+            horizon_days=resolve_horizon_values(config),
             time_unit=str(config.get("data", {}).get("time_unit", "days")),
             visit_time_key=str(config.get("data", {}).get("visit_time_key", "admit_time")),
             icd_source_prefix_size=config.get("data", {}).get("icd_source_prefix_size"),
@@ -301,6 +305,10 @@ def main(
             labels=y[fold.train_idx],
             label_masks=y_masks[fold.train_idx],
             meta_idx=fold.train_idx,
+            hard_negative_candidates=(
+                meta_df["tag_hard_negative_candidate"].to_numpy(dtype=bool)[fold.train_idx]
+                if "tag_hard_negative_candidate" in meta_df else None
+            ),
             **common_ds,
         )
         val_ds = HACEDDataset(

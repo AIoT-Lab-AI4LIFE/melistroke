@@ -26,6 +26,25 @@ class BenchmarkFold:
     test_idx: np.ndarray
 
 
+def validate_hospital_disjoint_fold(meta_df: pd.DataFrame, fold: BenchmarkFold) -> None:
+    """Fail before fitting anything if an external-hospital protocol is violated."""
+    rows = {name: getattr(fold, f"{name}_idx") for name in ("train", "val", "test")}
+    all_rows = np.concatenate(list(rows.values()))
+    if len(all_rows) != len(meta_df) or len(np.unique(all_rows)) != len(meta_df):
+        raise ValueError("External hospital split must cover every sample exactly once.")
+    if "hospital_id" not in meta_df or meta_df["hospital_id"].isna().any():
+        raise ValueError("External hospital evaluation requires hospital_id metadata.")
+    for column in ("patient_id", "hospital_id"):
+        sets = {name: set(meta_df.iloc[idx][column].tolist()) for name, idx in rows.items()}
+        for a, b in (("train", "val"), ("train", "test"), ("val", "test")):
+            if sets[a] & sets[b]:
+                raise ValueError(f"External hospital split overlaps {column}: {a}/{b}.")
+    if "subset_split" in meta_df:
+        for name, idx in rows.items():
+            if not meta_df.iloc[idx]["subset_split"].eq(name).all():
+                raise ValueError(f"Fixed split disagrees with dataset partition for {name}.")
+
+
 def iter_grouped_cv_splits(
     y: np.ndarray,
     groups: np.ndarray,

@@ -1,7 +1,7 @@
 """CARER, ported from `main` and run on the HACED harness.
 
-Copied verbatim from the branch that produced the paper's MIMIC-IV numbers, with
-only import paths changed:
+Ported from the branch that produced the paper's MIMIC-IV numbers, retaining
+the native architecture and preserving recurrent state across padding:
 
   * the four multimodal encoders from
     ``src/sequence/carer-pipeline/models/encoders.py`` -- interval-aware
@@ -177,9 +177,10 @@ class LabValueEncoder(nn.Module):
         c = torch.zeros(B, self.cell.hidden_dim, device=dev)
 
         for t in range(T):
-            h, c = self.cell(x[:, t], h, c, time_intervals[:, t])
-            m = visit_mask[:, t].unsqueeze(-1).float()
-            h, c = h * m, c * m
+            next_h, next_c = self.cell(x[:, t], h, c, time_intervals[:, t])
+            m = visit_mask[:, t].unsqueeze(-1).bool()
+            h = torch.where(m, next_h, h)
+            c = torch.where(m, next_c, c)
 
         return self.out(h)
 
@@ -212,10 +213,18 @@ class ClinicalNoteEncoder(nn.Module):
         super().__init__()
         from transformers import AutoModel
         self.model = AutoModel.from_pretrained(model_name, **(pretrained_kwargs or {}))
+        self.freeze = bool(freeze)
         if freeze:
             for p in self.model.parameters():
                 p.requires_grad = False
+            self.model.eval()
         self.proj = nn.Linear(self.model.config.hidden_size, output_dim)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if self.freeze:
+            self.model.eval()
+        return self
 
     def forward(self, input_ids, attention_mask):
         out = self.model(input_ids=input_ids, attention_mask=attention_mask)
@@ -420,5 +429,3 @@ class CARERModel(nn.Module):
             if self.use_notes and note_attn is not None:
                 out["note_attention"] = note_attn
         return out
-
-

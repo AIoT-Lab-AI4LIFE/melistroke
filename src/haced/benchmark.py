@@ -29,6 +29,7 @@ from src.haced.multihorizon import (
     is_multihorizon_config,
     metrics_for_selection,
     resolve_horizon_keys,
+    resolve_horizon_values,
     save_multihorizon_metrics,
 )
 from src.haced.metrics import (
@@ -37,6 +38,7 @@ from src.haced.metrics import (
     probability_columns,
 )
 from src.haced.model import HACEDModel
+from src.haced.sampling import HardNegativePairBatchSampler
 
 
 DUMMY_RATIONALE = "No clinical reasoning available."
@@ -573,6 +575,9 @@ def load_haced_bundle(config: dict) -> LoadedHACEDBundle:
                     "sample_id": str(rec.get("sample_id") or f"{patient_id}_{index_visit.get('visit_id', -1)}"),
                     "patient_id": patient_id,
                     "subject_id": patient_id,
+                    "hospital_id": rec.get("hospital_id"),
+                    "hospital_stay_id": rec.get("hospital_stay_id"),
+                    "index_hours": rec.get("index_hours"),
                     "hadm_id": int(index_visit.get("visit_id", rec.get("index_visit_id", -1)) or -1),
                     "index_time": index_time,
                     "admittime": index_visit.get("admit_time", index_time),
@@ -704,6 +709,7 @@ class HACEDDataset(Dataset):
         visit_time_key: str = "admit_time",
         icd_source_prefix_size: int | None = None,
         activate_other_for_residual_icd: bool = False,
+        hard_negative_candidates: np.ndarray | None = None,
     ):
         self.records = records
         self.labels = np.asarray(labels)
@@ -713,6 +719,11 @@ class HACEDDataset(Dataset):
             self.labels = self.labels.astype(np.float32)
         self.label_masks = None if label_masks is None else np.asarray(label_masks).astype(np.float32)
         self.meta_idx = np.asarray(meta_idx, dtype=np.int64)
+        self.hard_negative_candidates = (
+            None if hard_negative_candidates is None else np.asarray(hard_negative_candidates, dtype=bool)
+        )
+        if self.hard_negative_candidates is not None and self.hard_negative_candidates.shape != (len(records),):
+            raise ValueError("hard_negative_candidates must have one flag per record.")
         self.icd_name_to_idx = {code: i for i, code in enumerate(icd_codes)}
         self.include_icd_other_bucket = bool(include_icd_other_bucket)
         self.other_icd_idx = len(icd_codes) if self.include_icd_other_bucket else None
@@ -1095,12 +1106,33 @@ class HACEDTrainer:
         self.resume_path = train_cfg.get("resume_path")
 
     def _get_loader(self, dataset, shuffle: bool = False):
+        strategy = str(self.cfg["training"].get("batch_sampler", "random")).lower()
+        if strategy not in {"random", "hard_negative_pairs"}:
+            raise ValueError(f"Unsupported training.batch_sampler={strategy!r}.")
+        if shuffle and dataset is self.train_ds and strategy == "hard_negative_pairs":
+            if not isinstance(self.model, HACEDModel) or self.model.pair_ranking_weight <= 0:
+                raise ValueError("hard_negative_pairs requires HACED with pair_ranking_weight > 0.")
+            candidates = dataset.hard_negative_candidates
+            if candidates is None:
+                candidates = np.asarray([
+                    bool((r.get("hard_negative_tags") or {}).get("hard_negative_candidate", False))
+                    for r in dataset.records
+                ], dtype=bool)
+            sampler = HardNegativePairBatchSampler(
+                dataset.labels, dataset.label_masks, candidates, self.batch_size,
+                self.model.pair_ranking_horizons,
+                seed=int(self.cfg["cv"].get("random_state", 42)) + self.fold_id - 1,
+            )
+            len(sampler)
+            self.logger.info(f"Hard-negative pair batches | {sampler.stats}")
+            return DataLoader(dataset, batch_sampler=sampler, num_workers=self.num_workers,
+                              pin_memory=self.device.type == "cuda", collate_fn=self.collate_fn)
         return DataLoader(
             dataset,
             batch_size=self.batch_size,
             shuffle=shuffle,
             num_workers=self.num_workers,
-            pin_memory=torch.cuda.is_available(),
+            pin_memory=self.device.type == "cuda",
             collate_fn=self.collate_fn,
         )
 
@@ -1242,9 +1274,13 @@ class HACEDTrainer:
 
         patience_counter = self.patience_counter
         for epoch in range(self.start_epoch, self.epochs):
+            if hasattr(train_loader.batch_sampler, "set_epoch"):
+                train_loader.batch_sampler.set_epoch(epoch)
             self.model.train()
             total = cls = aux = align = 0.0
             num_batches = 0
+            pair_batches = 0
+            pair_loss_total = 0.0
             for batch in train_loader:
                 batch = self._move_batch(batch)
                 if epoch == self.start_epoch and num_batches == 0:
@@ -1258,9 +1294,28 @@ class HACEDTrainer:
                 self.optimizer.zero_grad()
                 out = self.model(batch)
                 losses = self._compute_loss(out, batch)
+                if not bool(torch.isfinite(losses["total"])):
+                    raise FloatingPointError(f"Nonfinite training loss at epoch={epoch}, batch={num_batches}.")
+                pair_value = losses.get("aux_hard_negative_pair")
+                if pair_value is not None:
+                    pair_batches += int(float(pair_value.detach()) > 0)
+                    pair_loss_total += float(pair_value.detach())
                 losses["total"].backward()
-                if self.grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+                # A finite forward loss can still yield nonfinite gradients.
+                # Reject them before clipping/AdamW can corrupt the weights.
+                try:
+                    torch.nn.utils.clip_grad_norm_(
+                        self.model.parameters(),
+                        self.grad_clip if self.grad_clip > 0 else float("inf"),
+                        error_if_nonfinite=True,
+                    )
+                except RuntimeError as exc:
+                    if "non-finite" not in str(exc):
+                        raise
+                    raise FloatingPointError(
+                        f"Nonfinite training gradients at epoch={epoch}, batch={num_batches}; "
+                        "optimizer step was not applied."
+                    ) from exc
                 self.optimizer.step()
                 total += float(losses["total"].item())
                 cls += float(losses["cls"].item())
@@ -1278,6 +1333,8 @@ class HACEDTrainer:
                     "train_cls": cls / max(num_batches, 1),
                     "train_align": align / max(num_batches, 1),
                     "train_aux": aux / max(num_batches, 1),
+                    "train_hard_negative_pair": pair_loss_total / max(num_batches, 1),
+                    "train_hard_negative_pair_batches": pair_batches,
                     "val_loss": val_loss,
                     **val_metrics["macro"],
                 }
@@ -1430,7 +1487,7 @@ def build_haced_model(
         transformer_heads=int(model_cfg.get("transformer_heads", 4)),
         transformer_layers=int(model_cfg.get("transformer_layers", 1)),
         use_rationale=bool(config.get("rationale", {}).get("enabled", False)),
-        horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
+        horizon_days=resolve_horizon_values(config),
         prediction_head="bce",
         hist_feature_dim=int(model_cfg.get("hist_feature_dim", len(TARGET_LIKE_FEATURE_NAMES))),
         use_evidence_decomposition=bool(model_cfg.get("use_evidence_decomposition", True)),

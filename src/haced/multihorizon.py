@@ -35,11 +35,41 @@ def horizon_label_keys(horizons: Iterable[int] | None = None) -> list[str]:
     return [f"stroke_{int(day)}d" for day in values]
 
 
+def resolve_horizon_values(config: dict) -> list[int]:
+    """Resolve durations in data.time_unit, retaining legacy horizons_days configs."""
+    task = dict(config.get("task", {}))
+    unit = str(config.get("data", {}).get("time_unit", "days")).lower()
+    if unit not in {"days", "hours"}:
+        raise ValueError(f"Unsupported time_unit={unit!r}.")
+    if "horizons_hours" in task:
+        if unit != "hours":
+            raise ValueError("task.horizons_hours requires data.time_unit='hours'.")
+        raw = task["horizons_hours"]
+        if "horizons_days" in task and list(task["horizons_days"]) != list(raw):
+            raise ValueError("Conflicting horizons_hours and legacy horizons_days.")
+    else:
+        raw = task.get("horizons_days", DEFAULT_HORIZON_DAYS)
+    values = [int(v) for v in raw]
+    if not values or any(v <= 0 or float(v) != float(r) for v, r in zip(values, raw)):
+        raise ValueError("Horizon durations must be positive integers.")
+    if any(a >= b for a, b in zip(values, values[1:])):
+        raise ValueError("Horizon durations must be strictly increasing.")
+    return values
+
+
 def resolve_horizon_keys(config: dict) -> list[str]:
     data_cfg = dict(config.get("data", {}))
     if data_cfg.get("label_keys"):
-        return [str(item) for item in data_cfg["label_keys"]]
+        keys = [str(item) for item in data_cfg["label_keys"]]
+        if "horizons_hours" in config.get("task", {}):
+            horizons = resolve_horizon_values(config)
+            expected = [f"{config['task']['name']}_{h}h" for h in horizons]
+            if keys != expected:
+                raise ValueError(f"Hourly label_keys must match task horizons: {expected}.")
+        return keys
     task_cfg = dict(config.get("task", {}))
+    if "horizons_hours" in task_cfg:
+        return [f"{task_cfg['name']}_{h}h" for h in resolve_horizon_values(config)]
     horizons = task_cfg.get("horizons_days", DEFAULT_HORIZON_DAYS)
     return horizon_label_keys(horizons)
 

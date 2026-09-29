@@ -77,6 +77,7 @@ from src.haced.cv import iter_grouped_cv_splits as iter_haced_cv_splits  # noqa:
 from src.haced.multihorizon import (  # noqa: E402
     compute_pos_weight as compute_haced_pos_weight,
     resolve_horizon_keys as resolve_haced_horizon_keys,
+    resolve_horizon_values as resolve_haced_horizon_values,
     save_multihorizon_metrics as save_haced_multihorizon_metrics,
     save_multihorizon_summary as save_haced_multihorizon_summary,
     save_oof_summary as save_haced_oof_summary,
@@ -419,7 +420,7 @@ def evaluate_current_baseline_fold(
         note_sources=config["data"].get("note_sources", ["summary", "exam"]),
         note_char_per_visit=config["data"].get("note_char_per_visit", 700),
         note_mode=str(config["model"].get("note_mode", "visit")),
-        horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
+        horizon_days=resolve_haced_horizon_values(config),
         visit_time_key=str(config.get("data", {}).get("visit_time_key", "admit_time")),
     )
     train_ds = HACEDDataset(
@@ -611,7 +612,7 @@ def evaluate_carer_fold(
         note_sources=note_sources,
         note_char_per_visit=note_char_per_visit,
         note_mode=note_mode,
-        horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
+        horizon_days=resolve_haced_horizon_values(config),
     )
     train_ds = CARERBenchmarkDataset(
         records=train_records,
@@ -813,7 +814,7 @@ def evaluate_haced_fold(
         note_sources=note_sources,
         note_char_per_visit=note_char_per_visit,
         note_mode=note_mode,
-        horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
+        horizon_days=resolve_haced_horizon_values(config),
         time_unit=str(config.get("data", {}).get("time_unit", "days")),
         visit_time_key=str(config.get("data", {}).get("visit_time_key", "admit_time")),
         icd_source_prefix_size=config.get("data", {}).get("icd_source_prefix_size"),

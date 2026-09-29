@@ -1,0 +1,217 @@
+# Same data, hospital split, vocabulary, hourly clocks, train-only lab scaling,
+# positive weights and validation-selection metric as the new HACED config.
+# Architecture-specific views are fitted exclusively on the training fold.
+# Baselines use ordinary batches and masked BCE; ETHOS also retains its own LM.
+project_name: HACED_eICU_MORTALITY_EXTERNAL_HOSPITAL_BASELINES
+
+data:
+  format: carer_jsonl_benchmark
+  patients_jsonl: data/eicu_mortality_external_hospital/patients_multihorizon.jsonl
+  icd_vocab_json: data/eicu_mortality_external_hospital/icd_vocab.json
+  label_keys: [mortality_6h, mortality_12h, mortality_24h, mortality_48h, mortality_72h]
+  drop_all_zero_mask: true
+  time_unit: hours
+  visit_time_key: admit_time
+  max_visits: 50
+  visit_truncation: tail
+  note_char_per_visit: 2000
+  max_icd_codes: 256
+  include_icd_other_bucket: true
+  lab_names: [creatinine, blood_urea_nitrogen, sodium, potassium, chloride, bicarbonate, anion_gap, glucose, white_blood_cells, hemoglobin, platelet_count, albumin, total_bilirubin, lactate, ph]
+
+task:
+  name: mortality
+  type: multi_horizon
+  horizons_hours: [6, 12, 24, 48, 72]
+  num_horizons: 5
+
+paths:
+  root_output_dir: results/haced/eicu_mortality_external_hospital
+  output: data/eicu_mortality_external_hospital
+
+cv:
+  strategy: fixed_split
+  require_hospital_disjoint: true
+  split_path: data/eicu_mortality_external_hospital/split_hospital.json
+  n_folds: 1
+  random_state: 42
+
+rationale:
+  enabled: false
+
+defaults:
+  model:
+    dropout: 0.3
+    hidden_dim: 256
+    use_notes: false
+    note_mode: visit
+    clinical_longformer: yikuan8/Clinical-Longformer
+  training:
+    epochs: 50
+    batch_size: 4
+    batch_sampler: random
+    learning_rate: 0.0001
+    weight_decay: 0.00001
+    early_stopping_patience: 5
+    gamma: 0.0
+    grad_clip: 1.0
+    device: cuda
+    num_workers: 4
+    max_reason_tokens: 8
+    max_note_tokens: 256
+    pos_weight: auto
+    selection_metric: macro_AUPRC
+    pair_ranking_weight: 0.0
+    gate_prior_weight: 0.0
+  loss:
+    objective: bce
+    monotonic_weight: 0.0
+
+baselines:
+  lstm:
+    run_name: BL_lstm
+    model: {type: lstm, num_layers: 1, bidirectional: false}
+    training: {batch_size: 128}
+
+  hitanet:
+    run_name: BL_hitanet
+    model:
+      type: hitanet
+      time_hidden_dim: 64
+      key_hidden_dim: 64
+      time_attn_dim: 64
+      num_heads: 4
+      num_layers: 1
+      ff_dim: 1024
+      time_scale: 72.0             # Hours; its input is recency to index.
+      use_static: true
+    training: {batch_size: 64}
+
+  ode_gat:
+    run_name: BL_ode_gat
+    model:
+      type: ode_gat
+      ode_hidden: 128
+      gat_hidden: 64
+      gat_heads: 4
+      mlp_hidden: [128]
+      solver: rk4
+      time_scale: 24.0             # Increasing hour clock -> internal ODE days.
+      step_size: 0.25              # At most 6h per RK4 step; subdivide long gaps.
+      max_delta_t: 72.0            # Gap cap in input hours, before time scaling.
+      adj_threshold: 0.3
+      ode_lambda_1: 0.0
+      ode_lambda_2: 0.0
+    training: {batch_size: 2}
+
+  gt_behrt:
+    run_name: BL_gt_behrt
+    model:
+      type: gt_behrt
+      max_nodes_per_visit: 32
+      num_value_bins: 10
+      min_values_for_bins: 8
+      include_icd: true
+      include_lab_bins: true
+      include_omr_bins: false
+      graph_embed_dim: 108
+      graph_layers: 3
+      graph_heads: 2
+      graph_dropout: 0.2
+      hidden_size: 540
+      temporal_layers: 6
+      temporal_heads: 12
+      intermediate_size: 512
+      age_vocab_size: 103
+      time_vocab_size: 367          # Integer hour recency; retained span <= 200h.
+      type_vocab_size: 11
+    training:
+      batch_size: 32
+      learning_rate: 0.00003
+      weight_decay: 0.01
+
+  kedgn:
+    run_name: BL_kedgn
+    model:
+      type: kedgn
+      kedgn_hidden_dim: 12
+      query_vector_dim: 5
+      node_emb_dim: 16
+      classifier_hidden: 200
+      rarity_alpha: 1.0
+      plm_rep_dim: 768
+      use_static: true
+      include_icd: true
+      include_labs: true
+      include_omr: false
+      normalize_continuous: true
+      time_scale: 72.0             # Increasing hour clock / 72.
+      semantic:
+        source: template
+        encoder: plm
+        model_name: yikuan8/Clinical-Longformer
+        plm_rep_dim: 768
+        cache_dir: results/haced/eicu_mortality_external_hospital/_cache/kedgn_semantics
+        local_files_only: true
+        device: cpu
+        batch_size: 16
+        max_length: 128
+    training:
+      batch_size: 8
+      learning_rate: 0.001
+      weight_decay: 0.00001
+
+  ethos:
+    run_name: BL_ethos
+    model:
+      type: ethos
+      n_quantiles: 10
+      max_seq_len: 512
+      dynamic_top_k: 12
+      static_top_k: 8
+      include_time_tokens: true
+      d_model: 256
+      num_heads: 8
+      num_layers: 4
+      ff_mult: 4
+      ethos_dropout: 0.1
+      stage2_lm_weight: 0.1
+    training:
+      pretrain_epochs: 20
+      pretrain_patience: 5
+      pretrain_learning_rate: 0.0008
+      pretrain_weight_decay: 0.01
+      batch_size: 64
+      learning_rate: 0.0003
+
+  # Both multimodal baselines read the same structured pseudo-notes as HACED.
+  # CARER uses its native patient-level text fusion, without generated rationale.
+  carer:
+    run_name: BL_carer
+    model:
+      type: carer
+      use_rationale: false
+      use_notes: true
+      note_mode: patient
+      icd_embed_dim: 64
+      freeze_reason_layers: 9
+    training:
+      epochs: 100
+      batch_size: 8
+      num_workers: 0
+      max_note_tokens: 1024
+
+  tft_bce:
+    run_name: BL_tft_bce
+    model:
+      type: tft_bce
+      use_notes: true
+      icd_embed_dim: 64
+      time_attn_dim: 64
+      transformer_heads: 4
+      transformer_layers: 1
+      freeze_reason_layers: 9
+      tft_model_dim: 64
+      tft_hidden_dim: 128
+      tft_heads: 4
+    training: {batch_size: 4}

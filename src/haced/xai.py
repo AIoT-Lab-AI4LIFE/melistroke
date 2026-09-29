@@ -32,7 +32,7 @@ from src.haced.metrics import (
     resolve_positive_labels,
     resolve_task_num_classes,
 )
-from src.haced.multihorizon import is_multihorizon_config, resolve_horizon_keys
+from src.haced.multihorizon import is_multihorizon_config, resolve_horizon_keys, resolve_horizon_values
 from src.haced.utils import set_seed, setup_logger
 
 
@@ -417,7 +417,7 @@ def _run_single_fold_xai(
         note_sources=note_sources,
         note_char_per_visit=note_char_per_visit,
         note_mode=note_mode,
-        horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
+        horizon_days=resolve_horizon_values(config),
         time_unit=str(config.get("data", {}).get("time_unit", "days")),
         visit_time_key=str(config.get("data", {}).get("visit_time_key", "admit_time")),
     )

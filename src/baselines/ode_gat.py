@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -26,14 +28,25 @@ class ODEFunc(nn.Module):
 
 
 class ContinuousTimeODE(nn.Module):
-    """ODE-RNN style update for irregular sequences."""
-    def __init__(self, input_dim, hidden_dim, solver="dopri5", atol=1e-3, rtol=1e-3, max_delta_t=None):
+    """ODE-RNN update with gaps divided by time_scale inside the solver.
+
+    max_delta_t is in the input time unit; step_size bounds a solver step
+    after scaling. For hourly input, time_scale=24 expresses ODE time in days.
+    """
+    def __init__(self, input_dim, hidden_dim, solver="dopri5", atol=1e-3, rtol=1e-3,
+                 max_delta_t=None, time_scale=1.0, step_size=None):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.solver = solver
         self.atol = atol
         self.rtol = rtol
         self.max_delta_t = max_delta_t
+        self.time_scale = float(time_scale)
+        self.step_size = None if step_size is None else float(step_size)
+        if not math.isfinite(self.time_scale) or self.time_scale <= 0:
+            raise ValueError("ODE time_scale must be finite and positive.")
+        if self.step_size is not None and (not math.isfinite(self.step_size) or self.step_size <= 0):
+            raise ValueError("ODE step_size must be finite and positive.")
 
         self.ode_func = ODEFunc(hidden_dim)
         self.rnn_cell = nn.GRUCell(input_size=input_dim, hidden_size=hidden_dim)
@@ -41,7 +54,7 @@ class ContinuousTimeODE(nn.Module):
     def forward(self, features, times, mask):
         """
         features: (B, T, F)
-        times: (B, T) in continuous units
+        times: (B, T) in the dataset time unit, before time_scale
         mask: (B, T) 1 for valid, 0 for padding
         """
         batch_size, seq_len, _ = features.shape
@@ -62,11 +75,29 @@ class ContinuousTimeODE(nn.Module):
                 delta_t = torch.clamp(delta_t, min=0.0)
                 if self.max_delta_t is not None:
                     delta_t = torch.clamp(delta_t, max=self.max_delta_t)
+                # Clip in the dataset unit, then express time in the ODE unit.
+                # For eICU, hours / 24 means an ordinary 4h gap is 1/6 of a day.
+                delta_t = delta_t / self.time_scale
 
                 if torch.all(delta_t == 0):
                     h_t_minus = h_t
                 else:
                     self.ode_func.delta_t = delta_t.unsqueeze(1)
+                    options = None
+                    if self.step_size is not None:
+                        # The vector field is scaled by delta_t over [0, 1].
+                        # Bound the effective step for the largest gap in the
+                        # batch, rather than taking one RK4 step for the gap.
+                        bound = min(1.0, self.step_size / float(delta_t.max().detach()))
+                        if self.solver in {
+                            "euler", "midpoint", "rk4", "explicit_adams",
+                            "implicit_adams", "fixed_adams", "heun2", "heun3",
+                        }:
+                            options = {"step_size": bound}
+                        elif self.solver in {"dopri5", "dopri8", "bosh3", "fehlberg2", "adaptive_heun"}:
+                            options = {"max_step": bound}
+                        else:
+                            raise ValueError(f"ODE step_size is unsupported for solver={self.solver!r}.")
                     h_t_minus = odeint(
                         self.ode_func,
                         h_t,
@@ -74,11 +105,12 @@ class ContinuousTimeODE(nn.Module):
                         method=self.solver,
                         atol=self.atol,
                         rtol=self.rtol,
+                        options=options,
                     )[1]
 
             h_t_plus = self.rnn_cell(features[:, i, :], h_t_minus)
             m = mask[:, i].unsqueeze(1)
-            h_t = m * h_t_plus + (1 - m) * h_t_minus
+            h_t = torch.where(m.bool(), h_t_plus, h_t_minus)
             h_trajectory.append(h_t.unsqueeze(1))
 
         return torch.cat(h_trajectory, dim=1)
@@ -167,6 +199,8 @@ class ODEGATClassifier(nn.Module):
         atol: float = 1e-3,
         rtol: float = 1e-3,
         max_delta_t: float | None = None,
+        time_scale: float = 1.0,
+        step_size: float | None = None,
     ):
         super().__init__()
         self.input_dim = input_dim
@@ -179,6 +213,8 @@ class ODEGATClassifier(nn.Module):
             atol=atol,
             rtol=rtol,
             max_delta_t=max_delta_t,
+            time_scale=time_scale,
+            step_size=step_size,
         )
 
         self.node_encoder = nn.Linear(1, gat_hidden)

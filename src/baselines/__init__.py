@@ -1,7 +1,7 @@
 """Paper baselines, ported from the `main` branch and run on the HACED harness.
 
-Model code under this package is copied verbatim from ``src/sequence`` on
-`main`; only import paths changed. The registry below is the single place that
+Model architectures under this package are ported from ``src/sequence`` on
+`main`. The registry below is the single place that
 knows how to instantiate each one from a config block.
 
 Status of the eight baselines in Table 1 of the paper:
@@ -22,6 +22,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
+import torch
 import torch.nn as nn
 
 from src.baselines.carer import CARERModel
@@ -246,11 +247,14 @@ def build_baseline_model(
             atol=float(model_cfg.get("atol", 1e-3)),
             rtol=float(model_cfg.get("rtol", 1e-3)),
             max_delta_t=model_cfg.get("max_delta_t"),
+            time_scale=float(model_cfg.get("time_scale", 1.0)),
+            step_size=model_cfg.get("step_size"),
         )
         return DenseSequenceBaseline(
             core,
             ode_lambda_1=float(model_cfg.get("ode_lambda_1", 0.0)),
             ode_lambda_2=float(model_cfg.get("ode_lambda_2", 0.0)),
+            chronological=True,
         )
 
     if baseline == "tft_bce":
@@ -329,7 +333,8 @@ def build_baseline_model(
             dropout=float(model_cfg.get("ethos_dropout", 0.1)),
             num_horizons=num_horizons,
         )
-        return TokenStreamBaseline(core, lm_weight=float(model_cfg.get("stage2_lm_weight", 0.1)))
+        return TokenStreamBaseline(core, lm_weight=float(model_cfg.get("stage2_lm_weight", 0.1)),
+                                   time_unit=str(data_cfg.get("time_unit", "days")))
 
     if baseline == "carer":
         # exp02_carer_no_rationale on `main`: the rationale branch is off, so the
@@ -393,6 +398,7 @@ def fit_view_encoder(
             static_feature_names=STATIC_FEATURE_NAMES,
             max_nodes_per_visit=int(model_cfg.get("max_nodes_per_visit", 32)),
             num_value_bins=int(model_cfg.get("num_value_bins", 10)),
+            min_values_for_bins=int(model_cfg.get("min_values_for_bins", 8)),
             include_icd=bool(model_cfg.get("include_icd", True)),
             include_lab_bins=bool(model_cfg.get("include_lab_bins", True)),
             include_omr_bins=bool(model_cfg.get("include_omr_bins", has_omr)),
@@ -405,9 +411,15 @@ def fit_view_encoder(
         return tokenizer, {"vocab_size": tokenizer.vocab_size, "pad_token_id": tokenizer.pad_token_id}
 
     if baseline == "kedgn":
+        eicu_namespaces = {"9", "10", "H", "A", "D"}
+        namespaced_eicu = bool(icd_codes) and all(
+            ":" in code and code.partition(":")[0] in eicu_namespaces for code in icd_codes
+        )
         adapter = KEDGNFeatureAdapter(
             feature_names=feature_names,
-            patients_jsonl=data_cfg.get("patients_jsonl"),
+            # eICU descriptions are public code names / namespace text repaired
+            # below. Do not scan held-out records for variable descriptions.
+            patients_jsonl=None if namespaced_eicu else data_cfg.get("patients_jsonl"),
             icd_descriptions_path=data_cfg.get("icd_descriptions_path"),
             include_icd=bool(model_cfg.get("include_icd", True)),
             include_labs=bool(model_cfg.get("include_labs", True)),
@@ -419,11 +431,14 @@ def fit_view_encoder(
         # `semantic` is the key the MIMIC configs on `main` use; accept the
         # plural spelling too so a typo does not silently fall back to defaults
         # and regenerate embeddings into the wrong cache directory.
-        reps = ensure_kedgn_variable_reps(
-            adapter.variable_metadata(),
-            model_cfg.get("semantic", model_cfg.get("semantics")),
-            logger=logger,
-        )
+        # Loading the frozen PLM consumes CPU RNG state on a cache miss. Keep
+        # the downstream classifier initialization identical on cache hits.
+        with torch.random.fork_rng(devices=[]):
+            reps = ensure_kedgn_variable_reps(
+                adapter.variable_metadata(),
+                model_cfg.get("semantic", model_cfg.get("semantics")),
+                logger=logger,
+            )
         if logger is not None:
             logger.info(
                 f"KEDGN adapter fitted on train fold | num_variables={adapter.num_variables} | "

@@ -43,6 +43,7 @@ from src.haced.multihorizon import (
     build_prediction_frame,
     compute_multihorizon_metrics,
     resolve_horizon_keys,
+    resolve_horizon_values,
     save_multihorizon_metrics,
 )
 from src.haced.utils import set_seed, setup_logger
@@ -300,7 +301,7 @@ def main(
             note_sources=config.get("data", {}).get("note_sources", ["discharge", "radiology"]),
             note_char_per_visit=config.get("data", {}).get("note_char_per_visit", 2000),
             note_mode=note_mode,
-            horizon_days=list(config.get("task", {}).get("horizons_days", [7, 30, 90, 180, 365])),
+            horizon_days=resolve_horizon_values(config),
             time_unit=str(config.get("data", {}).get("time_unit", "days")),
             visit_time_key=str(config.get("data", {}).get("visit_time_key", "admit_time")),
         )
