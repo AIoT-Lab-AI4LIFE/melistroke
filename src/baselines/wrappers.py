@@ -1,8 +1,7 @@
 """Adapters that let the ported baselines run inside the HACED harness.
 
-Every baseline here keeps the architecture exactly as it is on the `main`
-branch. What changes is only the plumbing: instead of each model bringing its
-own dataset, trainer and fold logic, they all consume the batch dict that
+The models use the architectures ported from the `main` branch. Instead of each
+model bringing its own dataset, trainer and fold logic, they consume the batch dict that
 ``HACEDDataset`` already produces and return the ``{"logits": ...}`` contract
 that ``HACEDTrainer`` already understands.
 
@@ -14,7 +13,8 @@ between a baseline row and the HACED row is the architecture.
 
 Forward conventions are copied from ``MultiHorizonSequenceTrainer`` on `main`:
 a tuple output means ``outputs[0]`` is the logits, and 3-D logits are read at
-the last valid visit.
+the last valid visit/window. ODE-GAT can compute the graph and classifier only
+at that window when its loss does not consume historical graph attention.
 """
 
 from __future__ import annotations
@@ -77,12 +77,15 @@ class DenseSequenceBaseline(nn.Module):
     """
 
     def __init__(self, core: nn.Module, ode_lambda_1: float = 0.0, ode_lambda_2: float = 0.0,
-                 chronological: bool = False):
+                 chronological: bool = False, last_step_only: bool = False):
         super().__init__()
         self.core = core
         self.ode_lambda_1 = float(ode_lambda_1)
         self.ode_lambda_2 = float(ode_lambda_2)
         self.chronological = bool(chronological)
+        # Attention L2 consumes every valid window. Temporal smoothness only
+        # consumes the ODE trajectory, which the last-window readout preserves.
+        self.last_step_only = bool(last_step_only) and self.ode_lambda_2 <= 0
 
     def set_adj_matrix(self, adj: torch.Tensor) -> None:
         if hasattr(self.core, "set_adj_matrix"):
@@ -120,12 +123,14 @@ class DenseSequenceBaseline(nn.Module):
         del return_explanations
         x_seq = dense_visit_features(batch)
         lengths = _visit_lengths(batch)
+        kwargs = {"last_only": True} if self.last_step_only else {}
         outputs = self.core(
             x_seq,
             lengths,
             batch["demo"],
             times=(chronological_times(batch) if self.chronological
                    else batch["time_intervals"].squeeze(-1)),
+            **kwargs,
         )
         logits, aux = _extract_logits(outputs)
         logits = _last_step_logits(logits, lengths)

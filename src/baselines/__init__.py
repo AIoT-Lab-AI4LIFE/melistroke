@@ -255,6 +255,7 @@ def build_baseline_model(
             ode_lambda_1=float(model_cfg.get("ode_lambda_1", 0.0)),
             ode_lambda_2=float(model_cfg.get("ode_lambda_2", 0.0)),
             chronological=True,
+            last_step_only=True,
         )
 
     if baseline == "tft_bce":

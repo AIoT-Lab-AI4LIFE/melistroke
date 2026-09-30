@@ -1,14 +1,25 @@
+"""Local ODE-RNN + feature-GAT baseline adapted to the shared risk task.
+
+Original component implementations:
+https://github.com/rtqichen/torchdiffeq
+https://github.com/PetarV-/GAT
+This combination is a repository adaptation, not an identified official
+implementation of a separate ODE-GAT paper.
+"""
+
 import math
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torchdiffeq import odeint
+from torchdiffeq._impl.misc import _PerturbFunc
+from torchdiffeq._impl.rk_common import rk4_alt_step_func
 
 
 class ODEFunc(nn.Module):
     """
-    f_theta(h(t), t) with 2-layer MLP (paper: two FC + ReLU).
+    Autonomous f_theta(h(t)) with a two-layer MLP.
     Scales dh/dt by per-sample delta_t to support irregular steps.
     """
     def __init__(self, hidden_dim):
@@ -51,6 +62,20 @@ class ContinuousTimeODE(nn.Module):
         self.ode_func = ODEFunc(hidden_dim)
         self.rnn_cell = nn.GRUCell(input_size=input_dim, hidden_size=hidden_dim)
 
+    def _rk4_grid(self, max_gap, dtype):
+        """The same [0, 1] fixed grid as torchdiffeq, constructed on CPU.
+
+        Use its actual RK4 3/8 kernel below, rather than a different RK4
+        tableau. CPU grid/control values avoid CUDA scalar synchronizations
+        inside the solver at every retained window.
+        """
+        bound = 1.0 if self.step_size is None else min(1.0, self.step_size / max_gap)
+        interval = torch.tensor(1.0, dtype=dtype)
+        niters = int(torch.ceil(interval / bound + 1).item())
+        grid = torch.arange(niters, dtype=dtype) * bound
+        grid[-1] = interval
+        return grid
+
     def forward(self, features, times, mask):
         """
         features: (B, T, F)
@@ -62,33 +87,44 @@ class ContinuousTimeODE(nn.Module):
         dtype = features.dtype
 
         h_t = torch.zeros(batch_size, self.hidden_dim, device=device, dtype=dtype)
+        # Plan the whole batch in one host transfer. The differentiable gaps
+        # themselves stay on the feature device, including gradients to times.
+        delta_t = (times[:, 1:] - times[:, :-1]) * (mask[:, 1:] * mask[:, :-1])
+        delta_t = delta_t.clamp_min(0.0)
+        if self.max_delta_t is not None:
+            delta_t = delta_t.clamp_max(self.max_delta_t)
+        delta_t = delta_t / self.time_scale
+        delta_t = torch.cat([delta_t.new_zeros(batch_size, 1), delta_t], dim=1)
+        control = torch.stack([delta_t.amax(dim=0), mask.amax(dim=0)]).detach().cpu().tolist()
+        max_gaps, active_windows = control
+        last_active = max((i + 1 for i, active in enumerate(active_windows) if active), default=1)
         integration_time = torch.tensor([0.0, 1.0], device=device, dtype=dtype)
+        rk4_func = _PerturbFunc(self.ode_func)
+        rk4_grids = {}
 
         h_trajectory = []
-        for i in range(seq_len):
-            if i == 0:
+        for i in range(last_active):
+            max_gap = max_gaps[i]
+            if i == 0 or max_gap == 0:
                 h_t_minus = h_t
             else:
-                delta_t = (times[:, i] - times[:, i - 1])
-                valid = mask[:, i] * mask[:, i - 1]
-                delta_t = delta_t * valid
-                delta_t = torch.clamp(delta_t, min=0.0)
-                if self.max_delta_t is not None:
-                    delta_t = torch.clamp(delta_t, max=self.max_delta_t)
-                # Clip in the dataset unit, then express time in the ODE unit.
-                # For eICU, hours / 24 means an ordinary 4h gap is 1/6 of a day.
-                delta_t = delta_t / self.time_scale
-
-                if torch.all(delta_t == 0):
+                self.ode_func.delta_t = delta_t[:, i].unsqueeze(1)
+                if self.solver == "rk4":
+                    if max_gap not in rk4_grids:
+                        rk4_grids[max_gap] = self._rk4_grid(max_gap, dtype)
+                    grid = rk4_grids[max_gap]
                     h_t_minus = h_t
+                    for t0, t1 in zip(grid[:-1], grid[1:]):
+                        h_t_minus = h_t_minus + rk4_alt_step_func(
+                            rk4_func, t0, t1 - t0, t1, h_t_minus
+                        )
                 else:
-                    self.ode_func.delta_t = delta_t.unsqueeze(1)
                     options = None
                     if self.step_size is not None:
                         # The vector field is scaled by delta_t over [0, 1].
                         # Bound the effective step for the largest gap in the
                         # batch, rather than taking one RK4 step for the gap.
-                        bound = min(1.0, self.step_size / float(delta_t.max().detach()))
+                        bound = min(1.0, self.step_size / max_gap)
                         if self.solver in {
                             "euler", "midpoint", "rk4", "explicit_adams",
                             "implicit_adams", "fixed_adams", "heun2", "heun3",
@@ -113,6 +149,10 @@ class ContinuousTimeODE(nn.Module):
             h_t = torch.where(m.bool(), h_t_plus, h_t_minus)
             h_trajectory.append(h_t.unsqueeze(1))
 
+        # Preserve the full trajectory contract for temporal regularization.
+        # No ODE or GRU update can change a trailing, fully padded column.
+        if last_active < seq_len:
+            h_trajectory.append(h_t.unsqueeze(1).expand(-1, seq_len - last_active, -1))
         return torch.cat(h_trajectory, dim=1)
 
 
@@ -184,6 +224,12 @@ class MultiHeadGAT(nn.Module):
 
 
 class ODEGATClassifier(nn.Module):
+    """Repository baseline combining an ODE-RNN and a feature-level GAT.
+
+    GAT is independent across windows and does not feed the ODE recurrence.
+    The supervised harness reads only the final valid window. It can therefore
+    request last_only without evaluating unused historical/padded graphs.
+    """
     def __init__(
         self,
         input_dim: int,
@@ -246,16 +292,21 @@ class ODEGATClassifier(nn.Module):
         layers.append(nn.Linear(in_dim, num_classes))
         self.classifier = nn.Sequential(*layers)
 
-        self.adj_matrix = None
+        # Fitted per training fold; keep the existing checkpoint key contract.
+        self.register_buffer("adj_matrix", None, persistent=False)
 
     def set_adj_matrix(self, adj_matrix: torch.Tensor):
-        self.adj_matrix = adj_matrix
+        if adj_matrix.shape != (self.input_dim, self.input_dim):
+            raise ValueError("ODE-GAT adjacency must have shape [input_dim, input_dim].")
+        self.adj_matrix = adj_matrix.to(device=self.node_encoder.weight.device)
 
-    def forward(self, x_seq, lengths, x_static=None, times=None):
+    def forward(self, x_seq, lengths, x_static=None, times=None, *, last_only=False):
         """
         x_seq: (B, T, F)
         lengths: (B,)
         times: (B, T) or None
+        last_only: evaluate graph/readout only at the supervised window; callers
+            needing per-window attention regularization must leave this False.
         """
         B, T, F = x_seq.shape
         device = x_seq.device
@@ -269,7 +320,19 @@ class ODEGATClassifier(nn.Module):
 
         if self.adj_matrix is None:
             raise RuntimeError("adj_matrix is not set for ODE-GAT model")
-        adj = self.adj_matrix.to(device)
+        adj = self.adj_matrix
+
+        if last_only:
+            rows = torch.arange(B, device=device)
+            last = (lengths - 1).clamp_min(0)
+            x_nodes = x_seq[rows, last].unsqueeze(-1)
+            h_gat_nodes, attention_weights = self.gat(self.node_encoder(x_nodes), adj)
+            h_gat = h_gat_nodes.mean(dim=1)
+            parts = [h_ode[rows, last], h_gat]
+            if x_static is not None:
+                parts.append(x_static)
+            logits = self.classifier(torch.cat(parts, dim=-1))
+            return logits, h_ode, attention_weights.unsqueeze(1)
 
         x_nodes = x_seq.view(B * T, F, 1)
         node_embeds = self.node_encoder(x_nodes)

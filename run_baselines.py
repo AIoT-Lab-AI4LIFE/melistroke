@@ -295,7 +295,8 @@ def main(config_path: str, baseline: str, seed: int | None, start_fold: int,
         if str(config["model"]["type"]).lower() == "ode_gat":
             logger.info(
                 f"ODE-GAT integration | input_unit={time_unit} | "
-                f"time_scale={model.core.ode.time_scale} | step_size={model.core.ode.step_size}"
+                f"time_scale={model.core.ode.time_scale} | step_size={model.core.ode.step_size} | "
+                f"graph_readout={'last_valid_window' if model.last_step_only else 'all_windows'}"
             )
             model.set_adj_matrix(_training_adjacency(
                 datasets["train"], float(config["model"].get("adj_threshold", 0.3)), logger))

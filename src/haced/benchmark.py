@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -1273,6 +1274,7 @@ class HACEDTrainer:
             return self.best_score
 
         patience_counter = self.patience_counter
+        progress_every = int(self.cfg.get("training", {}).get("log_every_batches", 0))
         for epoch in range(self.start_epoch, self.epochs):
             if hasattr(train_loader.batch_sampler, "set_epoch"):
                 train_loader.batch_sampler.set_epoch(epoch)
@@ -1281,6 +1283,7 @@ class HACEDTrainer:
             num_batches = 0
             pair_batches = 0
             pair_loss_total = 0.0
+            epoch_started = time.perf_counter()
             for batch in train_loader:
                 batch = self._move_batch(batch)
                 if epoch == self.start_epoch and num_batches == 0:
@@ -1322,6 +1325,15 @@ class HACEDTrainer:
                 align += float(losses["align"].item())
                 aux += float(losses["aux"].item())
                 num_batches += 1
+                if progress_every > 0 and (num_batches == 1 or num_batches % progress_every == 0):
+                    elapsed = time.perf_counter() - epoch_started
+                    seconds_per_batch = elapsed / num_batches
+                    eta = seconds_per_batch * (len(train_loader) - num_batches)
+                    self.logger.info(
+                        f"[Fold {self.fold_id}][Ep {epoch:02d}] train batch "
+                        f"{num_batches}/{len(train_loader)} | loss={total / num_batches:.4f} | "
+                        f"sec/batch={seconds_per_batch:.3f} | train_ETA={eta / 60:.1f} min"
+                    )
             self.scheduler.step()
             train_loss = total / max(num_batches, 1)
             val_metrics, val_loss = self.evaluate(val_loader)
@@ -1369,7 +1381,9 @@ class HACEDTrainer:
         self.model.eval()
         total_loss = 0.0
         all_scores, all_labels, all_masks = [], [], []
-        progress_every = int((self.cfg.get("_evaluation", {}) or {}).get("log_every_batches", 0))
+        progress_every = int((self.cfg.get("_evaluation", {}) or {}).get(
+            "log_every_batches", self.cfg.get("training", {}).get("log_every_batches", 0)
+        ))
         for batch_idx, batch in enumerate(loader, start=1):
             batch = self._move_batch(batch)
             out = self.model(batch)
@@ -1398,7 +1412,9 @@ class HACEDTrainer:
         self.model.eval()
         all_scores, all_labels, all_masks, all_idxs = [], [], [], []
         all_hazards, all_gates, all_pmfs = [], [], []
-        progress_every = int((self.cfg.get("_evaluation", {}) or {}).get("log_every_batches", 0))
+        progress_every = int((self.cfg.get("_evaluation", {}) or {}).get(
+            "log_every_batches", self.cfg.get("training", {}).get("log_every_batches", 0)
+        ))
         for batch_idx, batch in enumerate(loader, start=1):
             batch = self._move_batch(batch)
             out = self.model(batch)

@@ -102,7 +102,7 @@ baselines:
       adj_threshold: 0.3
       ode_lambda_1: 0.0
       ode_lambda_2: 0.0
-    training: {batch_size: 2}
+    training: {batch_size: 2, log_every_batches: 500}
 
   gt_behrt:
     run_name: BL_gt_behrt
