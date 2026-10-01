@@ -1,0 +1,2 @@
+patient_id,index_time,visit_id,admit_time,discharge_time,age,sex,race,diagnoses_icd,labs,notes_discharge,notes_radiology
+demo-001,2180-06-26T18:27:00,12345,2180-05-06T22:23:00,2180-05-07T17:15:00,65,M,WHITE,"[{""code"":""10:I10""},{""code"":""10:E119""}]","[{""name"":""glucose"",""value"":123},{""name"":""creatinine"",""value"":1.1}]",Patient discharged after treatment for hypertension.,No acute finding.

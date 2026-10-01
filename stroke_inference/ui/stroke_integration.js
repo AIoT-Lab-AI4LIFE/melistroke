@@ -1,0 +1,455 @@
+(function () {
+  'use strict';
+  const API_BASE = (window.STROKE_API_BASE || window.location.origin).replace(/\/$/, '');
+  const $ = (id) => document.getElementById(id);
+  const state = { schema: null, assessment: null, horizon: 0, trend: 0, visitCounter: 0 };
+  const contextFields = [
+    ['atrial_fibrillation', 'Rung nhĩ'], ['heart_failure', 'Suy tim'],
+    ['hypertension', 'Tăng huyết áp'], ['diabetes', 'Đái tháo đường'],
+    ['prior_stroke', 'Tiền sử đột quỵ'], ['prior_tia', 'Tiền sử TIA'],
+    ['vascular_disease', 'Bệnh mạch máu'], ['cardiovascular_disease', 'Bệnh tim mạch'],
+    ['hypertension_treatment', 'Điều trị tăng huyết áp'], ['lvh', 'Phì đại thất trái']
+  ];
+  const groupLabels = {
+    structured: 'Dữ liệu có cấu trúc', notes: 'Ghi chú lâm sàng', icd: 'Chẩn đoán ICD',
+    labs: 'Xét nghiệm', demographics: 'Nhân khẩu học', visit_timing: 'Khoảng cách giữa visit'
+  };
+  const assumptionLabels = {
+    restricted_to_af_subgroup: 'Chỉ dùng cho người có rung nhĩ được ghi nhận.',
+    official_population_age_55_to_84: 'Framingham gốc áp dụng cho tuổi 55–84.',
+    official_population_stroke_free_at_baseline: 'Framingham gốc dành cho người chưa từng đột quỵ.',
+    official_population_eligibility_unknown: 'Thiếu thông tin để xác định quần thể áp dụng.',
+    antihypertensive_treatment_undocumented_assumed_untreated: 'Chưa ghi điều trị huyết áp; công thức giả định chưa điều trị.',
+    smoking_undocumented_assumed_noncurrent: 'Chưa ghi hút thuốc; công thức giả định không hút hiện tại.',
+    lvh_unobserved_assumed_absent: 'Chưa ghi phì đại thất trái; công thức giả định không có.',
+    ecg_lvh_unobserved_assumed_absent: 'Chưa có xác nhận ECG về phì đại thất trái.',
+    adapted_observed_items_only: 'Chỉ dùng các thành phần có trong dữ liệu.',
+    unobserved_lifestyle_and_social_domains_excluded: 'Chưa bao gồm các yếu tố lối sống và xã hội.',
+    not_the_official_total_brain_care_score: 'Không phải Brain Care Score đầy đủ.',
+    not_a_stroke_probability: 'Không phải xác suất đột quỵ.',
+    af_not_documented: 'Chưa xác nhận có hay không rung nhĩ.',
+    'derived_from_icd_and_history; absence_of_code_is_not_confirmed_absence': 'Suy ra từ lịch sử/ICD; không có mã chưa chứng minh không mắc bệnh.'
+  };
+  const missingLabels = {
+    blood_pressure_or_hba1c_or_cholesterol_or_bmi_or_smoking: 'Huyết áp, HbA1c, cholesterol toàn phần, BMI hoặc hút thuốc'
+  };
+
+  function esc(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (c) =>
+      ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  }
+  function fmt(value, digits) { return Number(value).toLocaleString('vi-VN', { maximumFractionDigits: digits == null ? 1 : digits }); }
+  function probabilityText(value) {
+    const percent = Number(value) * 100;
+    return fmt(percent, percent < 1 ? 2 : 1) + '%';
+  }
+  function dateText(value) { return value ? String(value).slice(0, 16).replace('T', ' ') : '—'; }
+  function field(label, cls, type, placeholder) {
+    return '<label class="si-field"><span>' + esc(label) + '</span><input class="' + cls + '" type="' + (type || 'text') + '"' +
+      (type === 'number' ? ' step="any"' : '') + ' placeholder="' + esc(placeholder || '') + '"></label>';
+  }
+  function optionSelect(label, cls, options) {
+    return '<label class="si-field"><span>' + esc(label) + '</span><select class="' + cls + '">' +
+      options.map((row) => '<option value="' + esc(row[0]) + '">' + esc(row[1]) + '</option>').join('') + '</select></label>';
+  }
+  function status(id, message, error) {
+    $(id).textContent = message;
+    $(id).classList.toggle('error', !!error);
+  }
+  function timeline(step) {
+    document.querySelectorAll('.timelineStep').forEach((node, index) => {
+      node.classList.toggle('active', index === step - 1);
+      node.classList.toggle('done', index < step - 1);
+    });
+    $('timelineProgress').style.width = step === 1 ? '0%' : step === 2 ? '50%' : '100%';
+  }
+  async function api(path, options) {
+    const response = await fetch(API_BASE + path, options || {});
+    let data;
+    try { data = await response.json(); } catch (_) { data = {}; }
+    if (!response.ok) {
+      const detail = data.detail;
+      const message = Array.isArray(detail)
+        ? detail.slice(0, 3).map((item) => (item.loc || []).join('.') + ': ' + item.msg).join('; ')
+        : (typeof detail === 'string' ? detail : 'HTTP ' + response.status);
+      throw new Error(message);
+    }
+    return data;
+  }
+  function labOptions() {
+    const labs = state.schema ? state.schema.labs : [];
+    return '<option value="">Chọn xét nghiệm</option>' + labs.map((lab) =>
+      '<option value="' + esc(lab.name) + '">' + esc(lab.label_vi) + '</option>').join('');
+  }
+  function addLab(visitNode, data) {
+    const row = document.createElement('div');
+    row.className = 'si-lab-row';
+    row.innerHTML = '<label class="si-field"><span>Xét nghiệm</span><select class="si-lab-name">' + labOptions() + '</select></label>' +
+      field('Giá trị', 'si-lab-value', 'number', '0') +
+      field('Đơn vị', 'si-lab-unit', 'text', 'mg/dL') +
+      field('Cận dưới', 'si-lab-low', 'number', 'Tùy chọn') +
+      field('Cận trên', 'si-lab-high', 'number', 'Tùy chọn') +
+      field('Nguồn ngưỡng', 'si-lab-source', 'text', 'Phiếu xét nghiệm') +
+      '<button class="si-icon-button si-remove-lab" type="button" aria-label="Xóa xét nghiệm">×</button>';
+    visitNode.querySelector('.si-labs').appendChild(row);
+    if (data) {
+      row.querySelector('.si-lab-name').value = data.name || '';
+      row.querySelector('.si-lab-value').value = data.value == null ? '' : data.value;
+      row.querySelector('.si-lab-unit').value = data.unit || '';
+      row.querySelector('.si-lab-low').value = data.reference_low == null ? '' : data.reference_low;
+      row.querySelector('.si-lab-high').value = data.reference_high == null ? '' : data.reference_high;
+      row.querySelector('.si-lab-source').value = data.reference_source || '';
+    }
+  }
+  function addVisit(data) {
+    const index = ++state.visitCounter;
+    const node = document.createElement('article');
+    node.className = 'si-visit';
+    node.innerHTML = '<div class="si-visit-head"><strong>Visit ' + index + '</strong><button class="si-remove-visit" type="button">Xóa visit</button></div>' +
+      '<div class="si-visit-body">' +
+      '<div class="si-form-grid">' +
+      field('Mã visit', 'si-visit-id', 'text', 'visit-001') +
+      field('Nhập viện *', 'si-admit', 'datetime-local') +
+      field('Ra viện *', 'si-discharge', 'datetime-local') +
+      field('Tuổi *', 'si-age', 'number') + '</div>' +
+      '<div class="si-form-grid two">' +
+      optionSelect('Giới tính *', 'si-sex', [['', 'Chọn giới tính'], ['M', 'Nam'], ['F', 'Nữ'], ['UNKNOWN', 'Chưa rõ']]) +
+      optionSelect('Nhóm chủng tộc theo dữ liệu gốc', 'si-race', [['OTHER', 'Khác / không rõ'], ['WHITE', 'Da trắng'], ['BLACK', 'Da đen'], ['ASIAN', 'Châu Á'], ['HISPANIC', 'Gốc Mỹ Latinh']]) + '</div>' +
+      '<details open><summary>Chẩn đoán ICD và xét nghiệm</summary><div>' +
+      '<label class="si-field"><span>Mã ICD (cách nhau bởi dấu phẩy hoặc xuống dòng)</span><textarea class="si-icd" placeholder="10:I10, 10:E119"></textarea></label>' +
+      '<p class="si-help">ICD cần tiền tố 9: hoặc 10:. Mỗi xét nghiệm nên đúng đơn vị của dữ liệu MIMIC-IV; ngưỡng tham chiếu là thông tin hiển thị, model không dùng ngưỡng này.</p>' +
+      '<div class="si-inline-head"><h3>Xét nghiệm</h3><button class="si-btn si-btn-light si-add-lab" type="button">+ Thêm xét nghiệm</button></div>' +
+      '<div class="si-labs"></div></div></details>' +
+      '<details><summary>Ghi chú lâm sàng (tùy chọn)</summary><div class="si-form-grid two">' +
+      '<label class="si-field"><span>Ghi chú ra viện</span><textarea class="si-note-discharge"></textarea></label>' +
+      '<label class="si-field"><span>Báo cáo chẩn đoán hình ảnh</span><textarea class="si-note-radiology"></textarea></label></div></details>' +
+      '<details><summary>Thông tin bổ sung cho ba thang điểm đối chiếu (tùy chọn)</summary><div>' +
+      '<p class="si-help">Các trường này giúp tính thang điểm; checkpoint HACED hiện tại không dùng trực tiếp. Để trống khi chưa rõ, không suy đoán thành “Không”.</p>' +
+      '<div class="si-form-grid">' + field('Huyết áp tâm thu (mmHg)', 'si-sbp', 'number') +
+      field('Huyết áp tâm trương (mmHg)', 'si-dbp', 'number') + field('BMI', 'si-bmi', 'number') +
+      optionSelect('Hút thuốc', 'si-smoking', [['', 'Chưa rõ'], ['current', 'Đang hút'], ['former_or_never', 'Không hút hiện tại']]) + '</div>' +
+      '<div class="si-form-grid" style="margin-top:10px">' + contextFields.map((pair) =>
+        optionSelect(pair[1], 'si-context-' + pair[0], [['', 'Chưa rõ'], ['true', 'Có'], ['false', 'Không']])).join('') +
+      '</div></div></details></div>';
+    $('siVisits').appendChild(node);
+    if (data) {
+      const set = (cls, value) => { node.querySelector(cls).value = value == null ? '' : value; };
+      set('.si-visit-id', data.visit_id);
+      set('.si-admit', data.admit_time ? data.admit_time.slice(0, 16) : '');
+      set('.si-discharge', data.discharge_time ? data.discharge_time.slice(0, 16) : '');
+      set('.si-age', data.demographics && data.demographics.age);
+      set('.si-sex', data.demographics && data.demographics.sex || '');
+      set('.si-race', data.demographics && data.demographics.race || 'OTHER');
+      set('.si-icd', (data.diagnoses_icd || []).map((dx) => typeof dx === 'string' ? dx : dx.code).join(', '));
+      set('.si-note-discharge', data.notes && data.notes.discharge);
+      set('.si-note-radiology', data.notes && data.notes.radiology);
+      const context = data.clinical_context || {};
+      set('.si-sbp', context.systolic_bp); set('.si-dbp', context.diastolic_bp);
+      set('.si-bmi', context.bmi); set('.si-smoking', context.smoking_status);
+      contextFields.forEach((pair) => set('.si-context-' + pair[0], context[pair[0]] == null ? '' : String(context[pair[0]])));
+      (data.labs || []).forEach((lab) => addLab(node, lab));
+    }
+    return node;
+  }
+  function optionalNumber(node, cls) {
+    const value = node.querySelector(cls).value.trim();
+    return value === '' ? null : Number(value);
+  }
+  function collectVisit(node, index) {
+    const get = (cls) => node.querySelector(cls).value.trim();
+    const admit = get('.si-admit'), discharge = get('.si-discharge'), age = get('.si-age');
+    if (!admit || !discharge || !age || !get('.si-sex')) throw new Error('Visit ' + index + ': cần thời gian nhập/ra viện, tuổi và giới tính.');
+    const diagnoses = get('.si-icd').split(/[,\n;]/).map((item) => item.trim()).filter(Boolean);
+    const labs = [];
+    const seen = new Set();
+    node.querySelectorAll('.si-lab-row').forEach((row) => {
+      const name = row.querySelector('.si-lab-name').value;
+      const valueText = row.querySelector('.si-lab-value').value.trim();
+      if (!name || valueText === '') throw new Error('Visit ' + index + ': mỗi lab cần tên và giá trị.');
+      if (seen.has(name)) throw new Error('Visit ' + index + ': lab ' + name + ' bị lặp.');
+      seen.add(name);
+      const lab = { name: name, value: Number(valueText) };
+      const unit = row.querySelector('.si-lab-unit').value.trim();
+      if (unit) lab.unit = unit;
+      const low = optionalNumber(row, '.si-lab-low'), high = optionalNumber(row, '.si-lab-high');
+      if (low != null) lab.reference_low = low;
+      if (high != null) lab.reference_high = high;
+      const source = row.querySelector('.si-lab-source').value.trim();
+      if (source) lab.reference_source = source;
+      labs.push(lab);
+    });
+    const context = {};
+    [['systolic_bp', '.si-sbp'], ['diastolic_bp', '.si-dbp'], ['bmi', '.si-bmi']].forEach((pair) => {
+      const value = optionalNumber(node, pair[1]); if (value != null) context[pair[0]] = value;
+    });
+    const smoking = get('.si-smoking'); if (smoking) context.smoking_status = smoking;
+    contextFields.forEach((pair) => {
+      const value = get('.si-context-' + pair[0]); if (value) context[pair[0]] = value === 'true';
+    });
+    const notes = {};
+    if (get('.si-note-discharge')) notes.discharge = get('.si-note-discharge');
+    if (get('.si-note-radiology')) notes.radiology = get('.si-note-radiology');
+    return {
+      visit_id: get('.si-visit-id') || 'visit-' + index,
+      admit_time: admit, discharge_time: discharge,
+      demographics: { age: Number(age), sex: get('.si-sex'), race: get('.si-race') || 'OTHER' },
+      diagnoses_icd: diagnoses, labs: labs, notes: notes,
+      clinical_context: Object.keys(context).length ? context : null
+    };
+  }
+  function collectRequest() {
+    const patientId = $('siPatientId').value.trim(), indexTime = $('siIndexTime').value;
+    if (!patientId || !indexTime) throw new Error('Cần mã bệnh nhân và thời điểm dự đoán.');
+    const visits = Array.from($('siVisits').querySelectorAll('.si-visit'));
+    if (!visits.length) throw new Error('Cần ít nhất một visit.');
+    return { patient_id: patientId, index_time: indexTime, input_visits: visits.map((node, i) => collectVisit(node, i + 1)) };
+  }
+  function resultSummary(data) {
+    const s = data.data_summary;
+    const cards = [
+      [String(s.visits_used_by_model) + '/' + String(s.visits_received), 'Visit model dùng / đã nhập'],
+      [String(s.lab_observations), 'Kết quả lab'],
+      [String(s.visits_with_notes), 'Visit có ghi chú'],
+      [fmt(s.days_since_latest_visit, 1) + ' ngày', 'Từ visit gần nhất đến mốc dự đoán']
+    ];
+    $('siSummary').innerHTML = cards.map((item) => '<div class="si-summary-stat"><strong>' + esc(item[0]) + '</strong><span>' + esc(item[1]) + '</span></div>').join('');
+    $('siDataSummary').innerHTML = [
+      ['Visit đầu tiên', dateText(s.first_visit_time)], ['Visit gần nhất', dateText(s.latest_visit_time)],
+      ['Thời điểm dự đoán', dateText(data.index_time)], ['Nguồn dữ liệu', data.source === 'upload' ? 'File ' + (data.source_filename || '') : 'Nhập trực tiếp']
+    ].map((item) => '<div class="si-data-item"><span>' + esc(item[0]) + '</span><strong>' + esc(item[1]) + '</strong></div>').join('') +
+      '<div class="si-data-note">' + esc(s.time_note) + '</div>' +
+      (s.warnings || []).map((warning) => '<div class="si-data-note">' + esc(warning) + '</div>').join('');
+  }
+  function renderHorizons() {
+    const prediction = state.assessment.prediction;
+    $('siHorizons').innerHTML = prediction.horizons.map((h, index) =>
+      '<button class="si-horizon' + (index === state.horizon ? ' active' : '') + '" type="button" data-horizon="' + index + '">' +
+      '<span>Trong ' + h.horizon_days + ' ngày</span><strong>' + probabilityText(h.probability) + '</strong>' +
+      '<small>Đến ' + esc(dateText(h.end_time)) + '</small></button>').join('');
+    $('siPredictionFoot').textContent = 'Xác suất từ checkpoint HACED. Ngưỡng kỹ thuật hiện tại: ' +
+      fmt(prediction.threshold * 100, 0) + '%. Không dùng ngưỡng này để tự kết luận mức độ lâm sàng.';
+    renderExplanation();
+  }
+  function renderComparators() {
+    $('siComparators').innerHTML = state.assessment.comparators.map((item) => {
+      let value = 'Chưa tính được', detail = '';
+      if (item.status === 'scored') {
+        if (item.unit === 'probability_10y') { value = fmt(item.value * 100, 1) + '%'; detail = 'Nguy cơ 10 năm trong quần thể áp dụng'; }
+        if (item.unit === 'points') { value = fmt(item.value, 0) + ' điểm'; detail = 'Điểm thang đo cho người rung nhĩ'; }
+        if (item.unit === 'observed_ratio') {
+          const c = item.components || {};
+          value = fmt(c.observed_points || 0, 1) + '/' + fmt(c.observed_max_points || 0, 1);
+          detail = 'Điểm thành phần đã quan sát / điểm tối đa đã quan sát';
+        }
+      }
+      const badge = item.status === 'scored' ? ['Đã tính', ''] : item.status === 'not_applicable' ? ['Không áp dụng', 'na'] : ['Thiếu dữ liệu', 'missing'];
+      const missing = (item.missing_fields || []).map((name) => missingLabels[name] ||
+        (state.schema && state.schema.field_labels_vi[name]) || name).join(', ');
+      const notes = (item.assumptions || []).map((text) => assumptionLabels[text] || text).join(' ');
+      return '<div class="si-comparator"><b>' + esc(item.label_vi) + '</b><strong>' + esc(value) + '</strong>' +
+        '<p>' + esc(detail || (missing ? 'Thiếu: ' + missing : 'Không thuộc quần thể tính điểm hoặc chưa xác định.')) + '</p>' +
+        '<span class="si-badge ' + badge[1] + '">' + badge[0] + '</span>' +
+        (notes ? '<div class="si-note">' + esc(notes) + '</div>' : '') + '</div>';
+    }).join('');
+  }
+  function renderTrend() {
+    const trends = state.assessment.trends || [];
+    const select = $('siTrendSelect');
+    select.innerHTML = trends.map((trend, index) => '<option value="' + index + '">' + esc(trend.label_vi) +
+      (trend.unit ? ' (' + esc(trend.unit) + ')' : '') + '</option>').join('');
+    if (!trends.length) {
+      $('siTrendChart').innerHTML = '<text x="360" y="140" text-anchor="middle" fill="#8092a1" font-size="14">Chưa có kết quả lab để vẽ xu hướng</text>';
+      $('siTrendCaption').textContent = 'Nhập kết quả lab theo visit để hiển thị biểu đồ thật.';
+      select.disabled = true;
+      return;
+    }
+    select.disabled = false;
+    select.value = String(state.trend);
+    const trend = trends[state.trend] || trends[0];
+    const allPoints = trend.points || [];
+    const points = allPoints.slice(-12);
+    const W = 720, H = 280, left = 62, right = 28, top = 28, bottom = 45;
+    const values = points.map((p) => Number(p.value));
+    points.forEach((p) => { if (p.reference_range) {
+      if (p.reference_range.low != null) values.push(Number(p.reference_range.low));
+      if (p.reference_range.high != null) values.push(Number(p.reference_range.high));
+    }});
+    let min = Math.min.apply(null, values), max = Math.max.apply(null, values);
+    const margin = Math.max((max - min) * .18, Math.abs(max) * .06, 1);
+    min -= margin; max += margin;
+    const y = (v) => top + (max - v) / (max - min) * (H - top - bottom);
+    const x = (i) => points.length === 1 ? (left + W - right) / 2 : left + i * (W - left - right) / (points.length - 1);
+    let svg = '';
+    for (let i = 0; i < 4; i++) {
+      const v = min + (max - min) * (3 - i) / 3, yy = y(v);
+      svg += '<line x1="' + left + '" y1="' + yy + '" x2="' + (W - right) + '" y2="' + yy + '" stroke="#e4edf3"/>' +
+        '<text x="' + (left - 8) + '" y="' + (yy + 4) + '" text-anchor="end" fill="#7b8d9b" font-size="10">' + esc(fmt(v, 1)) + '</text>';
+    }
+    const refs = points.map((p) => p.reference_range);
+    const sameRange = refs.length && refs.every((r) => r && r.low != null && r.high != null &&
+      r.low === refs[0].low && r.high === refs[0].high && r.source === refs[0].source);
+    if (sameRange) {
+      svg += '<rect x="' + left + '" y="' + y(refs[0].high) + '" width="' + (W - left - right) +
+        '" height="' + (y(refs[0].low) - y(refs[0].high)) + '" fill="#e5f3ea" opacity=".9"/>';
+    } else {
+      points.forEach((p, i) => { const r = p.reference_range; if (r && r.low != null && r.high != null) {
+        svg += '<line x1="' + x(i) + '" y1="' + y(r.low) + '" x2="' + x(i) + '" y2="' + y(r.high) + '" stroke="#91c8aa" stroke-width="10" opacity=".45"/>';
+      }});
+    }
+    if (points.length > 1) svg += '<polyline points="' + points.map((p, i) => x(i) + ',' + y(p.value)).join(' ') +
+      '" fill="none" stroke="#2f7ff7" stroke-width="3" stroke-linejoin="round"/>';
+    points.forEach((p, i) => {
+      svg += '<circle cx="' + x(i) + '" cy="' + y(p.value) + '" r="5" fill="#2f7ff7" stroke="white" stroke-width="2">' +
+        '<title>' + esc(dateText(p.measured_at) + ': ' + fmt(p.value, 2) + ' ' + (trend.unit || '')) + '</title></circle>' +
+        '<text x="' + x(i) + '" y="' + (H - 17) + '" text-anchor="middle" fill="#7b8d9b" font-size="9">' +
+        esc(String(p.measured_at).slice(0, 10)) + '</text>';
+    });
+    $('siTrendChart').innerHTML = svg;
+    let caption = allPoints.length + ' visit có ' + trend.label_vi + (trend.unit ? ' (' + trend.unit + ')' : '') + '. ';
+    if (allPoints.length > points.length) caption += 'Biểu đồ hiển thị ' + points.length + ' lần gần nhất. ';
+    if (trend.latest_change != null) caption += 'Thay đổi so với lần đo trước: ' + (trend.latest_change > 0 ? '+' : '') + fmt(trend.latest_change, 2) + '. ';
+    if (refs.some(Boolean)) caption += 'Vùng/đoạn màu xanh lá: khoảng tham chiếu từ ' +
+      Array.from(new Set(refs.filter(Boolean).map((r) => r.source))).join(', ') + '.';
+    else caption += 'Chưa có khoảng tham chiếu đúng xét nghiệm và đơn vị.';
+    $('siTrendCaption').textContent = caption;
+  }
+  function renderExplanation() {
+    const data = state.assessment && state.assessment.explanation;
+    if (!data || data.status !== 'completed') return;
+    const i = state.horizon;
+    const groups = (data.group_effects || []).slice().sort((a, b) => Math.abs(b.delta_probability[i]) - Math.abs(a.delta_probability[i]));
+    const visits = (data.selected_visit_effects || []).slice().sort((a, b) => Math.abs(b.delta_probability[i]) - Math.abs(a.delta_probability[i]));
+    const all = groups.concat(visits), max = Math.max(.01, ...all.map((item) => Math.abs(item.delta_probability[i])));
+    function rows(items, label) {
+      return '<div class="si-explain-block"><h3>' + esc(label) + '</h3>' + items.map((item) => {
+        const delta = item.delta_probability[i] * 100;
+        const name = item.name ? groupLabels[item.name] || item.name :
+          'Visit ' + item.visit_index + ' · ' + dateText(item.discharge_time);
+        return '<div class="si-effect' + (delta < 0 ? ' negative' : '') + '"><div class="si-effect-head"><b>' + esc(name) + '</b><span>' +
+          (delta > 0 ? '+' : '') + esc(fmt(delta, 3)) + ' điểm %</span></div><div class="si-effect-track"><i style="width:' +
+          Math.max(2, Math.abs(item.delta_probability[i]) / max * 100) + '%"></i></div></div>';
+      }).join('') + '</div>';
+    }
+    const tokens = (data.note_attention_tokens || []).map((item) => '<span>' + esc(item.token) + '</span>').join('');
+    $('siExplanation').innerHTML = '<div class="si-explain-grid">' + rows(groups, 'Nhóm dữ liệu') + rows(visits, 'Visit được chọn để thử bỏ') + '</div>' +
+      (tokens ? '<h3 style="margin-top:14px">Token ghi chú được chú ý</h3><div class="si-token-list">' + tokens + '</div>' : '') +
+      '<p class="si-explanation-note">' + esc(data.interpretation_vi || '') + ' ' + esc(data.token_note_vi || '') + '</p>';
+    status('siExplainStatus', 'Đang xem giải thích cho horizon ' + state.assessment.prediction.horizons[i].horizon_days + ' ngày.', false);
+  }
+  function renderAssessment(data) {
+    state.assessment = data; state.horizon = 0; state.trend = 0;
+    $('siResults').classList.add('show');
+    $('siResultTitle').textContent = 'Bệnh nhân ' + data.patient_id;
+    $('siResultMeta').textContent = 'Dự đoán tại ' + dateText(data.index_time) + ' · Mã đánh giá ' + data.assessment_id;
+    resultSummary(data); renderHorizons(); renderComparators(); renderTrend();
+    $('siExplanation').innerHTML = '';
+    status('siExplainStatus', data.explanation.status === 'completed' ? 'Đã có giải thích.' : 'Chọn “Tính giải thích” để phân tích sâu.', false);
+    renderExplanation(); timeline(3);
+    $('siResults').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  async function waitJob(jobId, onProgress) {
+    for (let attempt = 0; attempt < 300; attempt++) {
+      const job = await api('/v1/jobs/' + encodeURIComponent(jobId));
+      onProgress(job);
+      if (job.status === 'completed') return job;
+      if (job.status === 'failed') throw new Error(job.error || 'Job thất bại.');
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+    throw new Error('Job vẫn đang xử lý. Mã job: ' + jobId + '. Có thể kiểm tra lại qua API.');
+  }
+  async function analyze() {
+    const button = $('siAnalyze');
+    try {
+      const body = collectRequest();
+      button.disabled = true; timeline(2);
+      status('siManualStatus', 'Đang suy luận và lưu đánh giá…', false);
+      const result = await api('/v1/assessments', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      status('siManualStatus', 'Đã lưu đánh giá ' + result.assessment_id + '.', false);
+      renderAssessment(result);
+    } catch (error) {
+      timeline(1); status('siManualStatus', error.message, true);
+    } finally { button.disabled = false; }
+  }
+  async function upload() {
+    const file = $('siFile').files[0];
+    if (!file) return;
+    const button = $('siUpload');
+    try {
+      button.disabled = true; timeline(2);
+      status('siUploadStatus', 'Đang kiểm tra file…', false);
+      const body = new FormData(); body.append('file', file);
+      const queued = await api('/v1/assessments/file', { method: 'POST', body: body });
+      const job = await waitJob(queued.job_id, (progress) => {
+        const result = progress.result_json || {};
+        status('siUploadStatus', 'Đang xử lý ' + (result.processed || 0) + '/' + queued.total + ' bệnh nhân. Job ' + queued.job_id, false);
+      });
+      const result = job.result_json || {}, ids = result.assessment_ids || [], errors = result.errors || [];
+      status('siUploadStatus', 'Hoàn thành: ' + ids.length + ' đánh giá; ' + errors.length + ' lỗi.', errors.length > 0);
+      $('siImportResults').innerHTML = ids.map((id, i) => '<button type="button" data-assessment="' + esc(id) + '">Xem đánh giá ' + (i + 1) + '</button>').join('') +
+        errors.slice(0, 10).map((item) => '<span>Record ' + (item.record_index + 1) + ': ' + esc(item.message) + '</span>').join('');
+      if (ids.length) renderAssessment(await api('/v1/assessments/' + encodeURIComponent(ids[0])));
+      else timeline(1);
+    } catch (error) { timeline(1); status('siUploadStatus', error.message, true); }
+    finally { button.disabled = false; }
+  }
+  async function explain() {
+    if (!state.assessment) return;
+    const button = $('siExplain');
+    try {
+      button.disabled = true;
+      status('siExplainStatus', 'Đang xếp hàng phân tích giải thích…', false);
+      const queued = await api('/v1/assessments/' + encodeURIComponent(state.assessment.assessment_id) + '/explanation', { method: 'POST' });
+      if (queued.job_id) {
+        await waitJob(queued.job_id, () => status('siExplainStatus', 'Đang thử bỏ dữ liệu và tính lại xác suất…', false));
+      }
+      const fresh = await api('/v1/assessments/' + encodeURIComponent(state.assessment.assessment_id));
+      state.assessment = fresh; renderExplanation();
+    } catch (error) { status('siExplainStatus', error.message, true); }
+    finally { button.disabled = false; }
+  }
+  async function init() {
+    $('siSchemaLink').href = API_BASE + '/v1/schema';
+    $('siAddVisit').addEventListener('click', () => addVisit());
+    $('siVisits').addEventListener('click', (event) => {
+      const target = event.target;
+      if (target.classList.contains('si-add-lab')) addLab(target.closest('.si-visit'));
+      if (target.classList.contains('si-remove-lab')) target.closest('.si-lab-row').remove();
+      if (target.classList.contains('si-remove-visit')) target.closest('.si-visit').remove();
+    });
+    $('siAnalyze').addEventListener('click', analyze);
+    $('siFile').addEventListener('change', () => {
+      const file = $('siFile').files[0]; $('siUpload').disabled = !file;
+      status('siUploadStatus', file ? 'Đã chọn ' + file.name : '', false);
+    });
+    $('siUpload').addEventListener('click', upload);
+    $('siHorizons').addEventListener('click', (event) => {
+      const target = event.target.closest('[data-horizon]');
+      if (target) { state.horizon = Number(target.dataset.horizon); renderHorizons(); }
+    });
+    $('siTrendSelect').addEventListener('change', () => { state.trend = Number($('siTrendSelect').value); renderTrend(); });
+    $('siExplain').addEventListener('click', explain);
+    $('siImportResults').addEventListener('click', async (event) => {
+      const target = event.target.closest('[data-assessment]');
+      if (target) {
+        try { renderAssessment(await api('/v1/assessments/' + encodeURIComponent(target.dataset.assessment))); }
+        catch (error) { status('siUploadStatus', error.message, true); }
+      }
+    });
+    $('siCopyId').addEventListener('click', async () => {
+      if (state.assessment) {
+        try { await navigator.clipboard.writeText(state.assessment.assessment_id); $('siCopyId').textContent = 'Đã sao chép'; }
+        catch (_) { $('siCopyId').textContent = state.assessment.assessment_id; }
+      }
+    });
+    try {
+      state.schema = await api('/v1/schema');
+      $('siApiIndicator').textContent = 'API đã kết nối · ' + state.schema.lab_names.length + ' loại lab';
+      $('siApiIndicator').classList.add('ok');
+    } catch (error) {
+      $('siApiIndicator').textContent = 'Không kết nối được API: ' + error.message;
+      $('siApiIndicator').classList.add('bad');
+    }
+    addVisit();
+  }
+  document.addEventListener('DOMContentLoaded', init);
+})();

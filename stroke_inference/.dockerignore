@@ -1,0 +1,15 @@
+*
+!src/
+!src/**
+!stroke_inference/
+!stroke_inference/**
+!configs/
+!configs/haced_stroke.yaml
+!data/
+!data/stroke_prediction_standard_v2_1/
+!data/stroke_prediction_standard_v2_1/icd_vocab.json
+**/__pycache__/
+**/*.pyc
+stroke_inference/ui/
+stroke_inference/tests/
+stroke_inference/examples/

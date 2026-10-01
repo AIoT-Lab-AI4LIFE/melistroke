@@ -1,0 +1,78 @@
+x-stroke-env: &stroke-env
+  HACED_CHECKPOINT_PATH: /models/${HACED_CHECKPOINT_FILE:-carer_fold_1_best.pth}
+  HACED_DEVICE: ${HACED_DEVICE:-cpu}
+  HACED_THRESHOLD: ${HACED_THRESHOLD:-0.5}
+  HACED_CORS_ORIGINS: ${HACED_CORS_ORIGINS:-}
+  HACED_MAX_UPLOAD_BYTES: ${HACED_MAX_UPLOAD_BYTES:-10485760}
+  HACED_MAX_BATCH_SIZE: ${HACED_MAX_BATCH_SIZE:-100}
+  STROKE_DATABASE_URL: postgresql://${STROKE_DB_USER:-stroke}:${STROKE_DB_PASSWORD:-stroke}@postgres:5432/${STROKE_DB_NAME:-stroke}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${STROKE_DB_USER:-stroke}
+      POSTGRES_PASSWORD: ${STROKE_DB_PASSWORD:-stroke}
+      POSTGRES_DB: ${STROKE_DB_NAME:-stroke}
+    volumes:
+      - stroke_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  haced-stroke-api:
+    image: melistroke-inference:local
+    build:
+      context: ..
+      dockerfile: stroke_inference/Dockerfile
+    expose:
+      - "8000"
+    environment: *stroke-env
+    volumes:
+      - ${HACED_MODEL_DIR:-../results/sequence_stroke_v2_1_haced_rank/exp21_haced_rank_no_historical/models}:/models:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 120s
+      retries: 12
+    restart: unless-stopped
+
+  stroke-web:
+    image: melistroke-web:local
+    build:
+      context: ./ui
+    ports:
+      - "${HACED_BIND_HOST:-127.0.0.1}:${HACED_PORT:-8000}:80"
+    depends_on:
+      haced-stroke-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  stroke-worker:
+    image: melistroke-inference:local
+    build:
+      context: ..
+      dockerfile: stroke_inference/Dockerfile
+    command: ["python", "-m", "stroke_inference.worker"]
+    environment: *stroke-env
+    volumes:
+      - ${HACED_MODEL_DIR:-../results/sequence_stroke_v2_1_haced_rank/exp21_haced_rank_no_historical/models}:/models:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  stroke_postgres_data:

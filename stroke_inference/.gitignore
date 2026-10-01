@@ -1,0 +1,4 @@
+!tests/
+!tests/*.py
+!examples/visits.csv
+!examples/mock_8_visits.csv
