@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -288,6 +290,7 @@ class HACEDModel(nn.Module):
         use_notes: bool = True,
         max_visits: int = 50,
         freeze_reason_layers: int = 9,
+        note_encoder_trainable_layers: int = 0,
         time_attn_dim: int = 64,
         transformer_heads: int = 4,
         transformer_layers: int = 1,
@@ -376,6 +379,7 @@ class HACEDModel(nn.Module):
                 longformer_name,
                 embed_dim,
                 freeze=True,
+                trainable_layers=note_encoder_trainable_layers,
                 pretrained_kwargs=pretrained_kwargs,
             )
             note_hidden = self.note_enc.model.config.hidden_size
@@ -474,22 +478,24 @@ class HACEDModel(nn.Module):
         return ablated
 
     def _encode_visit_notes(self, note_ids: torch.Tensor, note_mask: torch.Tensor) -> torch.Tensor:
-        bsz, num_visits, seq_len = note_ids.shape
-        flat_ids = note_ids.reshape(bsz * num_visits, seq_len)
-        flat_mask = note_mask.reshape(bsz * num_visits, seq_len)
+        if note_ids.ndim not in {3, 4}:
+            raise ValueError("Visit notes must have [B,V,L] or [B,V,C,L] shape.")
+        seq_len = note_ids.shape[-1]
+        flat_ids = note_ids.reshape(-1, seq_len)
+        flat_mask = note_mask.reshape(-1, seq_len)
         valid = flat_mask.sum(dim=-1) > 0
+        chunked = note_ids.ndim == 4
         note_hidden = torch.zeros(
-            bsz * num_visits,
-            seq_len,
-            self.note_enc.model.config.hidden_size,
+            (flat_ids.shape[0], self.note_enc.model.config.hidden_size)
+            if chunked else (flat_ids.shape[0], seq_len, self.note_enc.model.config.hidden_size),
             device=note_ids.device,
             dtype=self.note_enc.model.embeddings.word_embeddings.weight.dtype,
         )
         if valid.any():
-            with torch.no_grad():
+            with (torch.no_grad() if self.note_enc.freeze else nullcontext()):
                 out = self.note_enc.model(input_ids=flat_ids[valid], attention_mask=flat_mask[valid])
-            note_hidden[valid] = out.last_hidden_state
-        return note_hidden.reshape(bsz, num_visits, seq_len, -1)
+            note_hidden[valid] = out.last_hidden_state[:, 0] if chunked else out.last_hidden_state
+        return note_hidden.reshape(*note_ids.shape[:-1], -1) if chunked else note_hidden.reshape(*note_ids.shape, -1)
 
     def _head_inputs(self, evidence_out: dict[str, torch.Tensor], target_embedding: torch.Tensor) -> torch.Tensor:
         z_interval = evidence_out["z_interval"]
@@ -802,17 +808,20 @@ class HACEDModel(nn.Module):
         note_ctx = None
         note_attn = None
         if self.use_notes and "note_ids" in batch:
+            note_mask = batch["note_mask"]
+            if note_mask.ndim == 4:
+                note_mask = note_mask.any(dim=-1)
             if note_hidden is None:
                 note_hidden = self._encode_visit_notes(batch["note_ids"], batch["note_mask"])
             if return_explanations:
                 note_ctx, note_attn = self.note_attn_pool(
                     visit_states,
                     note_hidden,
-                    batch["note_mask"],
+                    note_mask,
                     return_weights=True,
                 )
             else:
-                note_ctx = self.note_attn_pool(visit_states, note_hidden, batch["note_mask"])
+                note_ctx = self.note_attn_pool(visit_states, note_hidden, note_mask)
             visit_states = visit_states + self.note_proj(note_ctx)
 
         visit_fused = self.visit_struct_proj(visit_states)
@@ -884,7 +893,8 @@ class HACEDModel(nn.Module):
             base_pred=pred,
             structured_visit_states=structured_visit_states,
             note_ctx=note_ctx,
-            note_mask=batch.get("note_mask"),
+            note_mask=(batch["note_mask"].any(dim=-1) if batch.get("note_mask") is not None
+                       and batch["note_mask"].ndim == 4 else batch.get("note_mask")),
             visit_fused=visit_fused,
             base_state=base_state,
             visit_mask=visit_mask,

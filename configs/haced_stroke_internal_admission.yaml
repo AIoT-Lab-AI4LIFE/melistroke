@@ -141,3 +141,71 @@ experiments:
       init_checkpoint: null
       transfer_adapter:
         enabled: false
+
+  # Same admission-indexed cohort and HACED acute/chronic streams, but every
+  # note is read exclusively from notes_vi. No MIMIC HACED checkpoint is used.
+  scratch_vihealthbert:
+    run_name: HACED_Internal_Admission_ViHealthBERT_Scratch
+    execution: train_from_scratch
+    data:
+      note_text_key: notes_vi
+      notes_language: vi_original
+      note_char_per_visit: null
+    model:
+      note_encoder_name: demdecuong/vihealthbert-base-syllable
+      note_encoder_trainable_layers: 2
+      note_word_segmenter: none
+    training:
+      batch_size: 2
+      num_workers: 2
+      persistent_workers: true
+      max_note_tokens: 256
+      max_note_chunks: 6
+      note_encoder_learning_rate: 0.00001
+      init_checkpoint: null
+      transfer_adapter:
+        enabled: false
+
+  scratch_xlmr:
+    run_name: HACED_Internal_Admission_XLMR_Scratch
+    execution: train_from_scratch
+    data:
+      note_text_key: notes_vi
+      notes_language: vi_original
+      note_char_per_visit: null
+    model:
+      note_encoder_name: FacebookAI/xlm-roberta-base
+      note_encoder_trainable_layers: 2
+      note_word_segmenter: none
+    training:
+      batch_size: 2
+      num_workers: 2
+      persistent_workers: true
+      max_note_tokens: 256
+      max_note_chunks: 6
+      note_encoder_learning_rate: 0.00001
+      init_checkpoint: null
+      transfer_adapter:
+        enabled: false
+
+  scratch_phobert:
+    run_name: HACED_Internal_Admission_PhoBERT_Scratch
+    execution: train_from_scratch
+    data:
+      note_text_key: notes_vi
+      notes_language: vi_original
+      note_char_per_visit: null
+    model:
+      note_encoder_name: vinai/phobert-base-v2
+      note_encoder_trainable_layers: 2
+      note_word_segmenter: underthesea
+    training:
+      batch_size: 2
+      num_workers: 2
+      persistent_workers: true
+      max_note_tokens: 256
+      max_note_chunks: 6
+      note_encoder_learning_rate: 0.00001
+      init_checkpoint: null
+      transfer_adapter:
+        enabled: false

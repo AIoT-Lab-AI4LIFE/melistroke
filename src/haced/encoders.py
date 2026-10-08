@@ -344,12 +344,27 @@ class DemographicEncoder(nn.Module):
 class ClinicalNoteEncoder(nn.Module):
     def __init__(self, model_name: str = "yikuan8/Clinical-Longformer",
                  output_dim: int = 64, freeze: bool = True,
+                 trainable_layers: int = 0,
                  pretrained_kwargs: dict | None = None):
         super().__init__()
         from transformers import AutoModel
         self.model = AutoModel.from_pretrained(model_name, **(pretrained_kwargs or {}))
-        self.freeze = bool(freeze)
-        if freeze:
+        self.trainable_layers = int(trainable_layers)
+        if self.trainable_layers < 0:
+            raise ValueError("trainable_layers must be nonnegative.")
+        self.freeze = bool(freeze) and self.trainable_layers == 0
+        if self.trainable_layers:
+            layers = getattr(getattr(self.model, "encoder", None), "layer", None)
+            if layers is None or self.trainable_layers > len(layers):
+                raise ValueError(
+                    f"Cannot unfreeze {self.trainable_layers} final encoder layers for {model_name}."
+                )
+            for p in self.model.parameters():
+                p.requires_grad = False
+            for layer in layers[-self.trainable_layers:]:
+                for p in layer.parameters():
+                    p.requires_grad = True
+        elif freeze:
             for p in self.model.parameters():
                 p.requires_grad = False
             self.model.eval()
@@ -359,6 +374,10 @@ class ClinicalNoteEncoder(nn.Module):
         super().train(mode)
         if self.freeze:
             self.model.eval()
+        elif self.trainable_layers and mode:
+            self.model.eval()
+            for layer in self.model.encoder.layer[-self.trainable_layers:]:
+                layer.train()
         return self
 
     def forward(self, input_ids, attention_mask):

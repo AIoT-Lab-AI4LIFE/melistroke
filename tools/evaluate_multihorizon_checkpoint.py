@@ -782,7 +782,9 @@ def evaluate_haced_fold(
         enabled=rationale_enabled,
         logger=logger,
     )
-    tokenizer = AutoTokenizer.from_pretrained(config["model"]["clinical_longformer"])
+    tokenizer = AutoTokenizer.from_pretrained(
+        config["model"].get("note_encoder_name") or config["model"]["clinical_longformer"]
+    )
 
     train_records = select_records(bundle.records, fold.train_idx)
     val_records = select_records(bundle.records, fold.val_idx)
@@ -821,6 +823,7 @@ def evaluate_haced_fold(
         activate_other_for_residual_icd=bool(
             config.get("data", {}).get("activate_other_for_residual_icd", False)
         ),
+        note_text_key=str(config.get("data", {}).get("note_text_key", "notes")),
     )
     train_ds = HACEDDataset(
         records=train_records,

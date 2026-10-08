@@ -6,6 +6,7 @@ import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -148,14 +149,19 @@ def _visit_note_text(
     visit: dict,
     note_sources: tuple[str, ...] = ("discharge", "radiology"),
     note_char_per_visit: int | None = None,
+    note_text_key: str = "notes",
 ) -> str:
-    if visit.get("clinical_notes"):
+    if note_text_key not in {"notes", "notes_vi"}:
+        raise ValueError(f"Unsupported note_text_key={note_text_key!r}.")
+    if note_text_key == "notes_vi" and note_text_key not in visit:
+        raise ValueError("Vietnamese-note run encountered a visit without notes_vi; refusing English fallback.")
+    if note_text_key == "notes" and visit.get("clinical_notes"):
         text = str(visit.get("clinical_notes", "")).strip()
         if note_char_per_visit is not None and note_char_per_visit > 0 and len(text) > note_char_per_visit:
             return text[:note_char_per_visit].rstrip() + "..."
         return text
 
-    notes = visit.get("notes", {}) or {}
+    notes = visit.get(note_text_key, {}) or {}
     parts: list[str] = []
     for source in note_sources:
         raw = str(notes.get(source, "")).strip()
@@ -174,6 +180,7 @@ def _build_patient_note_text(
     visits: list[dict],
     note_sources: tuple[str, ...] = ("discharge", "radiology"),
     note_char_per_visit: int | None = None,
+    note_text_key: str = "notes",
 ) -> str:
     blocks: list[str] = []
     for visit_idx, visit in enumerate(visits, start=1):
@@ -181,6 +188,7 @@ def _build_patient_note_text(
             visit,
             note_sources=note_sources,
             note_char_per_visit=note_char_per_visit,
+            note_text_key=note_text_key,
         )
         if not note:
             continue
@@ -197,6 +205,7 @@ def _build_visit_note_texts(
     max_visits: int,
     note_sources: tuple[str, ...] = ("discharge", "radiology"),
     note_char_per_visit: int | None = None,
+    note_text_key: str = "notes",
 ) -> list[str]:
     texts = [""] * int(max_visits)
     for visit_idx, visit in enumerate(visits[:max_visits]):
@@ -204,6 +213,7 @@ def _build_visit_note_texts(
             visit,
             note_sources=note_sources,
             note_char_per_visit=note_char_per_visit,
+            note_text_key=note_text_key,
         )
     return texts
 
@@ -229,6 +239,7 @@ def _build_target_like_features(
     visit: dict,
     note_sources: tuple[str, ...] = ("discharge", "radiology"),
     note_char_per_visit: int | None = None,
+    note_text_key: str = "notes",
 ) -> np.ndarray:
     explicit = visit.get("target_like_features")
     if isinstance(explicit, dict):
@@ -246,6 +257,7 @@ def _build_target_like_features(
         visit,
         note_sources=note_sources,
         note_char_per_visit=note_char_per_visit,
+        note_text_key=note_text_key,
     )
     target_icd = _diagnosis_bool(visit, "is_target_stroke")
     prior_or_seq = _diagnosis_bool(visit, "is_tia") or _diagnosis_bool(visit, "is_prior_or_sequelae")
@@ -704,6 +716,7 @@ class HACEDDataset(Dataset):
         use_notes: bool = False,
         note_sources=("discharge", "radiology"),
         note_char_per_visit: int | None = None,
+        note_text_key: str = "notes",
         note_mode: str = "patient",
         horizon_days: list[int] | tuple[int, ...] | None = None,
         time_unit: str = "days",
@@ -759,6 +772,9 @@ class HACEDDataset(Dataset):
         self.normalize_labs = bool(normalize_labs)
         self.use_notes = bool(use_notes)
         self.note_sources = _normalize_note_sources(note_sources)
+        if note_text_key not in {"notes", "notes_vi"}:
+            raise ValueError(f"Unsupported note_text_key={note_text_key!r}.")
+        self.note_text_key = note_text_key
         self.note_char_per_visit = (
             None if note_char_per_visit in (None, 0) else int(note_char_per_visit)
         )
@@ -840,6 +856,7 @@ class HACEDDataset(Dataset):
                 visit,
                 note_sources=self.note_sources,
                 note_char_per_visit=self.note_char_per_visit,
+                note_text_key=self.note_text_key,
             )
             visit_time = visit.get(self.visit_time_key)
             if not visit_time and self.visit_time_key == "discharge_time":
@@ -895,6 +912,7 @@ class HACEDDataset(Dataset):
                     visit,
                     note_sources=self.note_sources,
                     note_char_per_visit=self.note_char_per_visit,
+                    note_text_key=self.note_text_key,
                 ).strip()
                 for visit in visits
             )
@@ -932,12 +950,14 @@ class HACEDDataset(Dataset):
                     max_visits=self.max_visits,
                     note_sources=self.note_sources,
                     note_char_per_visit=self.note_char_per_visit,
+                    note_text_key=self.note_text_key,
                 )
             else:
                 sample["note_text"] = _build_patient_note_text(
                     visits,
                     note_sources=self.note_sources,
                     note_char_per_visit=self.note_char_per_visit,
+                    note_text_key=self.note_text_key,
                 )
         return sample
 
@@ -949,7 +969,57 @@ def make_collate(
     use_notes: bool = False,
     max_note_len: int = 1536,
     note_mode: str = "patient",
+    max_note_chunks: int = 1,
+    note_word_segmenter: str = "none",
 ):
+    if max_note_chunks < 1:
+        raise ValueError("max_note_chunks must be positive.")
+    if max_note_chunks > 1 and str(note_mode).lower() != "visit":
+        raise ValueError("Chunked notes require note_mode='visit'.")
+    segmenter = str(note_word_segmenter).strip().lower()
+    if segmenter not in {"none", "underthesea"}:
+        raise ValueError(f"Unsupported note_word_segmenter={segmenter!r}.")
+    if segmenter == "underthesea":
+        try:
+            from underthesea import word_tokenize
+        except ImportError as exc:
+            raise ImportError(
+                "PhoBERT word segmentation requires underthesea; install requirements.txt."
+            ) from exc
+    else:
+        word_tokenize = None
+
+    def prepare_note(text: str) -> str:
+        return word_tokenize(text, format="text") if word_tokenize is not None and text else text
+
+    if max_note_chunks > 1:
+        special_count = tokenizer.num_special_tokens_to_add(pair=False)
+        payload_len = max_note_len - special_count
+        if payload_len < 1:
+            raise ValueError("max_note_len must exceed tokenizer special-token count.")
+        build_specials = getattr(tokenizer, "build_inputs_with_special_tokens", None)
+        if build_specials is None:
+            # Some transformers releases omit this legacy XLM-R tokenizer API.
+            cls_id, sep_id = tokenizer.cls_token_id, tokenizer.sep_token_id
+            if special_count != 2 or cls_id is None or sep_id is None:
+                raise ValueError("Unsupported tokenizer single-sequence special-token template.")
+            build_specials = lambda ids: [cls_id, *ids, sep_id]
+
+        @lru_cache(maxsize=16384)
+        def encode_chunks(text: str) -> tuple[tuple[int, ...], ...]:
+            if not text.strip():
+                return ()
+            # The full sequence is tokenized only to make chunks; the backbone
+            # never receives more than max_note_len tokens per forward call.
+            token_ids = tokenizer.encode(
+                prepare_note(text), add_special_tokens=False, verbose=False,
+            )
+            chunks = [token_ids[i:i + payload_len] for i in range(0, len(token_ids), payload_len)]
+            if len(chunks) > max_note_chunks:
+                head = (max_note_chunks + 1) // 2
+                chunks = chunks[:head] + chunks[-(max_note_chunks - head):]
+            return tuple(tuple(build_specials(chunk)) for chunk in chunks)
+
     def collate(batch):
         out = {
             "idx": torch.stack([sample["idx"] for sample in batch]),
@@ -991,19 +1061,36 @@ def make_collate(
                         texts = texts[:num_visits]
                     visit_texts.extend(texts)
                     visit_present.extend([1 if str(text).strip() else 0 for text in texts])
-                note_enc = tokenizer(
-                    visit_texts,
-                    padding=True,
-                    truncation=True,
-                    max_length=max_note_len,
-                    return_tensors="pt",
-                )
                 batch_size = len(batch)
-                note_ids = note_enc["input_ids"].view(batch_size, num_visits, -1)
-                note_mask = note_enc["attention_mask"].view(batch_size, num_visits, -1)
-                present = torch.tensor(visit_present, dtype=note_mask.dtype).view(batch_size, num_visits, 1)
-                out["note_ids"] = note_ids
-                out["note_mask"] = note_mask * present
+                if max_note_chunks == 1:
+                    note_enc = tokenizer(
+                        [prepare_note(text) for text in visit_texts],
+                        padding=True,
+                        truncation=True,
+                        max_length=max_note_len,
+                        return_tensors="pt",
+                    )
+                    note_ids = note_enc["input_ids"].view(batch_size, num_visits, -1)
+                    note_mask = note_enc["attention_mask"].view(batch_size, num_visits, -1)
+                    present = torch.tensor(visit_present, dtype=note_mask.dtype).view(batch_size, num_visits, 1)
+                    out["note_ids"] = note_ids
+                    out["note_mask"] = note_mask * present
+                else:
+                    all_chunks = [encode_chunks(text) for text in visit_texts]
+                    used_chunks = max((len(chunks) for chunks in all_chunks), default=0) or 1
+                    used_length = max((len(chunk) for chunks in all_chunks for chunk in chunks), default=0) or 1
+                    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+                    note_ids = torch.full(
+                        (batch_size, num_visits, used_chunks, used_length), pad_id, dtype=torch.long,
+                    )
+                    note_mask = torch.zeros_like(note_ids)
+                    for flat_idx, chunks in enumerate(all_chunks):
+                        b_idx, v_idx = divmod(flat_idx, num_visits)
+                        for c_idx, chunk in enumerate(chunks):
+                            note_ids[b_idx, v_idx, c_idx, :len(chunk)] = torch.tensor(chunk, dtype=torch.long)
+                            note_mask[b_idx, v_idx, c_idx, :len(chunk)] = 1
+                    out["note_ids"] = note_ids
+                    out["note_mask"] = note_mask
             else:
                 note_texts = [sample.get("note_text", "") for sample in batch]
                 note_enc = tokenizer(
@@ -1064,6 +1151,7 @@ class HACEDTrainer:
         self.num_workers = int(train_cfg.get("num_workers", 0))
         self.max_reason_tokens = int(train_cfg.get("max_reason_tokens", 8))
         self.max_note_tokens = int(train_cfg.get("max_note_tokens", 384))
+        self.max_note_chunks = int(train_cfg.get("max_note_chunks", 1))
         self.use_notes = bool(config["model"].get("use_notes", False))
         self.note_mode = str(config["model"].get("note_mode", "patient")).strip().lower()
         self.selection_metric = str(train_cfg.get("selection_metric", "macro_AUPRC"))
@@ -1076,6 +1164,8 @@ class HACEDTrainer:
             use_notes=self.use_notes,
             max_note_len=self.max_note_tokens,
             note_mode=self.note_mode,
+            max_note_chunks=self.max_note_chunks,
+            note_word_segmenter=str(config["model"].get("note_word_segmenter", "none")),
         )
 
         pos_weight = None
@@ -1089,8 +1179,21 @@ class HACEDTrainer:
             pos_weight=pos_weight,
             monotonic_weight=float(loss_cfg.get("monotonic_weight", train_cfg.get("monotonic_weight", 0.0))),
         ).to(self.device)
+        backbone_lr = train_cfg.get("note_encoder_learning_rate")
+        if backbone_lr is None:
+            # Preserve the legacy optimizer layout for old checkpoint resumes.
+            parameter_groups = list(self.model.parameters())
+        else:
+            backbone = [p for name, p in self.model.named_parameters()
+                        if name.startswith("note_enc.model.") and p.requires_grad]
+            other = [p for name, p in self.model.named_parameters()
+                     if not name.startswith("note_enc.model.") and p.requires_grad]
+            parameter_groups = [
+                {"params": other, "lr": float(train_cfg["learning_rate"])},
+                {"params": backbone, "lr": float(backbone_lr)},
+            ]
         self.optimizer = AdamW(
-            self.model.parameters(),
+            parameter_groups,
             lr=float(train_cfg["learning_rate"]),
             weight_decay=float(train_cfg.get("weight_decay", 1e-5)),
         )
@@ -1127,7 +1230,9 @@ class HACEDTrainer:
             len(sampler)
             self.logger.info(f"Hard-negative pair batches | {sampler.stats}")
             return DataLoader(dataset, batch_sampler=sampler, num_workers=self.num_workers,
-                              pin_memory=self.device.type == "cuda", collate_fn=self.collate_fn)
+                              pin_memory=self.device.type == "cuda", collate_fn=self.collate_fn,
+                              persistent_workers=bool(self.cfg["training"].get("persistent_workers", False))
+                              and self.num_workers > 0)
         return DataLoader(
             dataset,
             batch_size=self.batch_size,
@@ -1135,6 +1240,8 @@ class HACEDTrainer:
             num_workers=self.num_workers,
             pin_memory=self.device.type == "cuda",
             collate_fn=self.collate_fn,
+            persistent_workers=bool(self.cfg["training"].get("persistent_workers", False))
+            and self.num_workers > 0,
         )
 
     def _move_batch(self, batch: dict) -> dict:
@@ -1495,10 +1602,11 @@ def build_haced_model(
         embed_dim=int(model_cfg.get("icd_embed_dim", 64)),
         hidden_dim=int(model_cfg.get("hidden_dim", 256)),
         dropout=float(model_cfg.get("dropout", 0.3)),
-        longformer_name=str(model_cfg["clinical_longformer"]),
+        longformer_name=str(model_cfg.get("note_encoder_name") or model_cfg["clinical_longformer"]),
         use_notes=bool(model_cfg.get("use_notes", False)),
         max_visits=int(config["data"].get("max_visits", 50)),
         freeze_reason_layers=int(model_cfg.get("freeze_reason_layers", 9)),
+        note_encoder_trainable_layers=int(model_cfg.get("note_encoder_trainable_layers", 0)),
         time_attn_dim=int(model_cfg.get("time_attn_dim", 64)),
         transformer_heads=int(model_cfg.get("transformer_heads", 4)),
         transformer_layers=int(model_cfg.get("transformer_layers", 1)),

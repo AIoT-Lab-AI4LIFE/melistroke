@@ -228,8 +228,22 @@ def main(
     note_mode = str(config.get("model", {}).get("note_mode", "patient")).strip().lower()
     note_sources = config.get("data", {}).get("note_sources", ["discharge", "radiology"])
     note_char_per_visit = config.get("data", {}).get("note_char_per_visit", 2000)
+    note_text_key = str(config.get("data", {}).get("note_text_key", "notes"))
+    if config.get("data", {}).get("notes_language") == "vi_original":
+        if note_text_key != "notes_vi" or not use_notes or not config["model"].get("note_encoder_name"):
+            raise ValueError(
+                "Vietnamese-original experiments require notes_vi, model.use_notes=true, "
+                "and an explicit model.note_encoder_name."
+            )
     rationale_map = load_rationale_map(resolve_rationales_path(config), enabled=rationale_enabled, logger=logger)
-    tokenizer = AutoTokenizer.from_pretrained(config["model"]["clinical_longformer"])
+    encoder_name = config["model"].get("note_encoder_name") or config["model"]["clinical_longformer"]
+    tokenizer = AutoTokenizer.from_pretrained(encoder_name)
+    logger.info(
+        f"Note input | text_key={note_text_key} | encoder={encoder_name} | "
+        f"trainable_top_layers={config['model'].get('note_encoder_trainable_layers', 0)} | "
+        f"max_chunks={config['training'].get('max_note_chunks', 1)} | "
+        f"tokens_per_chunk={config['training'].get('max_note_tokens', 384)}"
+    )
 
     n_folds = int(config["cv"].get("n_folds", 1))
     end_fold = n_folds if end_fold is None else int(end_fold)
@@ -291,6 +305,7 @@ def main(
             use_notes=use_notes,
             note_sources=note_sources,
             note_char_per_visit=note_char_per_visit,
+            note_text_key=note_text_key,
             note_mode=note_mode,
             horizon_days=resolve_horizon_values(config),
             time_unit=str(config.get("data", {}).get("time_unit", "days")),

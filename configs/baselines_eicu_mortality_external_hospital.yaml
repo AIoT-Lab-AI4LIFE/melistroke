@@ -47,12 +47,12 @@ defaults:
     note_mode: visit
     clinical_longformer: yikuan8/Clinical-Longformer
   training:
-    epochs: 50
+    epochs: 1
     batch_size: 4
     batch_sampler: random
     learning_rate: 0.0001
     weight_decay: 0.00001
-    early_stopping_patience: 5
+    early_stopping_patience: 1
     gamma: 0.0
     grad_clip: 1.0
     device: cuda
