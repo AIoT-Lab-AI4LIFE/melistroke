@@ -9,7 +9,7 @@
       "demographics": {
         "age": 66,
         "sex": "F",
-        "race": "WHITE"
+        "race": "OTHER"
       },
       "diagnoses_icd": [
         {"code": "10:I10"},
@@ -20,9 +20,9 @@
         {"name": "hba1c", "value": 7.2, "unit": "%"},
         {"name": "creatinine", "value": 1.0, "unit": "mg/dL"}
       ],
-      "notes": {
-        "discharge": "History of hypertension and type 2 diabetes. Discharged in stable condition.",
-        "radiology": "No acute intracranial finding."
+      "notes_vi": {
+        "discharge": "Tiền sử tăng huyết áp và đái tháo đường típ 2. Ra viện ổn định.",
+        "radiology": "Chưa ghi nhận bất thường nội sọ cấp tính."
       }
     },
     {
@@ -32,7 +32,7 @@
       "demographics": {
         "age": 66,
         "sex": "F",
-        "race": "WHITE"
+        "race": "OTHER"
       },
       "diagnoses_icd": [
         {"code": "10:I10"},
@@ -42,12 +42,12 @@
         {"name": "glucose", "value": 128, "unit": "mg/dL"},
         {"name": "creatinine", "value": 1.2, "unit": "mg/dL"},
         {"name": "hemoglobin", "value": 12.4, "unit": "g/dL"},
-        {"name": "platelet_count", "value": 210, "unit": "K/uL"},
-        {"name": "inr", "value": 1.1}
+        {"name": "platelet_count", "value": 210, "unit": "10^9/L"},
+        {"name": "inr", "value": 1.1, "unit": "ratio"}
       ],
-      "notes": {
-        "discharge": "Evaluated for atrial fibrillation. No focal neurological deficit at discharge.",
-        "radiology": "Chest radiograph without acute cardiopulmonary abnormality."
+      "notes_vi": {
+        "discharge": "Đánh giá rung nhĩ. Khi ra viện chưa ghi nhận dấu hiệu thần kinh khu trú.",
+        "radiology": "X-quang ngực chưa ghi nhận bất thường tim phổi cấp."
       }
     }
   ]

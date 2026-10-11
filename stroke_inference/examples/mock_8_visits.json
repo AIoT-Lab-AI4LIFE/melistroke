@@ -9,7 +9,7 @@
       "demographics": {
         "age": 64,
         "sex": "F",
-        "race": "WHITE"
+        "race": "OTHER"
       },
       "diagnoses_icd": [
         {
@@ -106,7 +106,7 @@
         {
           "name": "pt",
           "value": 11.2,
-          "unit": "s",
+          "unit": "sec",
           "first_charttime": "2178-01-11T07:20:00",
           "last_charttime": "2178-01-11T07:40:00",
           "reference_low": 9.4,
@@ -126,7 +126,7 @@
         {
           "name": "aptt",
           "value": 30.1,
-          "unit": "s",
+          "unit": "sec",
           "first_charttime": "2178-01-11T07:20:00",
           "last_charttime": "2178-01-11T07:40:00",
           "reference_low": 25,
@@ -146,7 +146,7 @@
         {
           "name": "platelet_count",
           "value": 246,
-          "unit": "K/uL",
+          "unit": "10^9/L",
           "first_charttime": "2178-01-11T07:20:00",
           "last_charttime": "2178-01-11T07:40:00",
           "reference_low": 150,
@@ -156,7 +156,7 @@
         {
           "name": "white_blood_cells",
           "value": 7.6,
-          "unit": "K/uL",
+          "unit": "10^9/L",
           "first_charttime": "2178-01-11T07:20:00",
           "last_charttime": "2178-01-11T07:40:00",
           "reference_low": 4,
@@ -174,10 +174,9 @@
           "reference_source": "Dữ liệu minh họa cho giao diện; không dùng làm ngưỡng lâm sàng"
         }
       ],
-      "notes": {
-        "discharge": "Synthetic visit 1: hypertension and type 2 diabetes follow-up. No atrial fibrillation documented at this visit. Neurological examination without focal deficit. Discharged in stable condition.",
-        "radiology": "Synthetic imaging note: no acute intracranial abnormality.",
-        "progress": "Synthetic progress note: blood pressure 148/88 mmHg; chronic risk factors reviewed."
+      "notes_vi": {
+        "discharge": "Lần khám giả lập 1: theo dõi tăng huyết áp và đái tháo đường típ 2. Chưa ghi nhận rung nhĩ. Khám thần kinh chưa thấy dấu khu trú. Ra viện ổn định.",
+        "radiology": "Hình ảnh giả lập: chưa ghi nhận bất thường nội sọ cấp tính."
       },
       "note_meta": {
         "discharge": {
@@ -185,13 +184,10 @@
         },
         "radiology": {
           "last_available_time": "2178-01-11T09:00:00"
-        },
-        "progress": {
-          "last_available_time": "2178-01-11T10:00:00"
         }
       },
       "visit_context": {
-        "source": "synthetic_mimiciv_style_demo",
+        "source": "synthetic_internal_admission_demo",
         "encounter_type": "inpatient",
         "service": "internal_medicine"
       },
@@ -258,7 +254,7 @@
       "demographics": {
         "age": 64,
         "sex": "F",
-        "race": "WHITE"
+        "race": "OTHER"
       },
       "diagnoses_icd": [
         {
@@ -355,7 +351,7 @@
         {
           "name": "pt",
           "value": 11.4,
-          "unit": "s",
+          "unit": "sec",
           "first_charttime": "2178-05-03T07:20:00",
           "last_charttime": "2178-05-03T07:40:00",
           "reference_low": 9.4,
@@ -375,7 +371,7 @@
         {
           "name": "aptt",
           "value": 30.3,
-          "unit": "s",
+          "unit": "sec",
           "first_charttime": "2178-05-03T07:20:00",
           "last_charttime": "2178-05-03T07:40:00",
           "reference_low": 25,
@@ -395,7 +391,7 @@
         {
           "name": "platelet_count",
           "value": 252,
-          "unit": "K/uL",
+          "unit": "10^9/L",
           "first_charttime": "2178-05-03T07:20:00",
           "last_charttime": "2178-05-03T07:40:00",
           "reference_low": 150,
@@ -405,7 +401,7 @@
         {
           "name": "white_blood_cells",
           "value": 7.8,
-          "unit": "K/uL",
+          "unit": "10^9/L",
           "first_charttime": "2178-05-03T07:20:00",
           "last_charttime": "2178-05-03T07:40:00",
           "reference_low": 4,
@@ -423,10 +419,9 @@
           "reference_source": "Dữ liệu minh họa cho giao diện; không dùng làm ngưỡng lâm sàng"
         }
       ],
-      "notes": {
-        "discharge": "Synthetic visit 2: hypertension and type 2 diabetes follow-up. No atrial fibrillation documented at this visit. Neurological examination without focal deficit. Discharged in stable condition.",
-        "radiology": "Synthetic imaging note: no acute intracranial abnormality.",
-        "progress": "Synthetic progress note: blood pressure 146/86 mmHg; chronic risk factors reviewed."
+      "notes_vi": {
+        "discharge": "Lần khám giả lập 2: theo dõi tăng huyết áp và đái tháo đường típ 2. Chưa ghi nhận rung nhĩ. Khám thần kinh chưa thấy dấu khu trú. Ra viện ổn định.",
+        "radiology": "Hình ảnh giả lập: chưa ghi nhận bất thường nội sọ cấp tính."
       },
       "note_meta": {
         "discharge": {
@@ -434,13 +429,10 @@
         },
         "radiology": {
           "last_available_time": "2178-05-03T09:00:00"
-        },
-        "progress": {
-          "last_available_time": "2178-05-03T10:00:00"
         }
       },
       "visit_context": {
-        "source": "synthetic_mimiciv_style_demo",
+        "source": "synthetic_internal_admission_demo",
         "encounter_type": "inpatient",
         "service": "internal_medicine"
       },
@@ -507,7 +499,7 @@
       "demographics": {
         "age": 64,
         "sex": "F",
-        "race": "WHITE"
+        "race": "OTHER"
       },
       "diagnoses_icd": [
         {
@@ -604,7 +596,7 @@
         {
           "name": "pt",
           "value": 11.5,
-          "unit": "s",
+          "unit": "sec",
           "first_charttime": "2178-09-16T07:20:00",
           "last_charttime": "2178-09-16T07:40:00",
           "reference_low": 9.4,
@@ -624,7 +616,7 @@
         {
           "name": "aptt",
           "value": 30.4,
-          "unit": "s",
+          "unit": "sec",
           "first_charttime": "2178-09-16T07:20:00",
           "last_charttime": "2178-09-16T07:40:00",
           "reference_low": 25,
@@ -644,7 +636,7 @@
         {
           "name": "platelet_count",
           "value": 248,
-          "unit": "K/uL",
+          "unit": "10^9/L",
           "first_charttime": "2178-09-16T07:20:00",
           "last_charttime": "2178-09-16T07:40:00",
           "reference_low": 150,
@@ -654,7 +646,7 @@
         {
           "name": "white_blood_cells",
           "value": 8.1,
-          "unit": "K/uL",
+          "unit": "10^9/L",
           "first_charttime": "2178-09-16T07:20:00",
           "last_charttime": "2178-09-16T07:40:00",
           "reference_low": 4,
@@ -672,10 +664,9 @@
           "reference_source": "Dữ liệu minh họa cho giao diện; không dùng làm ngưỡng lâm sàng"
         }
       ],
-      "notes": {
-        "discharge": "Synthetic visit 3: hypertension and type 2 diabetes follow-up. No atrial fibrillation documented at this visit. Neurological examination without focal deficit. Discharged in stable condition.",
-        "radiology": "Synthetic imaging note: no acute intracranial abnormality.",
-        "progress": "Synthetic progress note: blood pressure 144/85 mmHg; chronic risk factors reviewed."
+      "notes_vi": {
+        "discharge": "Lần khám giả lập 3: theo dõi tăng huyết áp và đái tháo đường típ 2. Chưa ghi nhận rung nhĩ. Khám thần kinh chưa thấy dấu khu trú. Ra viện ổn định.",
+        "radiology": "Hình ảnh giả lập: chưa ghi nhận bất thường nội sọ cấp tính."
       },
       "note_meta": {
         "discharge": {
@@ -683,13 +674,10 @@
         },
         "radiology": {
           "last_available_time": "2178-09-16T09:00:00"
-        },
-        "progress": {
-          "last_available_time": "2178-09-16T10:00:00"
         }
       },
       "visit_context": {
-        "source": "synthetic_mimiciv_style_demo",
+        "source": "synthetic_internal_admission_demo",
         "encounter_type": "inpatient",
         "service": "internal_medicine"
       },
@@ -756,7 +744,7 @@
       "demographics": {
         "age": 65,
         "sex": "F",
-        "race": "WHITE"
+        "race": "OTHER"
       },
       "diagnoses_icd": [
         {
@@ -856,7 +844,7 @@
         {
           "name": "pt",
           "value": 11.6,
-          "unit": "s",
+          "unit": "sec",
           "first_charttime": "2179-01-22T07:20:00",
           "last_charttime": "2179-01-22T07:40:00",
           "reference_low": 9.4,
@@ -876,7 +864,7 @@
         {
           "name": "aptt",
           "value": 30.5,
-          "unit": "s",
+          "unit": "sec",
           "first_charttime": "2179-01-22T07:20:00",
           "last_charttime": "2179-01-22T07:40:00",
           "reference_low": 25,
@@ -896,7 +884,7 @@
         {
           "name": "platelet_count",
           "value": 255,
-          "unit": "K/uL",
+          "unit": "10^9/L",
           "first_charttime": "2179-01-22T07:20:00",
           "last_charttime": "2179-01-22T07:40:00",
           "reference_low": 150,
@@ -906,7 +894,7 @@
         {
           "name": "white_blood_cells",
           "value": 8.0,
-          "unit": "K/uL",
+          "unit": "10^9/L",
           "first_charttime": "2179-01-22T07:20:00",
           "last_charttime": "2179-01-22T07:40:00",
           "reference_low": 4,
@@ -924,10 +912,9 @@
           "reference_source": "Dữ liệu minh họa cho giao diện; không dùng làm ngưỡng lâm sàng"
         }
       ],
-      "notes": {
-        "discharge": "Synthetic visit 4: hypertension and type 2 diabetes follow-up. Atrial fibrillation documented. Neurological examination without focal deficit. Discharged in stable condition.",
-        "radiology": "Synthetic imaging note: no acute intracranial abnormality.",
-        "progress": "Synthetic progress note: blood pressure 142/84 mmHg; chronic risk factors reviewed."
+      "notes_vi": {
+        "discharge": "Lần khám giả lập 4: theo dõi tăng huyết áp và đái tháo đường típ 2. Ghi nhận rung nhĩ. Khám thần kinh chưa thấy dấu khu trú. Ra viện ổn định.",
+        "radiology": "Hình ảnh giả lập: chưa ghi nhận bất thường nội sọ cấp tính."
       },
       "note_meta": {
         "discharge": {
@@ -935,13 +922,10 @@
         },
         "radiology": {
           "last_available_time": "2179-01-22T09:00:00"
-        },
-        "progress": {
-          "last_available_time": "2179-01-22T10:00:00"
         }
       },
       "visit_context": {
-        "source": "synthetic_mimiciv_style_demo",
+        "source": "synthetic_internal_admission_demo",
         "encounter_type": "inpatient",
         "service": "internal_medicine"
       },
@@ -1008,7 +992,7 @@
       "demographics": {
         "age": 65,
         "sex": "F",
-        "race": "WHITE"
+        "race": "OTHER"
       },
       "diagnoses_icd": [
         {
@@ -1108,7 +1092,7 @@
         {
           "name": "pt",
           "value": 11.8,
-          "unit": "s",
+          "unit": "sec",
           "first_charttime": "2179-05-11T07:20:00",
           "last_charttime": "2179-05-11T07:40:00",
           "reference_low": 9.4,
@@ -1128,7 +1112,7 @@
         {
           "name": "aptt",
           "value": 30.7,
-          "unit": "s",
+          "unit": "sec",
           "first_charttime": "2179-05-11T07:20:00",
           "last_charttime": "2179-05-11T07:40:00",
           "reference_low": 25,
@@ -1148,7 +1132,7 @@
         {
           "name": "platelet_count",
           "value": 261,
-          "unit": "K/uL",
+          "unit": "10^9/L",
           "first_charttime": "2179-05-11T07:20:00",
           "last_charttime": "2179-05-11T07:40:00",
           "reference_low": 150,
@@ -1158,7 +1142,7 @@
         {
           "name": "white_blood_cells",
           "value": 7.7,
-          "unit": "K/uL",
+          "unit": "10^9/L",
           "first_charttime": "2179-05-11T07:20:00",
           "last_charttime": "2179-05-11T07:40:00",
           "reference_low": 4,
@@ -1176,10 +1160,9 @@
           "reference_source": "Dữ liệu minh họa cho giao diện; không dùng làm ngưỡng lâm sàng"
         }
       ],
-      "notes": {
-        "discharge": "Synthetic visit 5: hypertension and type 2 diabetes follow-up. Atrial fibrillation documented. Neurological examination without focal deficit. Discharged in stable condition.",
-        "radiology": "Synthetic imaging note: no acute intracranial abnormality.",
-        "progress": "Synthetic progress note: blood pressure 138/82 mmHg; chronic risk factors reviewed."
+      "notes_vi": {
+        "discharge": "Lần khám giả lập 5: theo dõi tăng huyết áp và đái tháo đường típ 2. Ghi nhận rung nhĩ. Khám thần kinh chưa thấy dấu khu trú. Ra viện ổn định.",
+        "radiology": "Hình ảnh giả lập: chưa ghi nhận bất thường nội sọ cấp tính."
       },
       "note_meta": {
         "discharge": {
@@ -1187,13 +1170,10 @@
         },
         "radiology": {
           "last_available_time": "2179-05-11T09:00:00"
-        },
-        "progress": {
-          "last_available_time": "2179-05-11T10:00:00"
         }
       },
       "visit_context": {
-        "source": "synthetic_mimiciv_style_demo",
+        "source": "synthetic_internal_admission_demo",
         "encounter_type": "inpatient",
         "service": "internal_medicine"
       },
@@ -1260,7 +1240,7 @@
       "demographics": {
         "age": 65,
         "sex": "F",
-        "race": "WHITE"
+        "race": "OTHER"
       },
       "diagnoses_icd": [
         {
@@ -1360,7 +1340,7 @@
         {
           "name": "pt",
           "value": 11.9,
-          "unit": "s",
+          "unit": "sec",
           "first_charttime": "2179-10-05T07:20:00",
           "last_charttime": "2179-10-05T07:40:00",
           "reference_low": 9.4,
@@ -1380,7 +1360,7 @@
         {
           "name": "aptt",
           "value": 30.9,
-          "unit": "s",
+          "unit": "sec",
           "first_charttime": "2179-10-05T07:20:00",
           "last_charttime": "2179-10-05T07:40:00",
           "reference_low": 25,
@@ -1400,7 +1380,7 @@
         {
           "name": "platelet_count",
           "value": 258,
-          "unit": "K/uL",
+          "unit": "10^9/L",
           "first_charttime": "2179-10-05T07:20:00",
           "last_charttime": "2179-10-05T07:40:00",
           "reference_low": 150,
@@ -1410,7 +1390,7 @@
         {
           "name": "white_blood_cells",
           "value": 7.5,
-          "unit": "K/uL",
+          "unit": "10^9/L",
           "first_charttime": "2179-10-05T07:20:00",
           "last_charttime": "2179-10-05T07:40:00",
           "reference_low": 4,
@@ -1428,10 +1408,9 @@
           "reference_source": "Dữ liệu minh họa cho giao diện; không dùng làm ngưỡng lâm sàng"
         }
       ],
-      "notes": {
-        "discharge": "Synthetic visit 6: hypertension and type 2 diabetes follow-up. Atrial fibrillation documented. Neurological examination without focal deficit. Discharged in stable condition.",
-        "radiology": "Synthetic imaging note: no acute intracranial abnormality.",
-        "progress": "Synthetic progress note: blood pressure 136/81 mmHg; chronic risk factors reviewed."
+      "notes_vi": {
+        "discharge": "Lần khám giả lập 6: theo dõi tăng huyết áp và đái tháo đường típ 2. Ghi nhận rung nhĩ. Khám thần kinh chưa thấy dấu khu trú. Ra viện ổn định.",
+        "radiology": "Hình ảnh giả lập: chưa ghi nhận bất thường nội sọ cấp tính."
       },
       "note_meta": {
         "discharge": {
@@ -1439,13 +1418,10 @@
         },
         "radiology": {
           "last_available_time": "2179-10-05T09:00:00"
-        },
-        "progress": {
-          "last_available_time": "2179-10-05T10:00:00"
         }
       },
       "visit_context": {
-        "source": "synthetic_mimiciv_style_demo",
+        "source": "synthetic_internal_admission_demo",
         "encounter_type": "inpatient",
         "service": "internal_medicine"
       },
@@ -1512,7 +1488,7 @@
       "demographics": {
         "age": 66,
         "sex": "F",
-        "race": "WHITE"
+        "race": "OTHER"
       },
       "diagnoses_icd": [
         {
@@ -1612,7 +1588,7 @@
         {
           "name": "pt",
           "value": 12.0,
-          "unit": "s",
+          "unit": "sec",
           "first_charttime": "2180-03-15T07:20:00",
           "last_charttime": "2180-03-15T07:40:00",
           "reference_low": 9.4,
@@ -1632,7 +1608,7 @@
         {
           "name": "aptt",
           "value": 31.0,
-          "unit": "s",
+          "unit": "sec",
           "first_charttime": "2180-03-15T07:20:00",
           "last_charttime": "2180-03-15T07:40:00",
           "reference_low": 25,
@@ -1652,7 +1628,7 @@
         {
           "name": "platelet_count",
           "value": 264,
-          "unit": "K/uL",
+          "unit": "10^9/L",
           "first_charttime": "2180-03-15T07:20:00",
           "last_charttime": "2180-03-15T07:40:00",
           "reference_low": 150,
@@ -1662,7 +1638,7 @@
         {
           "name": "white_blood_cells",
           "value": 7.3,
-          "unit": "K/uL",
+          "unit": "10^9/L",
           "first_charttime": "2180-03-15T07:20:00",
           "last_charttime": "2180-03-15T07:40:00",
           "reference_low": 4,
@@ -1680,10 +1656,9 @@
           "reference_source": "Dữ liệu minh họa cho giao diện; không dùng làm ngưỡng lâm sàng"
         }
       ],
-      "notes": {
-        "discharge": "Synthetic visit 7: hypertension and type 2 diabetes follow-up. Atrial fibrillation documented. Neurological examination without focal deficit. Discharged in stable condition.",
-        "radiology": "Synthetic imaging note: no acute intracranial abnormality.",
-        "progress": "Synthetic progress note: blood pressure 134/80 mmHg; chronic risk factors reviewed."
+      "notes_vi": {
+        "discharge": "Lần khám giả lập 7: theo dõi tăng huyết áp và đái tháo đường típ 2. Ghi nhận rung nhĩ. Khám thần kinh chưa thấy dấu khu trú. Ra viện ổn định.",
+        "radiology": "Hình ảnh giả lập: chưa ghi nhận bất thường nội sọ cấp tính."
       },
       "note_meta": {
         "discharge": {
@@ -1691,13 +1666,10 @@
         },
         "radiology": {
           "last_available_time": "2180-03-15T09:00:00"
-        },
-        "progress": {
-          "last_available_time": "2180-03-15T10:00:00"
         }
       },
       "visit_context": {
-        "source": "synthetic_mimiciv_style_demo",
+        "source": "synthetic_internal_admission_demo",
         "encounter_type": "inpatient",
         "service": "internal_medicine"
       },
@@ -1764,7 +1736,7 @@
       "demographics": {
         "age": 66,
         "sex": "F",
-        "race": "WHITE"
+        "race": "OTHER"
       },
       "diagnoses_icd": [
         {
@@ -1864,7 +1836,7 @@
         {
           "name": "pt",
           "value": 12.1,
-          "unit": "s",
+          "unit": "sec",
           "first_charttime": "2180-10-19T07:20:00",
           "last_charttime": "2180-10-19T07:40:00",
           "reference_low": 9.4,
@@ -1884,7 +1856,7 @@
         {
           "name": "aptt",
           "value": 31.1,
-          "unit": "s",
+          "unit": "sec",
           "first_charttime": "2180-10-19T07:20:00",
           "last_charttime": "2180-10-19T07:40:00",
           "reference_low": 25,
@@ -1904,7 +1876,7 @@
         {
           "name": "platelet_count",
           "value": 267,
-          "unit": "K/uL",
+          "unit": "10^9/L",
           "first_charttime": "2180-10-19T07:20:00",
           "last_charttime": "2180-10-19T07:40:00",
           "reference_low": 150,
@@ -1914,7 +1886,7 @@
         {
           "name": "white_blood_cells",
           "value": 7.2,
-          "unit": "K/uL",
+          "unit": "10^9/L",
           "first_charttime": "2180-10-19T07:20:00",
           "last_charttime": "2180-10-19T07:40:00",
           "reference_low": 4,
@@ -1932,10 +1904,9 @@
           "reference_source": "Dữ liệu minh họa cho giao diện; không dùng làm ngưỡng lâm sàng"
         }
       ],
-      "notes": {
-        "discharge": "Synthetic visit 8: hypertension and type 2 diabetes follow-up. Atrial fibrillation documented. Neurological examination without focal deficit. Discharged in stable condition.",
-        "radiology": "Synthetic imaging note: no acute intracranial abnormality.",
-        "progress": "Synthetic progress note: blood pressure 132/78 mmHg; chronic risk factors reviewed."
+      "notes_vi": {
+        "discharge": "Lần khám giả lập 8: theo dõi tăng huyết áp và đái tháo đường típ 2. Ghi nhận rung nhĩ. Khám thần kinh chưa thấy dấu khu trú. Ra viện ổn định.",
+        "radiology": "Hình ảnh giả lập: chưa ghi nhận bất thường nội sọ cấp tính."
       },
       "note_meta": {
         "discharge": {
@@ -1943,13 +1914,10 @@
         },
         "radiology": {
           "last_available_time": "2180-10-19T09:00:00"
-        },
-        "progress": {
-          "last_available_time": "2180-10-19T10:00:00"
         }
       },
       "visit_context": {
-        "source": "synthetic_mimiciv_style_demo",
+        "source": "synthetic_internal_admission_demo",
         "encounter_type": "inpatient",
         "service": "internal_medicine"
       },

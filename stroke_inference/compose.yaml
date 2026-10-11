@@ -1,5 +1,6 @@
 x-stroke-env: &stroke-env
-  HACED_CHECKPOINT_PATH: /models/${HACED_CHECKPOINT_FILE:-carer_fold_1_best.pth}
+  HACED_CHECKPOINT_PATH: /models/${HACED_CHECKPOINT_FILE:-haced_fold_1_best.pth}
+  HACED_EXPERIMENT: scratch_phobert
   HACED_DEVICE: ${HACED_DEVICE:-cpu}
   HACED_THRESHOLD: ${HACED_THRESHOLD:-0.5}
   HACED_CORS_ORIGINS: ${HACED_CORS_ORIGINS:-}
@@ -32,7 +33,7 @@ services:
       - "8000"
     environment: *stroke-env
     volumes:
-      - ${HACED_MODEL_DIR:-../results/sequence_stroke_v2_1_haced_rank/exp21_haced_rank_no_historical/models}:/models:ro
+      - ${HACED_MODEL_DIR:-../results/haced/stroke_internal_admission_v3/HACED_Internal_Admission_PhoBERT_Scratch_5Fold/models}:/models:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -68,7 +69,7 @@ services:
     command: ["python", "-m", "stroke_inference.worker"]
     environment: *stroke-env
     volumes:
-      - ${HACED_MODEL_DIR:-../results/sequence_stroke_v2_1_haced_rank/exp21_haced_rank_no_historical/models}:/models:ro
+      - ${HACED_MODEL_DIR:-../results/haced/stroke_internal_admission_v3/HACED_Internal_Admission_PhoBERT_Scratch_5Fold/models}:/models:ro
     depends_on:
       postgres:
         condition: service_healthy

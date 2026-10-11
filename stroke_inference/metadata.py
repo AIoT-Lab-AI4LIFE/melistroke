@@ -21,6 +21,15 @@ LAB_LABELS_VI = {
     "c_reactive_protein": "Protein phản ứng C (CRP)",
 }
 
+LAB_CANONICAL_UNITS = {
+    "glucose": "mg/dL", "hba1c": "%", "creatinine": "mg/dL",
+    "blood_urea_nitrogen": "mg/dL", "total_cholesterol": "mg/dL",
+    "ldl_c": "mg/dL", "hdl_c": "mg/dL", "triglycerides": "mg/dL",
+    "pt": "sec", "inr": "ratio", "aptt": "sec", "hemoglobin": "g/dL",
+    "platelet_count": "10^9/L", "white_blood_cells": "10^9/L",
+    "c_reactive_protein": "mg/L",
+}
+
 
 FIELD_LABELS_VI = {
     "patient_id": "Mã người bệnh",
@@ -35,9 +44,9 @@ FIELD_LABELS_VI = {
     "race": "Nhóm chủng tộc",
     "diagnoses_icd": "Chẩn đoán ICD",
     "labs": "Xét nghiệm",
-    "notes": "Ghi chú lâm sàng",
-    "notes_discharge": "Ghi chú ra viện",
-    "notes_radiology": "Báo cáo chẩn đoán hình ảnh",
+    "notes_vi": "Ghi chú lâm sàng tiếng Việt gốc",
+    "notes_vi_discharge": "Ghi chú ra viện tiếng Việt gốc",
+    "notes_vi_radiology": "Báo cáo chẩn đoán hình ảnh tiếng Việt gốc",
     "probability": "Xác suất",
     "predicted": "Dự đoán theo ngưỡng",
     "end_time": "Kết thúc khoảng dự đoán",
@@ -83,9 +92,9 @@ CSV_XLSX_COLUMNS = (
     ("race", False),
     ("diagnoses_icd", False),
     ("labs", False),
-    ("notes_discharge", False),
-    ("notes_radiology", False),
-    ("notes", False),
+    ("notes_vi_discharge", False),
+    ("notes_vi_radiology", False),
+    ("notes_vi", False),
     ("note_meta", False),
     ("visit_context", False),
     ("medications", False),
@@ -104,10 +113,7 @@ FORM_FIELDS = [
     {"name": "sex", "scope": "visit.demographics", "type": "select", "required": True,
      "options": [{"value": "M", "label_vi": "Nam"}, {"value": "F", "label_vi": "Nữ"}, {"value": "UNKNOWN", "label_vi": "Chưa rõ"}]},
     {"name": "race", "scope": "visit.demographics", "type": "select", "required": False,
-     "options": [{"value": value, "label_vi": label} for value, label in (
-         ("OTHER", "Khác / không rõ"), ("WHITE", "Da trắng"), ("BLACK", "Da đen"),
-         ("ASIAN", "Châu Á"), ("HISPANIC", "Gốc Mỹ Latinh"),
-     )]},
+     "options": [{"value": "OTHER", "label_vi": "OTHER (mã hóa của cohort nội bộ)"}]},
     {"name": "diagnoses_icd", "scope": "visit", "type": "icd_list", "required": False},
     {"name": "labs", "scope": "visit", "type": "lab_list", "required": False},
     {"name": "name", "scope": "visit.labs[]", "type": "select", "required": True},
@@ -118,8 +124,8 @@ FORM_FIELDS = [
     {"name": "reference_low", "scope": "visit.labs[]", "type": "number", "required": False},
     {"name": "reference_high", "scope": "visit.labs[]", "type": "number", "required": False},
     {"name": "reference_source", "scope": "visit.labs[]", "type": "string", "required": False},
-    {"name": "notes_discharge", "scope": "visit", "type": "textarea", "required": False},
-    {"name": "notes_radiology", "scope": "visit", "type": "textarea", "required": False},
+    {"name": "notes_vi_discharge", "scope": "visit", "type": "textarea", "required": False},
+    {"name": "notes_vi_radiology", "scope": "visit", "type": "textarea", "required": False},
     {"name": "note_meta", "scope": "visit", "type": "json", "required": False},
     {"name": "visit_context", "scope": "visit", "type": "json", "required": False},
     {"name": "medications", "scope": "visit", "type": "json_array", "required": False},
@@ -143,7 +149,10 @@ FORM_FIELDS = [
 def schema_metadata(lab_names: list[str], horizon_keys: list[str], horizon_days: list[int]) -> dict:
     """Return metadata keyed by the same field names used in requests/results."""
     return {
-        "labs": [{"name": name, "label_vi": LAB_LABELS_VI.get(name, name)} for name in lab_names],
+        "labs": [
+            {"name": name, "label_vi": LAB_LABELS_VI.get(name, name), "unit": LAB_CANONICAL_UNITS.get(name)}
+            for name in lab_names
+        ],
         "horizons": [
             {
                 "label": key,

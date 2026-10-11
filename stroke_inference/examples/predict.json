@@ -6,15 +6,15 @@
       "visit_id": 12345,
       "admit_time": "2180-05-06T22:23:00",
       "discharge_time": "2180-05-07T17:15:00",
-      "demographics": {"age": 65, "sex": "M", "race": "WHITE"},
+      "demographics": {"age": 65, "sex": "M", "race": "OTHER"},
       "diagnoses_icd": [{"code": "10:I10"}, {"code": "10:E119"}],
       "labs": [
         {"name": "glucose", "value": 123, "unit": "mg/dL"},
         {"name": "creatinine", "value": 1.1, "unit": "mg/dL"}
       ],
-      "notes": {
-        "discharge": "Patient discharged after treatment for hypertension.",
-        "radiology": "No acute finding."
+      "notes_vi": {
+        "discharge": "Người bệnh điều trị tăng huyết áp, ra viện ổn định.",
+        "radiology": "Chưa ghi nhận tổn thương cấp tính."
       }
     }
   ]

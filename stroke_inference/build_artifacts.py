@@ -1,4 +1,4 @@
-"""Recreate the exact fold-1 lab normalisation artifact without training."""
+"""Reproduce the selected HACED fold's lab normalization from its train patients."""
 
 from __future__ import annotations
 
@@ -6,72 +6,74 @@ import argparse
 import json
 from pathlib import Path
 
-import numpy as np
 import yaml
 
-from src.haced.benchmark import _lab_numeric_value
+import numpy as np
+
+from run_haced import apply_cv_profile, deep_merge
+from src.haced.benchmark import load_haced_bundle, resolve_lab_stats, select_records_view
+from src.haced.cv import iter_grouped_cv_splits
 
 
-def build(config_path: Path, output_path: Path, root: Path) -> None:
-    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    data = config["data"]
-    names = list(data["lab_names"])
-    name_to_idx = {name: i for i, name in enumerate(names)}
-    split = json.loads((root / config["cv"]["split_path"]).read_text(encoding="utf-8"))
-    train_patients = set(map(int, split["patients"]["train"]))
-    sums = np.zeros(len(names), dtype=np.float64)
-    sq_sums = np.zeros(len(names), dtype=np.float64)
-    counts = np.zeros(len(names), dtype=np.int64)
-    rows = 0
-    with (root / data["patients_jsonl"]).open("rb") as handle:
-        for line in handle:
-            rec = json.loads(line)
-            if int(rec["patient_id"]) not in train_patients:
-                continue
-            if data.get("drop_all_zero_mask", True) and not any(
-                int(rec.get("label_masks", {}).get(key, 1)) for key in data["label_keys"]
-            ):
-                continue
-            visits = rec.get("input_visits", [])
-            if not visits:
-                continue
-            rows += 1
-            max_visits = int(data["max_visits"])
-            visits = visits[-max_visits:] if data["visit_truncation"] == "tail" else visits[:max_visits]
-            for visit in visits:
-                for lab in visit.get("labs", visit.get("lab_values", [])):
-                    idx = name_to_idx.get(str(lab.get("name", "")).strip())
-                    if idx is None:
-                        continue
-                    value = _lab_numeric_value(lab, "value")
-                    if value is None:
-                        continue
-                    sums[idx] += value
-                    sq_sums[idx] += value * value
-                    counts[idx] += 1
-    mean = np.zeros(len(names), dtype=np.float32)
-    std = np.ones(len(names), dtype=np.float32)
-    valid = counts > 0
-    mean[valid] = (sums[valid] / counts[valid]).astype(np.float32)
-    var = np.maximum((sq_sums[valid] / counts[valid]) - np.square(mean[valid].astype(np.float64)), 0.0)
-    std[valid] = np.sqrt(var).astype(np.float32)
-    std[std < 1e-6] = 1.0
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps({
-        "source": "MIMIC-IV stroke v2.1, fixed split fold 1 train only",
-        "train_samples": rows,
-        "lab_names": names,
-        "value_key": "value",
+def build(
+    config_path: Path,
+    output_path: Path,
+    root: Path,
+    *,
+    experiment: str = "scratch_phobert",
+    fold_id: int = 1,
+) -> dict:
+    base = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    if experiment not in base.get("experiments", {}):
+        raise ValueError(f"Unknown experiment: {experiment}")
+    config = deep_merge(base, base["experiments"][experiment])
+    apply_cv_profile(config, "five_fold")
+    if config["data"].get("lab_stats_json"):
+        raise ValueError("Expected train-fold lab statistics, not a configured source artifact")
+    bundle = load_haced_bundle(config)
+    if bundle.y_masks is None:
+        raise ValueError("Expected multi-horizon label masks")
+    folds = iter_grouped_cv_splits(
+        y=bundle.y_raw.astype(np.float32),
+        groups=bundle.groups,
+        n_folds=int(config["cv"]["n_folds"]),
+        val_ratio=float(config["cv"]["val_ratio"]),
+        random_state=int(config["cv"]["random_state"]),
+        strategy=str(config["cv"]["strategy"]),
+        split_path=config["cv"].get("split_path"),
+        masks=bundle.y_masks.astype(np.float32),
+    )
+    fold = next((item for item in folds if item.fold_id == fold_id), None)
+    if fold is None:
+        raise ValueError(f"Fold {fold_id} does not exist")
+    train_records = select_records_view(bundle.records, fold.train_idx)
+    mean, std, counts = resolve_lab_stats(
+        config, train_records, bundle.lab_names, value_key=bundle.lab_value_key,
+    )
+    payload = {
+        "source": "internal_stroke_admission_v3",
+        "experiment": experiment,
+        "cv_profile": "five_fold",
+        "fold_id": fold_id,
+        "train_samples": len(fold.train_idx),
+        "lab_names": bundle.lab_names,
+        "value_key": bundle.lab_value_key,
         "mean": mean.tolist(),
         "std": std.tolist(),
         "counts": counts.tolist(),
-    }, indent=2) + "\n", encoding="utf-8")
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return payload
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
-    parser.add_argument("--config", type=Path, default=Path("configs/haced_stroke.yaml"))
-    parser.add_argument("--output", type=Path, default=Path("stroke_inference/artifacts/lab_stats.json"))
+    parser.add_argument("--config", type=Path, default=Path("configs/haced_stroke_internal_admission.yaml"))
+    parser.add_argument("--output", type=Path, default=Path("stroke_inference/artifacts/lab_stats_phobert_fold_1.json"))
+    parser.add_argument("--experiment", default="scratch_phobert")
+    parser.add_argument("--fold", type=int, default=1)
     args = parser.parse_args()
-    build(args.root / args.config, args.root / args.output, args.root)
+    root = args.root.resolve()
+    build(root / args.config, root / args.output, root, experiment=args.experiment, fold_id=args.fold)

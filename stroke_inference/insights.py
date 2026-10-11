@@ -173,7 +173,7 @@ def data_summary(request: PredictionRequest, visits_used: int) -> dict[str, Any]
         "latest_visit_time": latest.discharge_time.isoformat(),
         "days_since_latest_visit": round(gap_days, 2),
         "lab_observations": sum(len(visit.labs) for visit in visits),
-        "visits_with_notes": sum(bool(visit.notes.get("discharge") or visit.notes.get("radiology")) for visit in visits),
+        "visits_with_notes": sum(bool(visit.notes_vi.get("discharge") or visit.notes_vi.get("radiology")) for visit in visits),
         "warnings": warnings,
         "time_note": "Checkpoint mã hóa khoảng cách giữa các visit, không mã hóa trực tiếp khoảng cách đến index_time.",
     }

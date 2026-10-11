@@ -42,13 +42,15 @@ def _from_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         index_time = str(row["index_time"])
         key = patient_id, index_time
         group = grouped.setdefault(key, {"patient_id": patient_id, "index_time": index_time, "input_visits": []})
-        notes = _json_cell(row.get("notes"), "notes", number)
+        if any(row.get(key) not in (None, "") for key in ("notes", "notes_discharge", "notes_radiology")):
+            raise FileFormatError(f"Hàng {number}: dùng notes_vi/notes_vi_discharge/notes_vi_radiology tiếng Việt gốc")
+        notes = _json_cell(row.get("notes_vi"), "notes_vi", number)
         if not isinstance(notes, dict):
-            raise FileFormatError(f"Hàng {number}: cột notes phải là JSON object")
-        if row.get("notes_discharge") not in (None, ""):
-            notes["discharge"] = str(row["notes_discharge"])
-        if row.get("notes_radiology") not in (None, ""):
-            notes["radiology"] = str(row["notes_radiology"])
+            raise FileFormatError(f"Hàng {number}: cột notes_vi phải là JSON object")
+        if row.get("notes_vi_discharge") not in (None, ""):
+            notes["discharge"] = str(row["notes_vi_discharge"])
+        if row.get("notes_vi_radiology") not in (None, ""):
+            notes["radiology"] = str(row["notes_vi_radiology"])
         visit = {
             "visit_id": row.get("visit_id"),
             "admit_time": str(row["admit_time"]),
@@ -56,7 +58,7 @@ def _from_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "demographics": {"age": row["age"], "sex": row["sex"], "race": row.get("race") or "OTHER"},
             "diagnoses_icd": _json_cell(row.get("diagnoses_icd"), "diagnoses_icd", number),
             "labs": _json_cell(row.get("labs"), "labs", number),
-            "notes": notes,
+            "notes_vi": notes,
             "visit_context": _json_cell(row.get("visit_context"), "visit_context", number),
             "medications": _json_cell(row.get("medications"), "medications", number),
             "omr": _json_cell(row.get("omr"), "omr", number),

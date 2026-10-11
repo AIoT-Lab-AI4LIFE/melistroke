@@ -45,7 +45,7 @@ def create_app(
     application = FastAPI(
         title="MELI Stroke Assessment API",
         version="2.0.0",
-        description="HACED stroke horizons, clinical comparators, lab trends and persistent assessments.",
+        description="HACED–PhoBERT internal admission-indexed stroke trial; uncalibrated scores and persistent assessments.",
         lifespan=lifespan,
     )
     if settings.cors_origins:
@@ -64,7 +64,7 @@ def create_app(
     def ready():
         if not application.state.storage.healthy():
             raise HTTPException(status_code=503, detail="PostgreSQL không sẵn sàng")
-        return {"status": "ready", "model": "haced_stroke", "checkpoint": settings.checkpoint_path.name}
+        return {"status": "ready", "model": "haced_internal_admission_phobert", "checkpoint": settings.checkpoint_path.name}
 
     @application.get("/v1/schema", response_model=SchemaResponse, tags=["Metadata"])
     def schema():
@@ -77,7 +77,7 @@ def create_app(
             "threshold": settings.threshold,
             "csv_xlsx_columns": [name for name, _ in CSV_XLSX_COLUMNS],
             "file_formats": ["json", "jsonl", "csv", "xlsx"],
-            "notes": "Một hàng CSV/XLSX là một visit; diagnoses_icd, labs và clinical_context là JSON trong ô.",
+            "notes": "Một hàng CSV/XLSX là một visit; notes_vi là tiếng Việt gốc. Lab phải dùng đơn vị chuẩn của model. Điểm đầu ra chưa hiệu chuẩn xác suất.",
             "lab_reference_ranges": application.state.storage.list_reference_ranges(),
             **schema_metadata(engine.lab_names, engine.horizon_keys, engine.horizons_days),
         }

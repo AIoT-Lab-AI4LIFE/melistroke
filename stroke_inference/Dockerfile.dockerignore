@@ -4,10 +4,10 @@
 !stroke_inference/
 !stroke_inference/**
 !configs/
-!configs/haced_stroke.yaml
+!configs/haced_stroke_internal_admission.yaml
 !data/
-!data/stroke_prediction_standard_v2_1/
-!data/stroke_prediction_standard_v2_1/icd_vocab.json
+!data/internal_stroke_admission_v3/
+!data/internal_stroke_admission_v3/icd_vocab_hybrid.json
 **/__pycache__/
 **/*.pyc
 stroke_inference/ui/

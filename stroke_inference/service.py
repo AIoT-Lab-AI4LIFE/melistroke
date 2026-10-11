@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from hashlib import sha256
 from dataclasses import dataclass
 from datetime import timedelta
@@ -19,7 +20,9 @@ from src.haced.data import CANONICAL_RACE_CATEGORIES
 from src.haced.data_builder import classify_stroke_code
 from src.haced.multihorizon import resolve_horizon_keys, resolve_horizon_values
 
-from .explain_utils import top_note_words
+from .explain_utils import top_note_chunks, top_note_words
+from .internal_features import target_like_features
+from .metadata import LAB_CANONICAL_UNITS
 from .schemas import HorizonPrediction, PredictionRequest, PredictionResponse
 
 
@@ -34,6 +37,7 @@ def _configured_path(name: str, default: str) -> Path:
 @dataclass(frozen=True)
 class Settings:
     config_path: Path
+    experiment: str
     checkpoint_path: Path
     vocab_path: Path
     lab_stats_path: Path
@@ -46,13 +50,14 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         return cls(
-            config_path=_configured_path("HACED_CONFIG_PATH", "configs/haced_stroke.yaml"),
+            config_path=_configured_path("HACED_CONFIG_PATH", "configs/haced_stroke_internal_admission.yaml"),
+            experiment=os.environ.get("HACED_EXPERIMENT", "scratch_phobert"),
             checkpoint_path=_configured_path(
                 "HACED_CHECKPOINT_PATH",
-                "results/sequence_stroke_v2_1_haced_rank/exp21_haced_rank_no_historical/models/carer_fold_1_best.pth",
+                "results/haced/stroke_internal_admission_v3/HACED_Internal_Admission_PhoBERT_Scratch_5Fold/models/haced_fold_1_best.pth",
             ),
-            vocab_path=_configured_path("HACED_VOCAB_PATH", "data/stroke_prediction_standard_v2_1/icd_vocab.json"),
-            lab_stats_path=_configured_path("HACED_LAB_STATS_PATH", "stroke_inference/artifacts/lab_stats.json"),
+            vocab_path=_configured_path("HACED_VOCAB_PATH", "data/internal_stroke_admission_v3/icd_vocab_hybrid.json"),
+            lab_stats_path=_configured_path("HACED_LAB_STATS_PATH", "stroke_inference/artifacts/lab_stats_phobert_fold_1.json"),
             device=os.environ.get("HACED_DEVICE", "cpu"),
             threshold=float(os.environ.get("HACED_THRESHOLD", "0.5")),
             max_upload_bytes=int(os.environ.get("HACED_MAX_UPLOAD_BYTES", str(10 * 1024 * 1024))),
@@ -69,46 +74,75 @@ class Predictor:
         if settings.device.startswith("cuda") and not torch.cuda.is_available():
             raise RuntimeError("HACED_DEVICE yêu cầu CUDA nhưng CUDA không khả dụng")
         self.device = torch.device(settings.device)
-        self.config = yaml.safe_load(settings.config_path.read_text(encoding="utf-8"))
+        base_config = yaml.safe_load(settings.config_path.read_text(encoding="utf-8"))
+        variant = (base_config.get("experiments") or {}).get(settings.experiment)
+        if variant is None:
+            raise ValueError(f"HACED_EXPERIMENT không tồn tại trong config: {settings.experiment}")
+        self.config = self._merge_config(base_config, variant)
+        if self.config["data"].get("note_text_key") != "notes_vi" or self.config["data"].get("notes_language") != "vi_original":
+            raise ValueError("Inference PhoBERT yêu cầu notes_vi tiếng Việt gốc; không dùng notes tiếng Anh")
+        if not self.config["model"].get("note_encoder_name"):
+            raise ValueError("Inference PhoBERT thiếu model.note_encoder_name")
+        expected_vocab = Path(self.config["data"]["icd_vocab_json"])
+        if not expected_vocab.is_absolute():
+            expected_vocab = ROOT / expected_vocab
+        if settings.vocab_path.resolve() != expected_vocab.resolve():
+            raise ValueError("HACED_VOCAB_PATH phải khớp data.icd_vocab_json của experiment đã train")
         self.lab_names = list(self.config["data"]["lab_names"])
-        self.horizons_days = resolve_horizon_values(self.config)
-        self.horizon_keys = resolve_horizon_keys(self.config)
+        model_horizons = resolve_horizon_values(self.config)
+        self.model_horizon_keys = resolve_horizon_keys(self.config)
+        primary = list(self.config["task"]["primary_horizons_days"])
+        self.horizon_indices = [model_horizons.index(day) for day in primary]
+        self.horizons_days = primary
+        self.horizon_keys = [self.model_horizon_keys[index] for index in self.horizon_indices]
         self.max_visits = int(self.config["data"]["max_visits"])
         self._lock = Lock()
 
         vocab = json.loads(settings.vocab_path.read_text(encoding="utf-8"))
         ranked = [code for code, _ in sorted(vocab.items(), key=lambda item: int(item[1]))]
-        max_codes = int(self.config["data"].get("max_icd_codes", 256))
-        self.icd_codes = ranked[:max_codes]
+        max_codes = self.config["data"].get("max_icd_codes", 256)
+        self.icd_codes = ranked if max_codes in (None, 0) else ranked[:int(max_codes)]
         self.other_bucket = bool(self.config["data"].get("include_icd_other_bucket", True))
 
         stats = json.loads(settings.lab_stats_path.read_text(encoding="utf-8"))
         if stats.get("lab_names") != self.lab_names or stats.get("value_key") != "value":
             raise ValueError("Lab stats không khớp config; cần tạo lại artifact cho checkpoint này")
+        checkpoint_fold = re.fullmatch(r"haced_fold_(\d+)_best\.pth", settings.checkpoint_path.name)
+        if checkpoint_fold is None or stats.get("experiment") != settings.experiment or stats.get("fold_id") != int(checkpoint_fold.group(1)) or stats.get("cv_profile") != "five_fold":
+            raise ValueError("Checkpoint và lab stats phải cùng experiment/fold 5-fold")
         self.lab_mean = np.asarray(stats["mean"], dtype=np.float32)
         self.lab_std = np.asarray(stats["std"], dtype=np.float32)
         if self.lab_mean.shape != (len(self.lab_names),) or self.lab_std.shape != self.lab_mean.shape or np.any(self.lab_std <= 0):
             raise ValueError("Lab stats không hợp lệ")
 
-        self.tokenizer = AutoTokenizer.from_pretrained(self.config["model"]["clinical_longformer"])
+        self.tokenizer = AutoTokenizer.from_pretrained(self.config["model"]["note_encoder_name"])
         self.collate = make_collate(
             self.tokenizer,
             max_reason_len=int(self.config["training"].get("max_reason_tokens", 8)),
             use_notes=bool(self.config["model"].get("use_notes", False)),
             max_note_len=int(self.config["training"].get("max_note_tokens", 384)),
             note_mode=str(self.config["model"].get("note_mode", "patient")),
+            max_note_chunks=int(self.config["training"].get("max_note_chunks", 1)),
+            note_word_segmenter=str(self.config["model"].get("note_word_segmenter", "none")),
         )
         self.model = build_haced_model(
             self.config,
             num_icd_codes=len(self.icd_codes) + int(self.other_bucket),
             num_lab_items=len(self.lab_names),
             demo_input_dim=1 + 2 + len(CANONICAL_RACE_CATEGORIES),
-            output_dim=len(self.horizons_days),
+            output_dim=len(model_horizons),
         )
         checkpoint = torch.load(settings.checkpoint_path, map_location="cpu", weights_only=True)
         self.checkpoint_compatibility = load_haced_checkpoint(self.model, checkpoint, strict=True)
         self.model.to(self.device).eval()
         del checkpoint
+
+    @staticmethod
+    def _merge_config(base: dict, override: dict) -> dict:
+        merged = dict(base)
+        for key, value in override.items():
+            merged[key] = Predictor._merge_config(merged[key], value) if isinstance(value, dict) and isinstance(merged.get(key), dict) else value
+        return merged
 
     def manifest(self) -> dict:
         def digest(path: Path) -> str:
@@ -125,6 +159,9 @@ class Predictor:
             "vocab_sha256": digest(self.settings.vocab_path),
             "lab_stats_sha256": digest(self.settings.lab_stats_path),
             "metadata": {
+                "experiment": self.settings.experiment,
+                "encoder": self.config["model"]["note_encoder_name"],
+                "note_text_key": self.config["data"]["note_text_key"],
                 "horizon_keys": self.horizon_keys,
                 "horizons_days": self.horizons_days,
                 "lab_names": self.lab_names,
@@ -142,6 +179,8 @@ class Predictor:
                 flags = classify_stroke_code(code, int(version))
                 diagnoses.append({"code": diagnosis.code, "raw_code": code, "icd_version": int(version), **flags})
             value["diagnoses_icd"] = diagnoses
+            value["notes_vi"] = visit.notes_vi
+            value["target_like_features"] = target_like_features(value)
             visits.append(value)
         if self.config["data"].get("visit_truncation", "head") == "tail":
             visits = visits[-self.max_visits:]
@@ -150,7 +189,7 @@ class Predictor:
         rec = {"patient_id": str(request.patient_id), "input_visits": visits}
         ds = HACEDDataset(
             records=[rec],
-            labels=np.zeros((1, len(self.horizon_keys)), dtype=np.float32),
+            labels=np.zeros((1, len(self.model_horizon_keys)), dtype=np.float32),
             meta_idx=np.array([0]),
             icd_codes=self.icd_codes,
             include_icd_other_bucket=self.other_bucket,
@@ -165,19 +204,29 @@ class Predictor:
             use_notes=bool(self.config["model"].get("use_notes", False)),
             note_sources=self.config["data"].get("note_sources", ["discharge", "radiology"]),
             note_char_per_visit=self.config["data"].get("note_char_per_visit", 2000),
+            note_text_key=self.config["data"]["note_text_key"],
             note_mode=self.config["model"].get("note_mode", "patient"),
-            horizon_days=self.horizons_days,
+            horizon_days=resolve_horizon_values(self.config),
             time_unit=self.config["data"].get("time_unit", "days"),
             visit_time_key=self.config["data"].get("visit_time_key", "admit_time"),
+            icd_source_prefix_size=self.config["data"].get("icd_source_prefix_size"),
+            activate_other_for_residual_icd=bool(self.config["data"].get("activate_other_for_residual_icd", False)),
         )
         return ds[0]
 
     def predict(self, request: PredictionRequest) -> PredictionResponse:
+        if any(visit.demographics.race != "OTHER" for visit in request.input_visits):
+            raise ValueError("Cohort huấn luyện PhoBERT chỉ mã hóa race=OTHER; không nhập nhóm race khác")
         unknown_labs = sorted({lab.name for visit in request.input_visits for lab in visit.labs} - set(self.lab_names))
         if unknown_labs:
             raise ValueError(f"Lab name không có trong model: {', '.join(unknown_labs)}")
+        for visit in request.input_visits:
+            for lab in visit.labs:
+                expected_unit = LAB_CANONICAL_UNITS[lab.name]
+                if lab.unit != expected_unit:
+                    raise ValueError(f"Lab {lab.name} cần đơn vị chuẩn {expected_unit}; nhận {lab.unit!r}")
         sample = self._sample(request)
-        # Serialise calls to bound Clinical-Longformer memory use per worker.
+        # Serialize calls to bound PhoBERT chunk-encoder memory per worker.
         with self._lock, torch.inference_mode():
             batch = {key: value.to(self.device) if torch.is_tensor(value) else value for key, value in self.collate([sample]).items()}
             probabilities = self.model(batch)["probabilities"][0].detach().cpu().tolist()
@@ -186,10 +235,10 @@ class Predictor:
                 label=label,
                 horizon_days=days,
                 end_time=request.index_time + timedelta(days=days),
-                probability=float(probability),
-                predicted=probability >= self.settings.threshold,
+                probability=float(probabilities[index]),
+                predicted=probabilities[index] >= self.settings.threshold,
             )
-            for label, days, probability in zip(self.horizon_keys, self.horizons_days, probabilities, strict=True)
+            for label, days, index in zip(self.horizon_keys, self.horizons_days, self.horizon_indices, strict=True)
         ]
         return PredictionResponse(
             patient_id=str(request.patient_id),
@@ -239,7 +288,7 @@ class Predictor:
                 model_visits = model_visits[-self.max_visits:]
             else:
                 model_visits = model_visits[:self.max_visits]
-            mean_attention = attention[:, :visit_count].mean(dim=0)
+            mean_attention = attention[self.horizon_indices, :visit_count].mean(dim=0)
             top_indices = torch.topk(mean_attention, k=min(3, visit_count)).indices.tolist()
             selected = sorted(set(top_indices + [visit_count - 1]))
             visit_effects = []
@@ -254,11 +303,12 @@ class Predictor:
                     "visit_id": str(model_visits[index].visit_id) if model_visits[index].visit_id is not None else f"visit-{index + 1}",
                     "visit_index": index + 1,
                     "discharge_time": model_visits[index].discharge_time.isoformat(),
-                    "attention": [round(float(attention[h, index]), 6) for h in range(len(self.horizon_keys))],
+                    "attention": [round(float(attention[h, index]), 6) for h in self.horizon_indices],
                     "delta_probability": [round(a - b, 6) for a, b in zip(baseline, without, strict=True)],
                 })
 
             note_tokens = []
+            note_chunks = []
             note_attention = full.get("note_attention")
             if note_attention is not None and "note_ids" in batch and batch["note_ids"].dim() == 3:
                 note_tokens = top_note_words(
@@ -268,15 +318,30 @@ class Predictor:
                     note_attention[0, :visit_count].detach().cpu().tolist(),
                     mean_attention[:visit_count].tolist(),
                 )
+            elif note_attention is not None and "note_ids" in batch and batch["note_ids"].dim() == 4:
+                note_chunks = top_note_chunks(
+                    batch["note_mask"][0, :visit_count].detach().cpu(),
+                    note_attention[0, :visit_count].detach().cpu(),
+                    mean_attention[:visit_count],
+                )
+
+        def select_horizons(values):
+            return [round(float(values[index]), 6) for index in self.horizon_indices]
+
+        for item in effects:
+            item["delta_probability"] = select_horizons(item["delta_probability"])
+        for item in visit_effects:
+            item["delta_probability"] = select_horizons(item["delta_probability"])
 
         return {
             "status": "completed",
             "method": "input_ablation",
             "horizon_labels": self.horizon_keys,
-            "baseline_probabilities": [round(value, 6) for value in baseline],
+            "baseline_probabilities": select_horizons(baseline),
             "group_effects": effects,
             "selected_visit_effects": visit_effects,
             "note_attention_tokens": note_tokens,
+            "note_attention_chunks": note_chunks,
             "interpretation_vi": "Delta là xác suất gốc trừ xác suất khi bỏ nhóm dữ liệu; không phải tác động nhân quả và không cộng thành 100%.",
-            "token_note_vi": "Token ghi chú chỉ phản ánh attention, không phải mức đóng góp được kiểm định.",
+            "token_note_vi": "Độ chú ý trên các đoạn note chỉ phản ánh attention, không phải mức đóng góp nhân quả; điểm dự báo chưa hiệu chuẩn xác suất.",
         }

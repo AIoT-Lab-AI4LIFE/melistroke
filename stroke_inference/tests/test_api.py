@@ -117,7 +117,7 @@ def test_json_and_upload_endpoints():
         assert [h["label"] for h in direct.json()["horizons"]] == LABELS
         schema = client.get("/v1/schema").json()
         assert schema["lab_names"] == ["glucose", "creatinine"]
-        assert schema["labs"][0] == {"name": "glucose", "label_vi": "Đường huyết (glucose)"}
+        assert schema["labs"][0] == {"name": "glucose", "label_vi": "Đường huyết (glucose)", "unit": "mg/dL"}
         assert schema["horizons"][0] == {
             "label": "stroke_7d", "horizon_days": 7, "label_vi": "Nguy cơ đột quỵ trong 7 ngày"
         }
@@ -159,5 +159,5 @@ def test_upload_new_api_returns_durable_job_id():
 
 
 def test_all_checkpoint_labs_have_vietnamese_labels():
-    stats = json.loads((EXAMPLES.parent / "artifacts" / "lab_stats.json").read_text())
+    stats = json.loads((EXAMPLES.parent / "artifacts" / "lab_stats_phobert_fold_1.json").read_text())
     assert set(stats["lab_names"]) == set(LAB_LABELS_VI)

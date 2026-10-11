@@ -39,10 +39,7 @@
       ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
   }
   function fmt(value, digits) { return Number(value).toLocaleString('vi-VN', { maximumFractionDigits: digits == null ? 1 : digits }); }
-  function probabilityText(value) {
-    const percent = Number(value) * 100;
-    return fmt(percent, percent < 1 ? 2 : 1) + '%';
-  }
+  function scoreText(value) { return Number(value).toFixed(4).replace('.', ','); }
   function dateText(value) { return value ? String(value).slice(0, 16).replace('T', ' ') : '—'; }
   function field(label, cls, type, placeholder) {
     return '<label class="si-field"><span>' + esc(label) + '</span><input class="' + cls + '" type="' + (type || 'text') + '"' +
@@ -86,12 +83,13 @@
     row.className = 'si-lab-row';
     row.innerHTML = '<label class="si-field"><span>Xét nghiệm</span><select class="si-lab-name">' + labOptions() + '</select></label>' +
       field('Giá trị', 'si-lab-value', 'number', '0') +
-      field('Đơn vị', 'si-lab-unit', 'text', 'mg/dL') +
+      field('Đơn vị chuẩn của model', 'si-lab-unit', 'text', 'Chọn xét nghiệm') +
       field('Cận dưới', 'si-lab-low', 'number', 'Tùy chọn') +
       field('Cận trên', 'si-lab-high', 'number', 'Tùy chọn') +
       field('Nguồn ngưỡng', 'si-lab-source', 'text', 'Phiếu xét nghiệm') +
       '<button class="si-icon-button si-remove-lab" type="button" aria-label="Xóa xét nghiệm">×</button>';
     visitNode.querySelector('.si-labs').appendChild(row);
+    row.querySelector('.si-lab-unit').readOnly = true;
     if (data) {
       row.querySelector('.si-lab-name').value = data.name || '';
       row.querySelector('.si-lab-value').value = data.value == null ? '' : data.value;
@@ -114,15 +112,15 @@
       field('Tuổi *', 'si-age', 'number') + '</div>' +
       '<div class="si-form-grid two">' +
       optionSelect('Giới tính *', 'si-sex', [['', 'Chọn giới tính'], ['M', 'Nam'], ['F', 'Nữ'], ['UNKNOWN', 'Chưa rõ']]) +
-      optionSelect('Nhóm chủng tộc theo dữ liệu gốc', 'si-race', [['OTHER', 'Khác / không rõ'], ['WHITE', 'Da trắng'], ['BLACK', 'Da đen'], ['ASIAN', 'Châu Á'], ['HISPANIC', 'Gốc Mỹ Latinh']]) + '</div>' +
+      optionSelect('Race mã hóa theo cohort nội bộ', 'si-race', [['OTHER', 'OTHER (định dạng model)']]) + '</div>' +
       '<details open><summary>Chẩn đoán ICD và xét nghiệm</summary><div>' +
       '<label class="si-field"><span>Mã ICD (cách nhau bởi dấu phẩy hoặc xuống dòng)</span><textarea class="si-icd" placeholder="10:I10, 10:E119"></textarea></label>' +
-      '<p class="si-help">ICD cần tiền tố 9: hoặc 10:. Mỗi xét nghiệm nên đúng đơn vị của dữ liệu MIMIC-IV; ngưỡng tham chiếu là thông tin hiển thị, model không dùng ngưỡng này.</p>' +
+      '<p class="si-help">ICD cần tiền tố 9: hoặc 10:. Giá trị xét nghiệm phải được đổi về đơn vị chuẩn hiển thị của model trước khi nhập; không nhập trị số theo đơn vị khác. Ngưỡng tham chiếu chỉ dùng để hiển thị.</p>' +
       '<div class="si-inline-head"><h3>Xét nghiệm</h3><button class="si-btn si-btn-light si-add-lab" type="button">+ Thêm xét nghiệm</button></div>' +
       '<div class="si-labs"></div></div></details>' +
-      '<details><summary>Ghi chú lâm sàng (tùy chọn)</summary><div class="si-form-grid two">' +
-      '<label class="si-field"><span>Ghi chú ra viện</span><textarea class="si-note-discharge"></textarea></label>' +
-      '<label class="si-field"><span>Báo cáo chẩn đoán hình ảnh</span><textarea class="si-note-radiology"></textarea></label></div></details>' +
+      '<details><summary>Ghi chú lâm sàng tiếng Việt gốc (tùy chọn)</summary><div class="si-form-grid two">' +
+      '<label class="si-field"><span>Ghi chú ra viện tiếng Việt</span><textarea class="si-note-discharge"></textarea></label>' +
+      '<label class="si-field"><span>Báo cáo chẩn đoán hình ảnh tiếng Việt</span><textarea class="si-note-radiology"></textarea></label></div></details>' +
       '<details><summary>Thông tin bổ sung cho ba thang điểm đối chiếu (tùy chọn)</summary><div>' +
       '<p class="si-help">Các trường này giúp tính thang điểm; checkpoint HACED hiện tại không dùng trực tiếp. Để trống khi chưa rõ, không suy đoán thành “Không”.</p>' +
       '<div class="si-form-grid">' + field('Huyết áp tâm thu (mmHg)', 'si-sbp', 'number') +
@@ -141,8 +139,8 @@
       set('.si-sex', data.demographics && data.demographics.sex || '');
       set('.si-race', data.demographics && data.demographics.race || 'OTHER');
       set('.si-icd', (data.diagnoses_icd || []).map((dx) => typeof dx === 'string' ? dx : dx.code).join(', '));
-      set('.si-note-discharge', data.notes && data.notes.discharge);
-      set('.si-note-radiology', data.notes && data.notes.radiology);
+      set('.si-note-discharge', data.notes_vi && data.notes_vi.discharge);
+      set('.si-note-radiology', data.notes_vi && data.notes_vi.radiology);
       const context = data.clinical_context || {};
       set('.si-sbp', context.systolic_bp); set('.si-dbp', context.diastolic_bp);
       set('.si-bmi', context.bmi); set('.si-smoking', context.smoking_status);
@@ -170,7 +168,8 @@
       seen.add(name);
       const lab = { name: name, value: Number(valueText) };
       const unit = row.querySelector('.si-lab-unit').value.trim();
-      if (unit) lab.unit = unit;
+      if (!unit) throw new Error('Visit ' + index + ': chọn xét nghiệm để lấy đơn vị chuẩn của model.');
+      lab.unit = unit;
       const low = optionalNumber(row, '.si-lab-low'), high = optionalNumber(row, '.si-lab-high');
       if (low != null) lab.reference_low = low;
       if (high != null) lab.reference_high = high;
@@ -193,7 +192,7 @@
       visit_id: get('.si-visit-id') || 'visit-' + index,
       admit_time: admit, discharge_time: discharge,
       demographics: { age: Number(age), sex: get('.si-sex'), race: get('.si-race') || 'OTHER' },
-      diagnoses_icd: diagnoses, labs: labs, notes: notes,
+      diagnoses_icd: diagnoses, labs: labs, notes_vi: notes,
       clinical_context: Object.keys(context).length ? context : null
     };
   }
@@ -206,6 +205,8 @@
   }
   function resultSummary(data) {
     const s = data.data_summary;
+    const checkpoint = data.model && data.model.checkpoint_name || 'không rõ';
+    const legacy = checkpoint !== 'haced_fold_1_best.pth';
     const cards = [
       [String(s.visits_used_by_model) + '/' + String(s.visits_received), 'Visit model dùng / đã nhập'],
       [String(s.lab_observations), 'Kết quả lab'],
@@ -218,16 +219,17 @@
       ['Thời điểm dự đoán', dateText(data.index_time)], ['Nguồn dữ liệu', data.source === 'upload' ? 'File ' + (data.source_filename || '') : 'Nhập trực tiếp']
     ].map((item) => '<div class="si-data-item"><span>' + esc(item[0]) + '</span><strong>' + esc(item[1]) + '</strong></div>').join('') +
       '<div class="si-data-note">' + esc(s.time_note) + '</div>' +
-      (s.warnings || []).map((warning) => '<div class="si-data-note">' + esc(warning) + '</div>').join('');
+      (s.warnings || []).map((warning) => '<div class="si-data-note">' + esc(warning) + '</div>').join('') +
+      (legacy ? '<div class="si-data-note">Assessment này dùng checkpoint khác bản PhoBERT fold 1 hiện tại; không diễn giải theo mô tả của bản mới.</div>' : '');
   }
   function renderHorizons() {
     const prediction = state.assessment.prediction;
     $('siHorizons').innerHTML = prediction.horizons.map((h, index) =>
       '<button class="si-horizon' + (index === state.horizon ? ' active' : '') + '" type="button" data-horizon="' + index + '">' +
-      '<span>Trong ' + h.horizon_days + ' ngày</span><strong>' + probabilityText(h.probability) + '</strong>' +
+      '<span>Trong ' + h.horizon_days + ' ngày</span><strong>' + scoreText(h.probability) + '</strong>' +
       '<small>Đến ' + esc(dateText(h.end_time)) + '</small></button>').join('');
-    $('siPredictionFoot').textContent = 'Xác suất từ checkpoint HACED. Ngưỡng kỹ thuật hiện tại: ' +
-      fmt(prediction.threshold * 100, 0) + '%. Không dùng ngưỡng này để tự kết luận mức độ lâm sàng.';
+    $('siPredictionFoot').textContent = 'Điểm thô từ checkpoint HACED–PhoBERT fold 1; chưa hiệu chuẩn xác suất. Ngưỡng mặc định kỹ thuật: ' +
+      scoreText(prediction.threshold) + '. Không dùng điểm hoặc ngưỡng này để kết luận lâm sàng.';
     renderExplanation();
   }
   function renderComparators() {
@@ -331,8 +333,10 @@
       }).join('') + '</div>';
     }
     const tokens = (data.note_attention_tokens || []).map((item) => '<span>' + esc(item.token) + '</span>').join('');
+    const chunks = (data.note_attention_chunks || []).map((item) => '<span>Visit ' + esc(item.visit_index) + ', đoạn ' + esc(item.chunk_index) + '</span>').join('');
     $('siExplanation').innerHTML = '<div class="si-explain-grid">' + rows(groups, 'Nhóm dữ liệu') + rows(visits, 'Visit được chọn để thử bỏ') + '</div>' +
       (tokens ? '<h3 style="margin-top:14px">Token ghi chú được chú ý</h3><div class="si-token-list">' + tokens + '</div>' : '') +
+      (chunks ? '<h3 style="margin-top:14px">Đoạn ghi chú được chú ý</h3><div class="si-token-list">' + chunks + '</div>' : '') +
       '<p class="si-explanation-note">' + esc(data.interpretation_vi || '') + ' ' + esc(data.token_note_vi || '') + '</p>';
     status('siExplainStatus', 'Đang xem giải thích cho horizon ' + state.assessment.prediction.horizons[i].horizon_days + ' ngày.', false);
   }
@@ -340,7 +344,8 @@
     state.assessment = data; state.horizon = 0; state.trend = 0;
     $('siResults').classList.add('show');
     $('siResultTitle').textContent = 'Bệnh nhân ' + data.patient_id;
-    $('siResultMeta').textContent = 'Dự đoán tại ' + dateText(data.index_time) + ' · Mã đánh giá ' + data.assessment_id;
+    $('siResultMeta').textContent = 'Dự đoán tại ' + dateText(data.index_time) + ' · Checkpoint ' +
+      (data.model && data.model.checkpoint_name || 'không rõ') + ' · Mã đánh giá ' + data.assessment_id;
     resultSummary(data); renderHorizons(); renderComparators(); renderTrend();
     $('siExplanation').innerHTML = '';
     status('siExplainStatus', data.explanation.status === 'completed' ? 'Đã có giải thích.' : 'Chọn “Tính giải thích” để phân tích sâu.', false);
@@ -415,6 +420,11 @@
       if (target.classList.contains('si-add-lab')) addLab(target.closest('.si-visit'));
       if (target.classList.contains('si-remove-lab')) target.closest('.si-lab-row').remove();
       if (target.classList.contains('si-remove-visit')) target.closest('.si-visit').remove();
+    });
+    $('siVisits').addEventListener('change', (event) => {
+      if (!event.target.classList.contains('si-lab-name')) return;
+      const lab = (state.schema && state.schema.labs || []).find((item) => item.name === event.target.value);
+      event.target.closest('.si-lab-row').querySelector('.si-lab-unit').value = lab ? lab.unit : '';
     });
     $('siAnalyze').addEventListener('click', analyze);
     $('siFile').addEventListener('change', () => {

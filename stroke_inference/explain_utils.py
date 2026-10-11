@@ -54,3 +54,21 @@ def top_note_words(
         finish()
     entries.sort(key=lambda item: item["attention_weight"], reverse=True)
     return entries[:top_k]
+
+
+def top_note_chunks(note_mask: Any, chunk_attention: Any, visit_attention: Any, top_k: int = 12) -> list[dict]:
+    """Report chunk-level attention; PhoBERT's chunk pooling has no token weights."""
+    entries = []
+    for visit_idx in range(note_mask.shape[0]):
+        for chunk_idx in range(note_mask.shape[1]):
+            if not bool(note_mask[visit_idx, chunk_idx].any()):
+                continue
+            entries.append({
+                "visit_index": visit_idx + 1,
+                "chunk_index": chunk_idx + 1,
+                "attention_weight": round(
+                    float(chunk_attention[visit_idx, chunk_idx]) * float(visit_attention[visit_idx]), 6,
+                ),
+            })
+    entries.sort(key=lambda item: item["attention_weight"], reverse=True)
+    return entries[:top_k]

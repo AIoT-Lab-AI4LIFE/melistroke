@@ -34,12 +34,12 @@ LABS = {
     "ldl_c": ("mg/dL", 0, 129, [137, 133, 128, 123, 117, 112, 107, 102]),
     "hdl_c": ("mg/dL", 40, 100, [43, 43, 44, 45, 46, 47, 48, 49]),
     "triglycerides": ("mg/dL", 0, 149, [178, 174, 170, 166, 160, 154, 149, 145]),
-    "pt": ("s", 9.4, 12.5, [11.2, 11.4, 11.5, 11.6, 11.8, 11.9, 12.0, 12.1]),
+    "pt": ("sec", 9.4, 12.5, [11.2, 11.4, 11.5, 11.6, 11.8, 11.9, 12.0, 12.1]),
     "inr": ("ratio", 0.9, 1.1, [1.00, 1.01, 1.02, 1.02, 1.03, 1.04, 1.04, 1.05]),
-    "aptt": ("s", 25, 36.5, [30.1, 30.3, 30.4, 30.5, 30.7, 30.9, 31.0, 31.1]),
+    "aptt": ("sec", 25, 36.5, [30.1, 30.3, 30.4, 30.5, 30.7, 30.9, 31.0, 31.1]),
     "hemoglobin": ("g/dL", 11.2, 15.7, [12.8, 12.9, 12.7, 12.8, 12.9, 13.0, 13.1, 13.2]),
-    "platelet_count": ("K/uL", 150, 400, [246, 252, 248, 255, 261, 258, 264, 267]),
-    "white_blood_cells": ("K/uL", 4, 10, [7.6, 7.8, 8.1, 8.0, 7.7, 7.5, 7.3, 7.2]),
+    "platelet_count": ("10^9/L", 150, 400, [246, 252, 248, 255, 261, 258, 264, 267]),
+    "white_blood_cells": ("10^9/L", 4, 10, [7.6, 7.8, 8.1, 8.0, 7.7, 7.5, 7.3, 7.2]),
     "c_reactive_protein": ("mg/L", 0, 5, [3.2, 3.4, 3.8, 3.6, 3.1, 2.7, 2.2, 1.8]),
 }
 
@@ -71,20 +71,16 @@ def make_visit(number: int, admit_day: date, discharge_day: date, age: int) -> d
         diagnoses.append("10:I48")
 
     discharge_note = (
-        f"Synthetic visit {number}: hypertension and type 2 diabetes follow-up. "
-        + ("Atrial fibrillation documented. " if has_af else "No atrial fibrillation documented at this visit. ")
-        + "Neurological examination without focal deficit. Discharged in stable condition."
+        f"Lần khám giả lập {number}: theo dõi tăng huyết áp và đái tháo đường típ 2. "
+        + ("Ghi nhận rung nhĩ. " if has_af else "Chưa ghi nhận rung nhĩ. ")
+        + "Khám thần kinh chưa thấy dấu khu trú. Ra viện ổn định."
     )
-    radiology_note = "Synthetic imaging note: no acute intracranial abnormality."
-    progress_note = (
-        f"Synthetic progress note: blood pressure {systolic}/{diastolic} mmHg; "
-        "chronic risk factors reviewed."
-    )
+    radiology_note = "Hình ảnh giả lập: chưa ghi nhận bất thường nội sọ cấp tính."
     return {
         "visit_id": f"mock-visit-{number:03d}",
         "admit_time": at(admit_day, 8),
         "discharge_time": at(discharge_day, 11),
-        "demographics": {"age": age, "sex": "F", "race": "WHITE"},
+        "demographics": {"age": age, "sex": "F", "race": "OTHER"},
         "diagnoses_icd": [{"code": code} for code in diagnoses],
         "labs": [
             {
@@ -99,18 +95,16 @@ def make_visit(number: int, admit_day: date, discharge_day: date, age: int) -> d
             }
             for name, (unit, lower, upper, values) in LABS.items()
         ],
-        "notes": {
+        "notes_vi": {
             "discharge": discharge_note,
             "radiology": radiology_note,
-            "progress": progress_note,
         },
         "note_meta": {
             "discharge": {"last_available_time": at(discharge_day, 10)},
             "radiology": {"last_available_time": at(observation_day, 9)},
-            "progress": {"last_available_time": at(observation_day, 10)},
         },
         "visit_context": {
-            "source": "synthetic_mimiciv_style_demo",
+            "source": "synthetic_internal_admission_demo",
             "encounter_type": "inpatient",
             "service": "internal_medicine",
         },
@@ -146,7 +140,7 @@ def make_visit(number: int, admit_day: date, discharge_day: date, age: int) -> d
 
 def row_for_visit(patient_id: str, index_time: str, visit: dict) -> dict[str, str]:
     json_columns = {
-        "diagnoses_icd", "labs", "notes", "note_meta", "visit_context",
+        "diagnoses_icd", "labs", "notes_vi", "note_meta", "visit_context",
         "medications", "omr", "clinical_context",
     }
     row = {
@@ -158,8 +152,8 @@ def row_for_visit(patient_id: str, index_time: str, visit: dict) -> dict[str, st
         "age": str(visit["demographics"]["age"]),
         "sex": visit["demographics"]["sex"],
         "race": visit["demographics"]["race"],
-        "notes_discharge": visit["notes"]["discharge"],
-        "notes_radiology": visit["notes"]["radiology"],
+        "notes_vi_discharge": visit["notes_vi"]["discharge"],
+        "notes_vi_radiology": visit["notes_vi"]["radiology"],
     }
     row.update({key: json.dumps(visit[key], ensure_ascii=False) for key in json_columns})
     return row
@@ -176,7 +170,7 @@ def main() -> None:
 
     (HERE / "mock_8_visits.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     with (HERE / "mock_8_visits.csv").open("w", encoding="utf-8-sig", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=columns)
+        writer = csv.DictWriter(file, fieldnames=columns, lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
 
@@ -189,7 +183,7 @@ def main() -> None:
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
     for column in sheet.columns:
-        sheet.column_dimensions[column[0].column_letter].width = 22 if column[0].value not in {"labs", "notes"} else 42
+        sheet.column_dimensions[column[0].column_letter].width = 22 if column[0].value not in {"labs", "notes_vi"} else 42
     workbook.save(HERE / "mock_8_visits.xlsx")
 
     print(f"Created three files with {len(rows)} visits and {len(LABS)} labs per visit in {HERE}")

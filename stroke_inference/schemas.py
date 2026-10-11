@@ -95,7 +95,8 @@ class Visit(BaseModel):
     demographics: Demographics
     diagnoses_icd: list[Diagnosis] = Field(default_factory=list)
     labs: list[Lab] = Field(default_factory=list)
-    notes: dict[str, str] = Field(default_factory=dict)
+    notes: dict[str, str] = Field(default_factory=dict, description="Legacy translated notes; ignored by PhoBERT")
+    notes_vi: dict[str, str] = Field(default_factory=dict, description="Original Vietnamese discharge/radiology notes used by PhoBERT")
     note_meta: dict[str, dict[str, Any]] = Field(default_factory=dict)
     visit_context: dict[str, Any] = Field(default_factory=dict)
     medications: list[dict[str, Any]] = Field(default_factory=list)
@@ -111,6 +112,8 @@ class Visit(BaseModel):
 
     @model_validator(mode="after")
     def chronology(self) -> "Visit":
+        if any(text.strip() for text in self.notes.values()) and not any(text.strip() for text in self.notes_vi.values()):
+            raise ValueError("PhoBERT chỉ dùng notes_vi tiếng Việt gốc; không gửi note qua trường notes")
         try:
             if self.admit_time > self.discharge_time:
                 raise ValueError("admit_time phải trước hoặc bằng discharge_time")
@@ -196,6 +199,7 @@ class BatchResponse(BaseModel):
 class LabFieldMetadata(BaseModel):
     name: str
     label_vi: str
+    unit: str | None = None
 
 
 class HorizonFieldMetadata(BaseModel):

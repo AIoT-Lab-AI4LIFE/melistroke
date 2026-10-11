@@ -1214,8 +1214,18 @@ class HACEDTrainer:
         if strategy not in {"random", "hard_negative_pairs"}:
             raise ValueError(f"Unsupported training.batch_sampler={strategy!r}.")
         if shuffle and dataset is self.train_ds and strategy == "hard_negative_pairs":
-            if not isinstance(self.model, HACEDModel) or self.model.pair_ranking_weight <= 0:
-                raise ValueError("hard_negative_pairs requires HACED with pair_ranking_weight > 0.")
+            if not isinstance(self.model, HACEDModel):
+                raise ValueError("hard_negative_pairs requires HACED.")
+            if self.model.pair_ranking_weight < 0:
+                raise ValueError("pair_ranking_weight must be nonnegative.")
+            if self.model.pair_ranking_weight == 0 and not bool(
+                self.cfg["training"].get("allow_unweighted_hard_negative_pairs", False)
+            ):
+                raise ValueError(
+                    "hard_negative_pairs with pair_ranking_weight=0 requires "
+                    "training.allow_unweighted_hard_negative_pairs=true "
+                    "(for a controlled ranking-loss ablation)."
+                )
             candidates = dataset.hard_negative_candidates
             if candidates is None:
                 candidates = np.asarray([

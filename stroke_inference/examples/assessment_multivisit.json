@@ -6,13 +6,13 @@
       "visit_id": "visit-001",
       "admit_time": "2180-01-10T08:00:00",
       "discharge_time": "2180-01-12T10:00:00",
-      "demographics": {"age": 66, "sex": "F", "race": "WHITE"},
+      "demographics": {"age": 66, "sex": "F", "race": "OTHER"},
       "diagnoses_icd": ["10:I10", "10:E119"],
       "labs": [
         {"name": "glucose", "value": 140, "unit": "mg/dL", "reference_low": 70, "reference_high": 100, "reference_source": "Ví dụ từ phiếu xét nghiệm"},
         {"name": "hba1c", "value": 7.2, "unit": "%"}
       ],
-      "notes": {"discharge": "History of hypertension and type 2 diabetes. Discharged in stable condition."},
+      "notes_vi": {"discharge": "Tiền sử tăng huyết áp và đái tháo đường típ 2. Ra viện ổn định."},
       "clinical_context": {
         "systolic_bp": 150,
         "diastolic_bp": 88,
@@ -27,16 +27,16 @@
       "visit_id": "visit-002",
       "admit_time": "2180-06-15T09:30:00",
       "discharge_time": "2180-06-18T14:00:00",
-      "demographics": {"age": 66, "sex": "F", "race": "WHITE"},
+      "demographics": {"age": 66, "sex": "F", "race": "OTHER"},
       "diagnoses_icd": ["10:I10", "10:I48"],
       "labs": [
         {"name": "glucose", "value": 128, "unit": "mg/dL", "reference_low": 70, "reference_high": 100, "reference_source": "Ví dụ từ phiếu xét nghiệm"},
         {"name": "hba1c", "value": 6.9, "unit": "%"},
         {"name": "creatinine", "value": 1.2, "unit": "mg/dL"}
       ],
-      "notes": {
-        "discharge": "Evaluated for atrial fibrillation. No focal neurological deficit at discharge.",
-        "radiology": "Chest radiograph without acute cardiopulmonary abnormality."
+      "notes_vi": {
+        "discharge": "Đánh giá rung nhĩ. Khi ra viện chưa ghi nhận dấu hiệu thần kinh khu trú.",
+        "radiology": "X-quang ngực chưa ghi nhận bất thường tim phổi cấp."
       },
       "clinical_context": {
         "systolic_bp": 142,
