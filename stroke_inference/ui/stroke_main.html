@@ -1,59 +1,75 @@
 <main>
   <div class="timeline" aria-label="Các bước đánh giá">
     <div class="timelineLine"><i id="timelineProgress"></i></div>
-    <div class="timelineStep active" data-step="1"><div class="timelineNode">1</div><div class="si-step-copy"><b>Nhập dữ liệu</b><span>Lịch sử các lần khám</span></div></div>
-    <div class="timelineStep" data-step="2"><div class="timelineNode">2</div><div class="si-step-copy"><b>Đang phân tích</b><span>Model và thang điểm</span></div></div>
-    <div class="timelineStep" data-step="3"><div class="timelineNode">3</div><div class="si-step-copy"><b>Kết quả</b><span>Dự đoán và tổng hợp</span></div></div>
+    <div class="timelineStep active" data-step="1"><div class="timelineNode">1</div><b>Nhập dữ liệu</b><span>Lịch sử thăm khám</span></div>
+    <div class="timelineStep" data-step="2"><div class="timelineNode">2</div><b>Phân tích dữ liệu</b><span>Mô hình và thang điểm</span></div>
+    <div class="timelineStep" data-step="3"><div class="timelineNode">3</div><b>Kết quả</b><span>Dự đoán và tổng hợp</span></div>
   </div>
 
   <section class="entryCard si-entry">
-    <div class="sectionHead"><div><span class="eyebrow">MELI STROKE · THỬ NGHIỆM</span><h2>Đánh giá từ lịch sử thăm khám</h2><p>Mốc dự đoán là lúc nhập viện của visit tiếp theo. Chỉ nhập các visit đã xuất viện trước mốc đó; không nhập dữ liệu của visit đang dự đoán.</p></div></div>
-    <div class="si-intro-grid">
-      <label class="si-field"><span>Mã bệnh nhân <b>*</b></span><input id="siPatientId" autocomplete="off" placeholder="Ví dụ: BN-001" required></label>
-      <label class="si-field"><span>Thời điểm nhập viện cần dự đoán <b>*</b></span><input id="siIndexTime" type="datetime-local" required></label>
-      <div class="si-api-indicator" id="siApiIndicator">Đang kết nối API…</div>
+    <div class="sectionHead">
+      <div><span class="eyebrow">THÔNG TIN BỆNH NHÂN</span><h2>Dữ liệu đầu vào</h2><p>Nhập lịch sử thăm khám hoặc tải file dữ liệu. Chỉ dùng các lần khám đã kết thúc trước thời điểm nhập viện cần dự đoán.</p></div>
+      <span class="si-api-indicator" id="siApiIndicator" role="status">Đang kết nối…</span>
     </div>
-    <div class="si-section-heading"><div><h3>Lịch sử visit</h3><p>Mỗi visit là một đợt khám/nhập viện. Mô hình dùng tối đa 50 visit gần nhất.</p></div><button class="si-btn si-btn-light" id="siAddVisit" type="button">+ Thêm visit</button></div>
-    <div id="siVisits" class="si-visits"></div>
-    <div class="si-entry-actions"><button class="analyzeBtn" id="siAnalyze" type="button">Phân tích dữ liệu</button><span id="siManualStatus" role="status" aria-live="polite"></span></div>
-
-    <div class="si-upload-block">
-      <div><h3>Hoặc tải file dữ liệu</h3><p>JSON, CSV hoặc XLSX theo <a id="siSchemaLink" href="/v1/schema" target="_blank" rel="noopener">schema API</a>. CSV/XLSX dùng một hàng cho một visit; các hàng cùng mã bệnh nhân và index time được gộp.</p></div>
-      <label class="si-file-picker">Chọn file<input id="siFile" type="file" accept=".json,.jsonl,.csv,.xlsx" hidden></label>
-      <button class="si-btn si-btn-light" id="siUpload" type="button" disabled>Phân tích file</button>
+    <div class="entryGrid si-entry-grid">
+      <div class="si-history-form">
+        <div class="inputGroup si-index-group">
+          <div class="groupTitle"><span class="groupIcon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="4"></circle><path d="M4.5 21a7.5 7.5 0 0 1 15 0"></path></svg></span><b>Thông tin đánh giá</b></div>
+          <div class="fieldGrid">
+            <label class="field si-field"><span>Mã bệnh nhân <b>*</b></span><input id="siPatientId" autocomplete="off" placeholder="Ví dụ: BN-001" required></label>
+            <label class="field si-field"><span>Thời điểm nhập viện cần dự đoán <b>*</b></span><input id="siIndexTime" type="datetime-local" required></label>
+          </div>
+          <p class="si-help">Không nhập dữ liệu của đợt nhập viện đang dự đoán. Lịch sử được sử dụng gồm tối đa 50 lần khám gần nhất.</p>
+        </div>
+        <div class="si-section-heading"><div><h3>Lịch sử thăm khám</h3><p>Mỗi lần khám tương ứng một đợt khám hoặc nhập viện đã kết thúc.</p></div><button class="si-btn si-btn-light" id="siAddVisit" type="button">+ Thêm lần khám</button></div>
+        <div id="siVisits" class="si-visits"></div>
+      </div>
+      <aside class="uploadSide si-upload-side" aria-label="Tải file dữ liệu">
+        <div class="or"><span>HOẶC</span></div>
+        <button class="uploadBox mc-upload-zone" data-mc-drop="siFile" id="siChooseFile" type="button">
+          <span class="mc-upload-symbol"><svg aria-hidden="true" class="mc-icon" viewBox="0 0 24 24"><path d="M12 16V3m-4 4 4-4 4 4M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"></path></svg></span>
+          <b class="mc-upload-title">Tải dữ liệu lên</b><span class="mc-upload-hint">CSV, XLSX hoặc JSON / JSONL</span>
+          <span class="mc-upload-cta">Chọn tệp từ máy tính <svg aria-hidden="true" class="mc-icon" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"></path></svg></span>
+        </button>
+        <input id="siFile" type="file" accept=".json,.jsonl,.csv,.xlsx" hidden>
+        <p class="si-help si-upload-help">CSV/XLSX: mỗi hàng là một lần khám. Các hàng cùng mã bệnh nhân và thời điểm dự đoán được gộp thành một đánh giá. <a id="siSchemaLink" href="/v1/schema" target="_blank" rel="noopener">Xem định dạng dữ liệu</a></p>
+        <button class="si-btn si-btn-light" id="siUpload" type="button" disabled>Phân tích file</button>
+        <div id="siUploadStatus" class="si-status" role="status" aria-live="polite"></div>
+        <div id="siImportResults" class="si-import-results"></div>
+      </aside>
     </div>
-    <div id="siUploadStatus" class="si-status" role="status" aria-live="polite"></div>
-    <div id="siImportResults" class="si-import-results"></div>
+    <div class="analyzeBar si-entry-actions"><button class="analyzeBtn" id="siAnalyze" type="button"><svg class="si-action-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.6 6.4L21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6L12 3Z"></path></svg>Phân tích dữ liệu</button><span id="siManualStatus" role="status" aria-live="polite"></span></div>
   </section>
 
-  <section class="results si-results" id="siResults">
+  <section class="results si-results" id="siResults" aria-label="Kết quả đánh giá">
     <div class="si-results-head"><div><span class="eyebrow">KẾT QUẢ ĐÁNH GIÁ</span><h2 id="siResultTitle">—</h2><p id="siResultMeta"></p></div><button class="si-btn si-btn-light" id="siCopyId" type="button">Sao chép mã đánh giá</button></div>
     <div class="si-summary-strip" id="siSummary"></div>
 
-    <section class="panel si-risk-panel">
-      <div class="panelHead"><div><span class="eyebrow">HACED · PHOBERT</span><h2>Điểm dự báo đột quỵ theo horizon</h2><p>Điểm từ 0 đến 1 tính từ lúc nhập viện đến hết khoảng ngày ghi trên thẻ. Điểm chưa được hiệu chuẩn thành xác suất cá nhân.</p></div></div>
-      <div class="si-horizons" id="siHorizons"></div>
-      <div class="si-panel-foot" id="siPredictionFoot"></div>
-    </section>
-
-    <section class="panel si-comparator-panel">
-      <div class="panelHead"><div><span class="eyebrow">ĐỐI CHIẾU</span><h2>Ba phương pháp đánh giá từ dữ liệu hiện có</h2><p>Mỗi phương pháp có quần thể, đơn vị và thời hạn riêng; các trị số không so sánh trực tiếp với điểm HACED.</p></div></div>
-      <div class="si-comparators" id="siComparators"></div>
-    </section>
-
-    <div class="si-lower-grid">
+    <div class="topGrid si-overview-grid">
       <section class="panel si-trend-panel">
-        <div class="panelHead"><div><span class="eyebrow">LỊCH SỬ XÉT NGHIỆM</span><h2>Xu hướng các chỉ số</h2><p>Điểm đo theo visit; khoảng tham chiếu chỉ hiện khi có nguồn và đúng đơn vị.</p></div><select id="siTrendSelect" aria-label="Chọn xét nghiệm"></select></div>
-        <div class="si-chart-wrap"><svg id="siTrendChart" viewBox="0 0 720 280" role="img" aria-label="Biểu đồ xu hướng xét nghiệm"></svg><div id="siTrendCaption" class="si-chart-caption"></div></div>
+        <div class="panelHead"><div><span class="eyebrow">LỊCH SỬ XÉT NGHIỆM</span><h2>Xu hướng các chỉ số</h2><p>Diễn biến theo các lần khám và khoảng tham chiếu được cung cấp.</p></div><select id="siTrendSelect" aria-label="Chọn xét nghiệm"></select></div>
+        <div class="chartWrap si-chart-wrap"><svg class="trendChart" id="siTrendChart" viewBox="0 0 720 280" role="img" aria-label="Biểu đồ xu hướng xét nghiệm"></svg><div id="siTrendCaption" class="si-chart-caption"></div></div>
       </section>
-      <section class="panel si-data-panel"><div class="panelHead"><div><span class="eyebrow">TỔNG HỢP ĐẦU VÀO</span><h2>Dữ liệu được phân tích</h2><p>Giúp hiểu phạm vi thông tin mà kết quả dựa vào.</p></div></div><div id="siDataSummary" class="si-data-summary"></div></section>
+      <section class="panel si-data-panel"><div class="panelHead"><div><span class="eyebrow">TỔNG HỢP ĐẦU VÀO</span><h2>Dữ liệu được phân tích</h2><p>Phạm vi thông tin mà kết quả dựa vào.</p></div></div><div id="siDataSummary" class="si-data-summary"></div></section>
     </div>
 
-    <section class="panel si-explanation-panel">
-      <div class="panelHead"><div><span class="eyebrow">GIẢI THÍCH MÔ HÌNH</span><h2>Điều gì làm thay đổi dự đoán?</h2><p>Thử bỏ từng nhóm dữ liệu hoặc visit và đo thay đổi điểm đầu ra. Kết quả chỉ mô tả hành vi model.</p></div><button class="si-btn si-btn-light" id="siExplain" type="button">Tính giải thích</button></div>
-      <div id="siExplainStatus" class="si-status" role="status" aria-live="polite">Chọn “Tính giải thích” để phân tích sâu.</div>
-      <div id="siExplanation" class="si-explanation"></div>
-    </section>
-    <div class="disclaimer si-disclaimer">Bản thử nghiệm HACED–PhoBERT huấn luyện trên cohort Bạch Mai admission-indexed. Điểm chưa hiệu chuẩn; ngưỡng 0,5 chỉ là mặc định kỹ thuật, chưa được xác nhận cho hành động lâm sàng. Không dùng kết quả để loại trừ đột quỵ, quyết định điều trị hoặc thay thế bác sĩ.</div>
+    <div class="resultLowerGrid si-result-grid">
+      <section class="panel si-explanation-panel">
+        <div class="panelHead"><div><span class="eyebrow">GIẢI THÍCH</span><h2>Vì sao có kết quả này?</h2><p>Mức thay đổi điểm dự đoán khi bỏ từng nhóm dữ liệu hoặc lần khám.</p></div></div>
+        <div class="si-explain-toolbar"><button class="si-btn si-btn-light" id="siExplain" type="button">Tính giải thích</button><div id="siExplainStatus" class="si-status" role="status" aria-live="polite">Chọn “Tính giải thích” để phân tích sâu.</div></div>
+        <div id="siExplanation" class="si-explanation"></div>
+      </section>
+      <section class="panel combinedRiskPanel si-risk-panel">
+        <div class="panelHead"><div><span class="eyebrow">STROKE RISK ASSESSMENT</span><h2>Dự đoán đột quỵ &amp; các phương pháp đánh giá</h2><p>Điểm dự đoán và thang điểm đối chiếu có thời hạn, đơn vị và quần thể áp dụng riêng.</p></div></div>
+        <div class="si-risk-body">
+          <div class="si-risk-heading"><span class="riskCaption">AI PREDICTION · HACED</span><h3>Điểm dự đoán theo khoảng thời gian</h3><p>Điểm từ 0 đến 1, tính từ thời điểm nhập viện. Chưa được hiệu chuẩn thành xác suất cá nhân.</p></div>
+          <div class="si-horizons" id="siHorizons" aria-label="Chọn khoảng thời gian dự đoán"></div>
+          <div class="si-panel-foot" id="siPredictionFoot"></div>
+          <div class="riskMethodsHeader"><div><b>Các thang điểm đối chiếu</b><span>Không so sánh trực tiếp trị số thang điểm với điểm HACED.</span></div></div>
+          <div class="si-comparators" id="siComparators"></div>
+        </div>
+      </section>
+    </div>
+    <div class="disclaimer si-disclaimer">Kết quả mô hình AI và các thang điểm mang tính chất tham khảo, hỗ trợ, không thay thế đánh giá, chẩn đoán hoặc điều trị của bác sĩ.</div>
   </section>
 </main>

@@ -1,0 +1,10 @@
+*
+!stroke_inference/
+!stroke_inference/assets/
+!stroke_inference/assets/MELIStroke_Standalone.html
+!stroke_inference/ui/
+!stroke_inference/ui/stroke_main.html
+!stroke_inference/ui/stroke_integration.css
+!stroke_inference/ui/stroke_integration.js
+!stroke_inference/ui/build_html.py
+!stroke_inference/ui/nginx.conf

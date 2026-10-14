@@ -48,7 +48,8 @@ services:
   stroke-web:
     image: melistroke-web:local
     build:
-      context: ./ui
+      context: ..
+      dockerfile: stroke_inference/ui/Dockerfile
     ports:
       - "${HACED_BIND_HOST:-127.0.0.1}:${HACED_PORT:-8000}:80"
     depends_on:

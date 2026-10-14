@@ -18,7 +18,17 @@ Mở **`http://localhost:8000/`** để dùng giao diện. Trang cũng có tại
 
 Compose chạy PostgreSQL, API, worker xử lý upload/giải thích và Nginx phục vụ giao diện. Nginx chuyển tiếp `/v1`, `/health` và tài liệu API đến FastAPI trong mạng Docker. Dữ liệu PostgreSQL nằm trong named volume `stroke_postgres_data`, được giữ lại khi cập nhật container. Lần build đầu cần mạng để tải PhoBERT-v2; checkpoint được mount từ `results/haced/stroke_internal_admission_v3/HACED_Internal_Admission_PhoBERT_Scratch_5Fold/models` trên host. Nếu Compose cũ đang chạy, `up --build -d` sẽ thay API/web/worker nhưng **không xóa** cơ sở dữ liệu.
 
-Mặc định cổng web chỉ bind vào `127.0.0.1:8000`. Khi cần hệ thống khác truy cập qua mạng, cấu hình `HACED_BIND_HOST=0.0.0.0` và `HACED_PORT` theo môi trường, rồi trỏ menu của hệ thống đó đến URL trang. Các link sang sản phẩm MELI khác trong mock HTML vẫn là link tương đối; cần thay bằng URL thật khi kết nối điều hướng liên sản phẩm. FE được build từ `stroke_inference/ui` trong Docker; nếu sửa `stroke_main.html`, `stroke_integration.js` hoặc `stroke_integration.css`, chạy lại `docker compose -f stroke_inference/compose.yaml up --build -d stroke-web` để cập nhật. File `MELIStroke.html` cũng có thể tạo lại để bàn giao riêng bằng `python3 stroke_inference/ui/build_html.py`.
+Mặc định cổng web chỉ bind vào `127.0.0.1:8000`. Khi cần hệ thống khác truy cập qua mạng, cấu hình `HACED_BIND_HOST=0.0.0.0` và `HACED_PORT` theo môi trường, rồi trỏ menu của hệ thống đó đến URL trang. Các link sang sản phẩm MELI khác trong template vẫn là link tương đối; cần thay bằng URL thật khi kết nối điều hướng liên sản phẩm.
+
+UI dùng thiết kế [`assets/MELIStroke_Standalone.html`](assets/MELIStroke_Standalone.html) làm nguồn cho header, navigation, màu và font nhúng (Nunito Sans, Plus Jakarta Sans, Poppins). Builder ghép `ui/stroke_main.html`, `ui/stroke_integration.css`, `ui/stroke_integration.js` vào template và loại logic risk/chart giả lập. Form và kết quả sử dụng API thật; các script menu, tài khoản và kéo thả file của thiết kế được giữ lại. Font được nhúng nên không cần Google Fonts. Không sửa tay `ui/MELIStroke.html`, vì đây là file sinh tự động. Khi chuyển code sang server khác cần mang theo cả template trong `assets/`.
+
+Để cập nhật riêng giao diện trên hệ thống đang chạy:
+
+```bash
+docker compose -f stroke_inference/compose.yaml up --build -d --no-deps stroke-web
+```
+
+Lệnh này chỉ rebuild/recreate web, API và checkpoint đang phục vụ được giữ nguyên. File HTML đơn để bàn giao được tạo bằng `python3 stroke_inference/ui/build_html.py`; Docker cũng tự chạy builder này khi build web.
 
 ## Thử API
 
@@ -45,7 +55,7 @@ API trả `job_id`; gọi `GET /v1/jobs/{job_id}` đến khi `status=completed`,
 
 Ba file [`mock_8_visits.json`](examples/mock_8_visits.json), [`mock_8_visits.csv`](examples/mock_8_visits.csv) và [`mock_8_visits.xlsx`](examples/mock_8_visits.xlsx) chứa **cùng một bệnh nhân giả lập** với 8 visit, mỗi visit có đủ 15 lab theo đơn vị chuẩn của model, ICD, hai kênh note tiếng Việt gốc, thời gian note, thuốc, OMR, ngữ cảnh và các trường lâm sàng cho ba thang điểm đối chiếu. `index_time` là `2180-12-01T09:00:00`, sau visit cuối. CSV/XLSX có 8 hàng dữ liệu, một hàng cho mỗi visit; các ô danh sách/object dùng JSON. Khoảng tham chiếu và dữ liệu lâm sàng trong bộ này chỉ để thử giao diện, không phải ngưỡng áp dụng cho người bệnh thực.
 
-Trong giao diện `MELIStroke.html`, chọn một trong ba file ở mục **Hoặc tải file dữ liệu**, rồi bấm **Phân tích file**. Hoặc thử API trực tiếp:
+Trong giao diện `MELIStroke.html`, chọn một trong ba file ở mục **Tải dữ liệu lên**, rồi bấm **Phân tích file**. Hoặc thử API trực tiếp:
 
 ```bash
 curl -sS -F file=@stroke_inference/examples/mock_8_visits.csv \
@@ -99,7 +109,7 @@ docker compose -f stroke_inference/compose.yaml up --build -d
 
 Nếu đổi model/fold, phải tái tạo lab stats train-fold, đồng bộ vocab, tokenizer và config trước khi khởi động; loader kiểm tra trọng số đầy đủ. Các biến khác: `HACED_BIND_HOST`, `HACED_PORT`, `HACED_DEVICE`, `HACED_THRESHOLD`, `HACED_CORS_ORIGINS`, `HACED_MAX_UPLOAD_BYTES`, `HACED_MAX_BATCH_SIZE`, `STROKE_DB_USER`, `STROKE_DB_PASSWORD`, `STROKE_DB_NAME`. Hãy đổi mật khẩu DB khi deploy. API và PostgreSQL chỉ ở mạng Compose; Nginx là dịch vụ duy nhất publish cổng ra host.
 
-API chưa có xác thực người dùng; phần đăng nhập trong mock MELI chỉ là giao diện. Khi nối dữ liệu bệnh nhân thật, đặt cổng web sau cơ chế xác thực/phân quyền của MELI. Chỉ cần `HACED_CORS_ORIGINS` nếu một FE ở origin khác gọi API trực tiếp. Bản này chỉ dành cho thử nghiệm/shadow mode; chưa xác nhận hiệu chuẩn xác suất hay ngưỡng để tác động quyết định lâm sàng.
+API chưa có xác thực người dùng. Nút tài khoản và các link liên sản phẩm được giữ từ template MELICARE; trang đăng nhập/dashboard thuộc hệ thống MELICARE và không nằm trong web image này. Các control đó không tự bổ sung xác thực cho API inference. Khi nối dữ liệu bệnh nhân thật, đặt cổng web sau cơ chế xác thực/phân quyền của MELI. Chỉ cần `HACED_CORS_ORIGINS` nếu một FE ở origin khác gọi API trực tiếp. Bản này chỉ dành cho thử nghiệm/shadow mode; chưa xác nhận hiệu chuẩn xác suất hay ngưỡng để tác động quyết định lâm sàng.
 
 ## Kiểm tra
 

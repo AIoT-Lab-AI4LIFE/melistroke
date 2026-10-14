@@ -41,12 +41,25 @@
   function fmt(value, digits) { return Number(value).toLocaleString('vi-VN', { maximumFractionDigits: digits == null ? 1 : digits }); }
   function scoreText(value) { return Number(value).toFixed(4).replace('.', ','); }
   function dateText(value) { return value ? String(value).slice(0, 16).replace('T', ' ') : '—'; }
+  const icons = {
+    person: '<circle cx="12" cy="7" r="4"/><path d="M4.5 21a7.5 7.5 0 0 1 15 0"/>',
+    diagnosis: '<rect x="4" y="4" width="16" height="18" rx="2"/><path d="M9 2h6v4H9zM8 11h8m-8 5h5"/>',
+    labs: '<path d="M9 3h6m-5 0v6l-5 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-9V3M8 15h8"/>',
+    notes: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6Zm0 0v6h6M8 13h8m-8 4h5"/>',
+    heart: '<path d="M12 21s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 11c0 5.6-7 10-7 10Z"/>'
+  };
+  function groupIcon(name) {
+    return '<span class="groupIcon"><svg viewBox="0 0 24 24" aria-hidden="true">' + icons[name] + '</svg></span>';
+  }
+  function groupTitle(name, label) {
+    return '<div class="groupTitle">' + groupIcon(name) + '<b>' + esc(label) + '</b></div>';
+  }
   function field(label, cls, type, placeholder) {
-    return '<label class="si-field"><span>' + esc(label) + '</span><input class="' + cls + '" type="' + (type || 'text') + '"' +
+    return '<label class="field si-field"><span>' + esc(label) + '</span><input class="' + cls + '" type="' + (type || 'text') + '"' +
       (type === 'number' ? ' step="any"' : '') + ' placeholder="' + esc(placeholder || '') + '"></label>';
   }
   function optionSelect(label, cls, options) {
-    return '<label class="si-field"><span>' + esc(label) + '</span><select class="' + cls + '">' +
+    return '<label class="field si-field"><span>' + esc(label) + '</span><select class="' + cls + '">' +
       options.map((row) => '<option value="' + esc(row[0]) + '">' + esc(row[1]) + '</option>').join('') + '</select></label>';
   }
   function status(id, message, error) {
@@ -57,6 +70,8 @@
     document.querySelectorAll('.timelineStep').forEach((node, index) => {
       node.classList.toggle('active', index === step - 1);
       node.classList.toggle('done', index < step - 1);
+      if (index === step - 1) node.setAttribute('aria-current', 'step');
+      else node.removeAttribute('aria-current');
     });
     $('timelineProgress').style.width = step === 1 ? '0%' : step === 2 ? '50%' : '100%';
   }
@@ -81,7 +96,7 @@
   function addLab(visitNode, data) {
     const row = document.createElement('div');
     row.className = 'si-lab-row';
-    row.innerHTML = '<label class="si-field"><span>Xét nghiệm</span><select class="si-lab-name">' + labOptions() + '</select></label>' +
+    row.innerHTML = '<label class="field si-field"><span>Xét nghiệm</span><select class="si-lab-name">' + labOptions() + '</select></label>' +
       field('Giá trị', 'si-lab-value', 'number', '0') +
       field('Đơn vị chuẩn của model', 'si-lab-unit', 'text', 'Chọn xét nghiệm') +
       field('Cận dưới', 'si-lab-low', 'number', 'Tùy chọn') +
@@ -103,32 +118,32 @@
     const index = ++state.visitCounter;
     const node = document.createElement('article');
     node.className = 'si-visit';
-    node.innerHTML = '<div class="si-visit-head"><strong>Visit ' + index + '</strong><button class="si-remove-visit" type="button">Xóa visit</button></div>' +
-      '<div class="si-visit-body">' +
-      '<div class="si-form-grid">' +
-      field('Mã visit', 'si-visit-id', 'text', 'visit-001') +
+    node.innerHTML = '<div class="si-visit-head"><strong>Lần khám ' + index + '</strong><button class="si-remove-visit" type="button">Xóa lần khám</button></div>' +
+      '<div class="si-visit-body"><div class="inputGroups si-visit-groups">' +
+      '<div class="inputGroup">' + groupTitle('person', 'Thông tin lần khám') + '<div class="fieldGrid si-form-grid">' +
+      field('Mã lần khám', 'si-visit-id', 'text', 'visit-001') +
       field('Nhập viện *', 'si-admit', 'datetime-local') +
       field('Ra viện *', 'si-discharge', 'datetime-local') +
-      field('Tuổi *', 'si-age', 'number') + '</div>' +
-      '<div class="si-form-grid two">' +
+      field('Tuổi *', 'si-age', 'number') +
       optionSelect('Giới tính *', 'si-sex', [['', 'Chọn giới tính'], ['M', 'Nam'], ['F', 'Nữ'], ['UNKNOWN', 'Chưa rõ']]) +
-      optionSelect('Race mã hóa theo cohort nội bộ', 'si-race', [['OTHER', 'OTHER (định dạng model)']]) + '</div>' +
-      '<details open><summary>Chẩn đoán ICD và xét nghiệm</summary><div>' +
-      '<label class="si-field"><span>Mã ICD (cách nhau bởi dấu phẩy hoặc xuống dòng)</span><textarea class="si-icd" placeholder="10:I10, 10:E119"></textarea></label>' +
-      '<p class="si-help">ICD cần tiền tố 9: hoặc 10:. Giá trị xét nghiệm phải được đổi về đơn vị chuẩn hiển thị của model trước khi nhập; không nhập trị số theo đơn vị khác. Ngưỡng tham chiếu chỉ dùng để hiển thị.</p>' +
-      '<div class="si-inline-head"><h3>Xét nghiệm</h3><button class="si-btn si-btn-light si-add-lab" type="button">+ Thêm xét nghiệm</button></div>' +
+      optionSelect('Nhóm dân số theo dữ liệu nội bộ', 'si-race', [['OTHER', 'OTHER']]) + '</div></div>' +
+      '<div class="inputGroup">' + groupTitle('diagnosis', 'Chẩn đoán ICD') +
+      '<label class="field si-field"><span>Mã ICD</span><textarea class="si-icd" placeholder="10:I10, 10:E119"></textarea></label>' +
+      '<p class="si-help">Các mã cách nhau bằng dấu phẩy hoặc xuống dòng, có tiền tố 9: hoặc 10:.</p></div>' +
+      '<details class="inputGroup si-full-group" open><summary>' + groupIcon('labs') + '<b>Xét nghiệm</b></summary><div>' +
+      '<div class="si-inline-head"><p class="si-help">Nhập giá trị theo đơn vị chuẩn được hiển thị. Khoảng tham chiếu và nguồn là tùy chọn.</p><button class="si-btn si-btn-light si-add-lab" type="button">+ Thêm xét nghiệm</button></div>' +
       '<div class="si-labs"></div></div></details>' +
-      '<details><summary>Ghi chú lâm sàng tiếng Việt gốc (tùy chọn)</summary><div class="si-form-grid two">' +
-      '<label class="si-field"><span>Ghi chú ra viện tiếng Việt</span><textarea class="si-note-discharge"></textarea></label>' +
-      '<label class="si-field"><span>Báo cáo chẩn đoán hình ảnh tiếng Việt</span><textarea class="si-note-radiology"></textarea></label></div></details>' +
-      '<details><summary>Thông tin bổ sung cho ba thang điểm đối chiếu (tùy chọn)</summary><div>' +
-      '<p class="si-help">Các trường này giúp tính thang điểm; checkpoint HACED hiện tại không dùng trực tiếp. Để trống khi chưa rõ, không suy đoán thành “Không”.</p>' +
-      '<div class="si-form-grid">' + field('Huyết áp tâm thu (mmHg)', 'si-sbp', 'number') +
+      '<details class="inputGroup si-full-group"><summary>' + groupIcon('notes') + '<b>Ghi chú tiếng Việt</b></summary><div class="fieldGrid si-form-grid">' +
+      '<label class="field si-field"><span>Ghi chú ra viện tiếng Việt</span><textarea class="si-note-discharge" placeholder="Nội dung tiếng Việt gốc trong hồ sơ"></textarea></label>' +
+      '<label class="field si-field"><span>Báo cáo chẩn đoán hình ảnh tiếng Việt</span><textarea class="si-note-radiology" placeholder="Nội dung tiếng Việt gốc trong hồ sơ"></textarea></label></div></details>' +
+      '<details class="inputGroup si-full-group"><summary>' + groupIcon('heart') + '<b>Thang điểm đối chiếu</b></summary><div>' +
+      '<p class="si-help">Các trường tùy chọn phục vụ tính thang điểm. Để trống khi chưa rõ, không suy đoán thành “Không”.</p>' +
+      '<div class="fieldGrid si-form-grid">' + field('Huyết áp tâm thu (mmHg)', 'si-sbp', 'number') +
       field('Huyết áp tâm trương (mmHg)', 'si-dbp', 'number') + field('BMI', 'si-bmi', 'number') +
       optionSelect('Hút thuốc', 'si-smoking', [['', 'Chưa rõ'], ['current', 'Đang hút'], ['former_or_never', 'Không hút hiện tại']]) + '</div>' +
-      '<div class="si-form-grid" style="margin-top:10px">' + contextFields.map((pair) =>
+      '<div class="fieldGrid si-form-grid" style="margin-top:16px">' + contextFields.map((pair) =>
         optionSelect(pair[1], 'si-context-' + pair[0], [['', 'Chưa rõ'], ['true', 'Có'], ['false', 'Không']])).join('') +
-      '</div></div></details></div>';
+      '</div></div></details></div></div>';
     $('siVisits').appendChild(node);
     if (data) {
       const set = (cls, value) => { node.querySelector(cls).value = value == null ? '' : value; };
@@ -208,14 +223,14 @@
     const checkpoint = data.model && data.model.checkpoint_name || 'không rõ';
     const legacy = checkpoint !== 'haced_fold_1_best.pth';
     const cards = [
-      [String(s.visits_used_by_model) + '/' + String(s.visits_received), 'Visit model dùng / đã nhập'],
-      [String(s.lab_observations), 'Kết quả lab'],
-      [String(s.visits_with_notes), 'Visit có ghi chú'],
-      [fmt(s.days_since_latest_visit, 1) + ' ngày', 'Từ visit gần nhất đến mốc dự đoán']
+      [String(s.visits_used_by_model) + '/' + String(s.visits_received), 'Lần khám được dùng / đã nhập'],
+      [String(s.lab_observations), 'Kết quả xét nghiệm'],
+      [String(s.visits_with_notes), 'Lần khám có ghi chú'],
+      [fmt(s.days_since_latest_visit, 1) + ' ngày', 'Từ lần khám gần nhất đến mốc dự đoán']
     ];
     $('siSummary').innerHTML = cards.map((item) => '<div class="si-summary-stat"><strong>' + esc(item[0]) + '</strong><span>' + esc(item[1]) + '</span></div>').join('');
     $('siDataSummary').innerHTML = [
-      ['Visit đầu tiên', dateText(s.first_visit_time)], ['Visit gần nhất', dateText(s.latest_visit_time)],
+      ['Lần khám đầu tiên', dateText(s.first_visit_time)], ['Lần khám gần nhất', dateText(s.latest_visit_time)],
       ['Thời điểm dự đoán', dateText(data.index_time)], ['Nguồn dữ liệu', data.source === 'upload' ? 'File ' + (data.source_filename || '') : 'Nhập trực tiếp']
     ].map((item) => '<div class="si-data-item"><span>' + esc(item[0]) + '</span><strong>' + esc(item[1]) + '</strong></div>').join('') +
       '<div class="si-data-note">' + esc(s.time_note) + '</div>' +
@@ -225,11 +240,10 @@
   function renderHorizons() {
     const prediction = state.assessment.prediction;
     $('siHorizons').innerHTML = prediction.horizons.map((h, index) =>
-      '<button class="si-horizon' + (index === state.horizon ? ' active' : '') + '" type="button" data-horizon="' + index + '">' +
+      '<button class="si-horizon' + (index === state.horizon ? ' active' : '') + '" type="button" aria-pressed="' + (index === state.horizon) + '" data-horizon="' + index + '">' +
       '<span>Trong ' + h.horizon_days + ' ngày</span><strong>' + scoreText(h.probability) + '</strong>' +
       '<small>Đến ' + esc(dateText(h.end_time)) + '</small></button>').join('');
-    $('siPredictionFoot').textContent = 'Điểm thô từ checkpoint HACED–PhoBERT fold 1; chưa hiệu chuẩn xác suất. Ngưỡng mặc định kỹ thuật: ' +
-      scoreText(prediction.threshold) + '. Không dùng điểm hoặc ngưỡng này để kết luận lâm sàng.';
+    $('siPredictionFoot').textContent = 'Điểm HACED–PhoBERT chưa hiệu chuẩn xác suất. Ngưỡng mặc định: ' + scoreText(prediction.threshold) + '.';
     renderExplanation();
   }
   function renderComparators() {
@@ -299,9 +313,9 @@
       }});
     }
     if (points.length > 1) svg += '<polyline points="' + points.map((p, i) => x(i) + ',' + y(p.value)).join(' ') +
-      '" fill="none" stroke="#2f7ff7" stroke-width="3" stroke-linejoin="round"/>';
+      '" fill="none" stroke="#128ac3" stroke-width="3" stroke-linejoin="round"/>';
     points.forEach((p, i) => {
-      svg += '<circle cx="' + x(i) + '" cy="' + y(p.value) + '" r="5" fill="#2f7ff7" stroke="white" stroke-width="2">' +
+      svg += '<circle cx="' + x(i) + '" cy="' + y(p.value) + '" r="5" fill="#128ac3" stroke="white" stroke-width="2">' +
         '<title>' + esc(dateText(p.measured_at) + ': ' + fmt(p.value, 2) + ' ' + (trend.unit || '')) + '</title></circle>' +
         '<text x="' + x(i) + '" y="' + (H - 17) + '" text-anchor="middle" fill="#7b8d9b" font-size="9">' +
         esc(String(p.measured_at).slice(0, 10)) + '</text>';
@@ -344,8 +358,7 @@
     state.assessment = data; state.horizon = 0; state.trend = 0;
     $('siResults').classList.add('show');
     $('siResultTitle').textContent = 'Bệnh nhân ' + data.patient_id;
-    $('siResultMeta').textContent = 'Dự đoán tại ' + dateText(data.index_time) + ' · Checkpoint ' +
-      (data.model && data.model.checkpoint_name || 'không rõ') + ' · Mã đánh giá ' + data.assessment_id;
+    $('siResultMeta').textContent = 'Dự đoán tại ' + dateText(data.index_time) + ' · Mã đánh giá ' + data.assessment_id;
     resultSummary(data); renderHorizons(); renderComparators(); renderTrend();
     $('siExplanation').innerHTML = '';
     status('siExplainStatus', data.explanation.status === 'completed' ? 'Đã có giải thích.' : 'Chọn “Tính giải thích” để phân tích sâu.', false);
@@ -416,7 +429,8 @@
     $('siSchemaLink').href = API_BASE + '/v1/schema';
     $('siAddVisit').addEventListener('click', () => addVisit());
     $('siVisits').addEventListener('click', (event) => {
-      const target = event.target;
+      const target = event.target.closest('button');
+      if (!target) return;
       if (target.classList.contains('si-add-lab')) addLab(target.closest('.si-visit'));
       if (target.classList.contains('si-remove-lab')) target.closest('.si-lab-row').remove();
       if (target.classList.contains('si-remove-visit')) target.closest('.si-visit').remove();
@@ -427,6 +441,7 @@
       event.target.closest('.si-lab-row').querySelector('.si-lab-unit').value = lab ? lab.unit : '';
     });
     $('siAnalyze').addEventListener('click', analyze);
+    $('siChooseFile').addEventListener('click', () => $('siFile').click());
     $('siFile').addEventListener('change', () => {
       const file = $('siFile').files[0]; $('siUpload').disabled = !file;
       status('siUploadStatus', file ? 'Đã chọn ' + file.name : '', false);
@@ -453,10 +468,11 @@
     });
     try {
       state.schema = await api('/v1/schema');
-      $('siApiIndicator').textContent = 'API đã kết nối · ' + state.schema.lab_names.length + ' loại lab';
+      $('siApiIndicator').textContent = 'Đã kết nối';
       $('siApiIndicator').classList.add('ok');
     } catch (error) {
-      $('siApiIndicator').textContent = 'Không kết nối được API: ' + error.message;
+      $('siApiIndicator').textContent = 'Chưa kết nối';
+      $('siApiIndicator').title = error.message;
       $('siApiIndicator').classList.add('bad');
     }
     addVisit();
