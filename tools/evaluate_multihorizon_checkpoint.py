@@ -731,8 +731,13 @@ def evaluate_haced_fold(
     output_dir: Path,
     logger,
     save_val_from_checkpoint: bool,
+    prediction_partition: str = "test",
+    prediction_output_dir: Path | None = None,
 ) -> dict:
-    """Evaluate a trained HACED checkpoint without running another epoch."""
+    """Evaluate a trained HACED checkpoint, or export validation predictions."""
+    prediction_partition = str(prediction_partition).strip().lower()
+    if prediction_partition not in {"test", "val"}:
+        raise ValueError("prediction_partition must be 'test' or 'val'.")
     horizon_keys = resolve_haced_horizon_keys(config)
     num_horizons = len(horizon_keys)
     config.setdefault("task", {})["type"] = "multi_horizon"
@@ -765,9 +770,11 @@ def evaluate_haced_fold(
         f"Split sizes | train={len(fold.train_idx)} | val={len(fold.val_idx)} | "
         f"test={len(fold.test_idx)}"
     )
+    selected_idx = fold.val_idx if prediction_partition == "val" else fold.test_idx
+    split_label = "Validation" if prediction_partition == "val" else "Test"
     logger.info(
-        f"Test observed={y_masks[fold.test_idx].sum(axis=0).astype(int).tolist()} | "
-        f"positive={(y[fold.test_idx] * y_masks[fold.test_idx]).sum(axis=0).astype(int).tolist()}"
+        f"{split_label} observed={y_masks[selected_idx].sum(axis=0).astype(int).tolist()} | "
+        f"positive={(y[selected_idx] * y_masks[selected_idx]).sum(axis=0).astype(int).tolist()}"
     )
     pos_weight = compute_haced_pos_weight(y[fold.train_idx], y_masks[fold.train_idx])
     logger.info(f"Train pos_weight={pos_weight.round(4).tolist()}")
@@ -892,7 +899,7 @@ def evaluate_haced_fold(
         logger.info(f"Checkpoint best epoch: {checkpoint['epoch']}")
 
     res_dir = output_dir / "results"
-    if save_val_from_checkpoint:
+    if save_val_from_checkpoint and prediction_partition == "test":
         val_metrics = _checkpoint_metrics(checkpoint)
         if val_metrics:
             save_haced_multihorizon_metrics(
@@ -902,6 +909,20 @@ def evaluate_haced_fold(
                 fold_id=fold.fold_id,
             )
             logger.info("Saved validation metrics from checkpoint.")
+
+    # Validation inference is used only to select thresholds. Keep those
+    # predictions separate from the untouched outer-test predictions.
+    if prediction_partition == "val":
+        val_loader = trainer._get_loader(val_ds, shuffle=False)
+        if prediction_output_dir is not None:
+            prediction_output_dir.mkdir(parents=True, exist_ok=True)
+            trainer.pred_dir = str(prediction_output_dir)
+        trainer.save_predictions(val_loader, meta_df)
+        logger.info(
+            f"Saved validation predictions under: {trainer.pred_dir} "
+            f"(fold {fold.fold_id})"
+        )
+        return {}
 
     # Deliberately call evaluate() directly; this path never calls trainer.train().
     test_loader = trainer._get_loader(test_ds, shuffle=False)
@@ -1115,6 +1136,24 @@ def parse_args() -> argparse.Namespace:
         help="Evaluate every configured outer fold and write fold plus pooled OOF metrics.",
     )
     parser.add_argument(
+        "--prediction-partition",
+        choices=("test", "val"),
+        default="test",
+        help=(
+            "HACED only: evaluate test as usual, or export validation predictions "
+            "for leakage-safe threshold selection."
+        ),
+    )
+    parser.add_argument(
+        "--prediction-output-dir",
+        type=str,
+        default=None,
+        help=(
+            "Optional separate destination for prediction CSVs. Use this with "
+            "--prediction-partition val to preserve existing test predictions."
+        ),
+    )
+    parser.add_argument(
         "--baseline",
         type=str,
         default=None,
@@ -1211,6 +1250,11 @@ def main() -> None:
     else:
         evaluator = evaluate_fold
         summary_saver = save_multihorizon_summary
+    if args.prediction_partition == "val" and evaluator is not evaluate_haced_fold:
+        raise ValueError("--prediction-partition val is currently supported for HACED only.")
+    prediction_output_dir = (
+        Path(args.prediction_output_dir) if args.prediction_output_dir else None
+    )
     if args.all_folds:
         if not _is_haced_config(config):
             raise ValueError("--all-folds is currently supported for HACED configs only.")
@@ -1219,32 +1263,35 @@ def main() -> None:
             raise ValueError("--all-folds requires cv.n_folds >= 2.")
         fold_metrics = []
         for fold_id in range(1, n_folds + 1):
-            fold_metrics.append(
-                evaluator(
-                    config=config,
-                    exp_name=exp_name,
-                    fold_id=fold_id,
-                    checkpoint_path=checkpoint_path,
-                    output_dir=output_dir,
-                    logger=logger,
-                    # A checkpoint's stored validation metrics belong to its
-                    # source run, not these internal outer folds.
-                    save_val_from_checkpoint=False,
-                )
+            kwargs = dict(
+                config=config,
+                exp_name=exp_name,
+                fold_id=fold_id,
+                checkpoint_path=checkpoint_path,
+                output_dir=output_dir,
+                logger=logger,
+                # A checkpoint's stored validation metrics belong to its
+                # source run, not these internal outer folds.
+                save_val_from_checkpoint=False,
             )
-        summary_saver(fold_metrics, str(output_dir))
-        oof_metrics = save_haced_oof_summary(
-            str(output_dir / "predictions"),
-            str(output_dir),
-            resolve_haced_horizon_keys(config),
-            n_folds,
-        )
-        logger.info(
-            f"OOF summary saved | samples={oof_metrics['macro']['samples']} "
-            f"macro_AUPRC={oof_metrics['macro']['macro_AUPRC']:.4f}"
-        )
+            if evaluator is evaluate_haced_fold:
+                kwargs["prediction_partition"] = args.prediction_partition
+                kwargs["prediction_output_dir"] = prediction_output_dir
+            fold_metrics.append(evaluator(**kwargs))
+        if args.prediction_partition == "test":
+            summary_saver(fold_metrics, str(output_dir))
+            oof_metrics = save_haced_oof_summary(
+                str(output_dir / "predictions"),
+                str(output_dir),
+                resolve_haced_horizon_keys(config),
+                n_folds,
+            )
+            logger.info(
+                f"OOF summary saved | samples={oof_metrics['macro']['samples']} "
+                f"macro_AUPRC={oof_metrics['macro']['macro_AUPRC']:.4f}"
+            )
     else:
-        test_metrics = evaluator(
+        kwargs = dict(
             config=config,
             exp_name=exp_name,
             fold_id=args.fold,
@@ -1253,8 +1300,16 @@ def main() -> None:
             logger=logger,
             save_val_from_checkpoint=not args.no_save_val,
         )
-        summary_saver([test_metrics], str(output_dir))
-    logger.info("Final multi-horizon summary saved.")
+        if evaluator is evaluate_haced_fold:
+            kwargs["prediction_partition"] = args.prediction_partition
+            kwargs["prediction_output_dir"] = prediction_output_dir
+        test_metrics = evaluator(**kwargs)
+        if args.prediction_partition == "test":
+            summary_saver([test_metrics], str(output_dir))
+    if args.prediction_partition == "test":
+        logger.info("Final multi-horizon summary saved.")
+    else:
+        logger.info("Validation prediction export completed.")
 
 
 if __name__ == "__main__":
