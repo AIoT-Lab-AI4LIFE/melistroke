@@ -51,7 +51,7 @@ services:
       context: ..
       dockerfile: stroke_inference/ui/Dockerfile
     ports:
-      - "${HACED_BIND_HOST:-127.0.0.1}:${HACED_PORT:-8000}:80"
+      - "${HACED_BIND_HOST:-127.0.0.1}:${HACED_PORT:-8888}:80"
     depends_on:
       haced-stroke-api:
         condition: service_healthy
