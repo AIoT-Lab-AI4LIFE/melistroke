@@ -31,6 +31,7 @@ from src.haced.multihorizon import (
 )
 from src.haced.utils import set_seed, setup_logger
 from src.haced.checkpoints import load_haced_checkpoint, load_haced_transfer_checkpoint
+from src.haced.clinical_features import dataset_kwargs as m1_dataset_kwargs, feature_names, m1_mode, save_json, file_sha
 
 
 def deep_merge(base: dict, override: dict) -> dict:
@@ -207,6 +208,14 @@ def main(
             logger.info(f"GPU {i}: {torch.cuda.get_device_name(i)}")
 
     bundle = load_haced_bundle(config)
+    if m1_mode(config) != "off" and not config["data"].get("max_samples"):
+        audit_path = config["data"].get("m1_audit_json")
+        if not audit_path or not os.path.isfile(audit_path):
+            raise FileNotFoundError("Run python tools/audit_internal_m1.py before full M1 training.")
+        with open(audit_path, encoding="utf-8") as handle:
+            audit = json.load(handle)
+        if audit.get("cohort_sha256") != file_sha(config["data"]["patients_jsonl"]):
+            raise ValueError("M1 audit cohort hash changed; rerun audit before training.")
     if bundle.y_masks is None:
         raise ValueError("HACED requires multi-horizon label masks.")
     y = bundle.y_raw.astype(np.float32)
@@ -261,10 +270,16 @@ def main(
         strategy=str(config["cv"].get("strategy", "fixed_split")),
         split_path=config["cv"].get("split_path"),
         masks=y_masks if stratified_grouped else None,
+        fold_manifest_path=(config["cv"].get("fold_manifest_path")
+                            if n_folds > 1 and not config["data"].get("max_samples") else None),
     ):
         if fold.fold_id < int(start_fold) or fold.fold_id > end_fold:
             logger.info(f"Skipping fold {fold.fold_id}/{n_folds}")
             continue
+        if config["cv"].get("fold_seed_offset") is not None:
+            # Identical per-fold seeds across M2 ablations; independent of
+            # which earlier folds ran in this process. Does not change splits.
+            set_seed(int(config["cv"]["random_state"]) + int(config["cv"]["fold_seed_offset"]) + fold.fold_id)
         logger.info(f"\n=== FOLD {fold.fold_id}/{n_folds} ===")
         logger.info(f"Split sizes | train={len(fold.train_idx)} | val={len(fold.val_idx)} | test={len(fold.test_idx)}")
         if config["cv"].get("require_hospital_disjoint", False):
@@ -314,6 +329,7 @@ def main(
             activate_other_for_residual_icd=bool(
                 config.get("data", {}).get("activate_other_for_residual_icd", False)
             ),
+            **m1_dataset_kwargs(config, train_records),
         )
         train_ds = HACEDDataset(
             records=train_records,
@@ -340,6 +356,22 @@ def main(
             meta_idx=fold.test_idx,
             **common_ds,
         )
+
+        if m1_mode(config) != "off":
+            train_ds.m1_provenance = {
+                "version": "haced_m1_v1", "mode": m1_mode(config),
+                "feature_names": feature_names(m1_mode(config), bundle.lab_names),
+                "vital_stats": common_ds["m1_stats"],
+                "lab_names": bundle.lab_names, "lab_mean": lab_mean.tolist(), "lab_std": lab_std.tolist(),
+                "icd_codes": bundle.icd_codes, "include_icd_other_bucket": bundle.include_icd_other_bucket,
+                "cohort_sha256": file_sha(config["data"]["patients_jsonl"]),
+                "train_idx": fold.train_idx.tolist(), "val_idx": fold.val_idx.tolist(),
+                "test_idx": fold.test_idx.tolist(), "config": config,
+            }
+            save_json(os.path.join(output_dir, "results", f"m1_contract_fold_{fold.fold_id}.json"),
+                      train_ds.m1_provenance)
+            logger.info(f"M1 mode={m1_mode(config)} | feature_dim={len(train_ds.m1_feature_names)} | "
+                        f"train vital counts={common_ds['m1_stats']['counts']}")
 
         model = build_haced_model(
             config=config,

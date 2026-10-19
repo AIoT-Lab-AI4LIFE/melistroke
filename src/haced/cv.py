@@ -16,6 +16,7 @@ from sklearn.model_selection import (
 )
 
 from src.haced.metrics import class_labels
+from src.haced.clinical_features import split_digest
 
 
 @dataclass(frozen=True)
@@ -54,11 +55,41 @@ def iter_grouped_cv_splits(
     strategy: str = "grouped",
     split_path: str | None = None,
     masks: np.ndarray | None = None,
+    fold_manifest_path: str | None = None,
 ):
     y = np.asarray(y)
     groups = np.asarray(groups)
     x_dummy = np.zeros((len(y), 1), dtype=np.float32)
     strategy = str(strategy).lower().strip()
+
+    if fold_manifest_path:
+        with open(fold_manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        if manifest.get("split_digest") != split_digest(y, groups, masks):
+            raise ValueError("Frozen CV manifest disagrees with cohort/order/labels/masks. Run M1 audit.")
+        folds = manifest.get("folds", [])
+        if len(folds) != n_folds:
+            raise ValueError("Frozen CV manifest fold count mismatch.")
+        test_coverage = []
+        resolved = []
+        for expected_id, item in enumerate(folds, 1):
+            if item.get("fold_id") != expected_id:
+                raise ValueError("Frozen CV fold IDs must be consecutive.")
+            indices = {name: np.asarray(item[f"{name}_idx"], dtype=np.int64)
+                       for name in ("train", "val", "test")}
+            combined = np.concatenate(list(indices.values()))
+            if (any(not len(idx) for idx in indices.values()) or len(combined) != len(y)
+                    or not np.array_equal(np.sort(combined), np.arange(len(y)))):
+                raise ValueError("Frozen CV partitions must cover every sample exactly once.")
+            patient_sets = [set(groups[idx].tolist()) for idx in indices.values()]
+            if any(patient_sets[a] & patient_sets[b] for a, b in ((0, 1), (0, 2), (1, 2))):
+                raise ValueError("Frozen CV has patient leakage.")
+            test_coverage.extend(indices["test"].tolist())
+            resolved.append(BenchmarkFold(expected_id, **{f"{k}_idx": v for k, v in indices.items()}))
+        if not np.array_equal(np.sort(test_coverage), np.arange(len(y))):
+            raise ValueError("Frozen outer-test folds must cover the cohort exactly once.")
+        yield from resolved
+        return
 
     if strategy in {"fixed_split", "fixed", "predefined"}:
         if not split_path:

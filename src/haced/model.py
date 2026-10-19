@@ -8,6 +8,8 @@ import torch.nn.functional as F
 
 from src.haced.attention import AttentionPooling
 from src.haced.encoders import ClinicalNoteEncoder, HiTANetStructuredEncoder
+from src.haced.m2 import ControlledFusion, context_pair_loss
+from src.haced.event_time import EventTimeHead, event_time_likelihood, recurrence_balanced_loss
 
 
 
@@ -320,6 +322,15 @@ class HACEDModel(nn.Module):
         pair_margin: float = 0.02,
         pair_ranking_horizons: object = None,
         pretrained_kwargs: dict | None = None,
+        m1_feature_dim: int = 0,
+        fusion_mode: str = "legacy",
+        note_modality_dropout: float = 0.15,
+        modality_aux_weight: float = 0.0,
+        pair_ranking_mode: str = "legacy",
+        event_time_width: int = 64,
+        event_time_dropout: float = 0.15,
+        event_time_loss_weight: float = 0.0,
+        recurrence_loss_weight: float = 0.0,
         **_: object,
     ):
         super().__init__()
@@ -331,8 +342,18 @@ class HACEDModel(nn.Module):
         self.num_classes = int(num_classes)
         self.hidden_dim = int(hidden_dim)
         self.prediction_head = str(prediction_head).strip().lower()
-        if self.prediction_head != "bce":
-            raise ValueError("HACED uses a masked multi-horizon BCE head.")
+        if self.prediction_head not in {"bce", "event_time"}:
+            raise ValueError("Unsupported HACED prediction head.")
+        if self.prediction_head == "event_time" and int(m1_feature_dim) < 7:
+            raise ValueError("Event-time head requires versioned M1 time features.")
+        self.event_time_loss_weight = float(event_time_loss_weight)
+        self.recurrence_loss_weight = float(recurrence_loss_weight)
+        if min(self.event_time_loss_weight, self.recurrence_loss_weight) < 0:
+            raise ValueError("Event-time/recurrence loss weights must be nonnegative.")
+        if self.prediction_head != "event_time" and (self.event_time_loss_weight or self.recurrence_loss_weight):
+            raise ValueError("Event-time losses require model.prediction_head=event_time.")
+        if self.prediction_head == "event_time" and (temporal_age_weight > 0 or historical_cf_weight > 0):
+            raise ValueError("Legacy counterfactual losses are not defined for the event-time head.")
         self.horizon_days = list(horizon_days or [7, 30, 90, 180, 365])
         if len(self.horizon_days) != self.num_classes:
             raise ValueError(
@@ -345,6 +366,15 @@ class HACEDModel(nn.Module):
         self.temporal_age_weight = float(temporal_age_weight)
         self.historical_cf_weight = float(historical_cf_weight)
         self.pair_ranking_weight = float(pair_ranking_weight)
+        self.pair_ranking_mode = str(pair_ranking_mode)
+        if self.pair_ranking_mode not in {"legacy", "context_logit"}:
+            raise ValueError("Invalid pair_ranking_mode.")
+        self.fusion_mode = str(fusion_mode)
+        self.modality_aux_weight = float(modality_aux_weight)
+        if self.fusion_mode not in {"legacy", "controlled"}:
+            raise ValueError("Invalid fusion_mode.")
+        if self.fusion_mode == "controlled" and not self.use_notes:
+            raise ValueError("Controlled fusion requires the note encoder.")
         self.gate_prior_weight = float(gate_prior_weight)
         self.decorrelation_weight = float(decorrelation_weight)
         self.smoothness_weight = float(smoothness_weight)
@@ -373,6 +403,10 @@ class HACEDModel(nn.Module):
             dropout=dropout,
             max_visits=max_visits,
         )
+
+        # Opt-in projection only: the legacy model has no new parameters and
+        # consumes no additional RNG draws when M1 is disabled.
+        self.m1_feature_dim = int(m1_feature_dim)
 
         if self.use_notes:
             self.note_enc = ClinicalNoteEncoder(
@@ -420,6 +454,20 @@ class HACEDModel(nn.Module):
         # It deliberately is not a parameter/buffer, so checkpoints trained before
         # this diagnostic remain fully compatible and ordinary training is unchanged.
         self.functional_ablation = "full"
+        # Shared initial weights and RNG stay identical across the M1 ablations.
+        self.m1_projection = None
+        if self.m1_feature_dim:
+            with torch.random.fork_rng(devices=[]):
+                self.m1_projection = nn.Linear(self.m1_feature_dim, embed_dim, bias=False)
+                nn.init.zeros_(self.m1_projection.weight)
+        self.controlled_fusion = None
+        if self.fusion_mode == "controlled":
+            with torch.random.fork_rng(devices=[]):
+                self.controlled_fusion = ControlledFusion(embed_dim, self.num_classes, note_modality_dropout)
+        self.event_time_head = None
+        if self.prediction_head == "event_time":
+            with torch.random.fork_rng(devices=[]):
+                self.event_time_head = EventTimeHead(hidden_dim, self.horizon_days, event_time_width, event_time_dropout)
 
     def set_functional_ablation(self, variant: str = "full") -> None:
         """Select an inference-only evidence-stream intervention.
@@ -690,6 +738,12 @@ class HACEDModel(nn.Module):
         return neg + self.hist_inv_weight * inv + self.hist_pos_weight * pos
 
     def _pair_ranking_loss(self, pred: dict[str, torch.Tensor], batch: dict) -> torch.Tensor:
+        if self.pair_ranking_mode == "context_logit":
+            if any(k not in batch for k in ("targets", "target_masks", "pair_context", "pair_patient_id")):
+                return pred["logits"].new_zeros(())
+            return context_pair_loss(pred["logits"], batch["targets"], batch["target_masks"],
+                                     batch["pair_context"], batch["pair_patient_id"],
+                                     self.pair_ranking_horizons)
         risk = pred["risk"]
         targets = batch.get("targets")
         masks = batch.get("target_masks")
@@ -803,10 +857,16 @@ class HACEDModel(nn.Module):
         )
         visit_mask = batch["visit_mask"].bool()
         visit_states = struct_out["visit_states"]
+        if self.m1_projection is not None:
+            features = batch.get("m1_features")
+            if features is None or features.shape != (*visit_states.shape[:2], self.m1_feature_dim):
+                raise ValueError("M1 checkpoint requires matching versioned clinical feature tensors.")
+            visit_states = visit_states + self.m1_projection(features) * visit_mask.unsqueeze(-1)
         structured_visit_states = visit_states
 
         note_ctx = None
         note_attn = None
+        fusion_data = None
         if self.use_notes and "note_ids" in batch:
             note_mask = batch["note_mask"]
             if note_mask.ndim == 4:
@@ -822,7 +882,18 @@ class HACEDModel(nn.Module):
                 )
             else:
                 note_ctx = self.note_attn_pool(visit_states, note_hidden, note_mask)
-            visit_states = visit_states + self.note_proj(note_ctx)
+            if self.controlled_fusion is None:
+                visit_states = visit_states + self.note_proj(note_ctx)
+
+        if self.controlled_fusion is not None:
+            present = torch.zeros_like(visit_mask)
+            text = torch.zeros_like(visit_states)
+            if note_ctx is not None:
+                present = note_mask.any(dim=-1)
+                text = self.note_proj(note_ctx)
+            visit_states, gate, s, t, available = self.controlled_fusion(
+                structured_visit_states, text, present, visit_mask)
+            fusion_data = (gate, s, t, available)
 
         visit_fused = self.visit_struct_proj(visit_states)
         base_weights = struct_out["fused_attention"].unsqueeze(-1) * visit_mask.unsqueeze(-1).float()
@@ -836,6 +907,7 @@ class HACEDModel(nn.Module):
             "note_ctx": note_ctx,
             "note_attn": note_attn,
             "note_hidden": note_hidden,
+            "fusion_data": fusion_data,
         }
 
     def forward(self, batch: dict, return_explanations: bool = False) -> dict:
@@ -872,6 +944,9 @@ class HACEDModel(nn.Module):
             hard_negative=hard_negative,
             has_any_note=has_any_note,
         )
+        if self.event_time_head is not None:
+            pred.update(self.event_time_head(visit_fused, pred["z_interval"], visit_mask,
+                                            recency_days, batch["m1_features"]))
 
         aged_visit_fused = None
         aged_base_state = None
@@ -907,6 +982,27 @@ class HACEDModel(nn.Module):
             batch=batch,
         )
 
+        fusion_data = encoded["fusion_data"]
+        if self.event_time_head is not None and "targets" in batch:
+            if self.event_time_loss_weight > 0:
+                if "interval_targets" not in batch or "interval_masks" not in batch:
+                    raise ValueError("Missing event-time supervision tensors.")
+                raw_aux["event_time_likelihood"] = event_time_likelihood(
+                    pred["event_time_logits"], batch["interval_targets"], batch["interval_masks"])
+                aux_weights["event_time_likelihood"] = self.event_time_loss_weight
+            if self.recurrence_loss_weight > 0:
+                last = visit_mask.sum(1).long() - 1
+                prior = batch["m1_features"][torch.arange(bsz, device=last.device), last, 6] > .5
+                raw_aux["recurrence_balanced"] = recurrence_balanced_loss(
+                    pred["logits"], batch["targets"], batch["target_masks"], prior,
+                    self.event_time_head.recurrence_weights)
+                aux_weights["recurrence_balanced"] = self.recurrence_loss_weight
+        if fusion_data is not None and self.modality_aux_weight > 0 and "targets" in batch:
+            _, s, t, available = fusion_data
+            raw_aux["modality_supervision"] = self.controlled_fusion.auxiliary_loss(
+                s, t, available, visit_mask, batch["targets"], batch["target_masks"])
+            aux_weights["modality_supervision"] = self.modality_aux_weight
+
         out = {
             "logits": pred["logits"],
             "probabilities": pred["probabilities"],
@@ -935,6 +1031,11 @@ class HACEDModel(nn.Module):
             "aux_loss_terms": raw_aux,
             "aux_loss_weights": aux_weights,
         }
+        if fusion_data is not None:
+            out["text_fusion_gate"] = fusion_data[0]
+        if self.event_time_head is not None:
+            for key in ("event_time_logits", "index_event_probability", "event_time_attention"):
+                out[key] = pred[key]
         if return_explanations:
             out["visit_states"] = visit_states
             out["visit_fused"] = visit_fused

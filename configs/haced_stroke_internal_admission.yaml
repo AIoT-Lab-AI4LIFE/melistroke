@@ -188,10 +188,10 @@ experiments:
       transfer_adapter:
         enabled: false
 
-  scratch_phobert:
+  scratch_phobert: &phobert_scratch
     run_name: HACED_Internal_Admission_PhoBERT_Scratch
     execution: train_from_scratch
-    data:
+    data: &phobert_data
       note_text_key: notes_vi
       notes_language: vi_original
       note_char_per_visit: null
@@ -209,3 +209,136 @@ experiments:
       init_checkpoint: null
       transfer_adapter:
         enabled: false
+
+  # M1 keeps the cohort, PhoBERT, loss and training budget unchanged.
+  # Run tools/audit_internal_m1.py once before starting these full runs.
+  m1_time:
+    <<: *phobert_scratch
+    run_name: HACED_Internal_Admission_PhoBERT_M1_TIME
+    data:
+      <<: *phobert_data
+      m1_features: time
+      m1_audit_json: results/haced/stroke_internal_admission_v3/m1_preflight/audit.json
+    cv:
+      fold_manifest_path: results/haced/stroke_internal_admission_v3/m1_preflight/folds.json
+
+  m1_time_struct: &m1_time_struct
+    <<: *phobert_scratch
+    run_name: HACED_Internal_Admission_PhoBERT_M1_TIME_STRUCT
+    data:
+      <<: *phobert_data
+      m1_features: time_struct
+      m1_audit_json: results/haced/stroke_internal_admission_v3/m1_preflight/audit.json
+    cv:
+      fold_manifest_path: results/haced/stroke_internal_admission_v3/m1_preflight/folds.json
+
+  # M2 is cumulative: STABLE -> FUSION -> PAIR. Keep M1 runs untouched.
+  # No target event or outcome-derived tag is a predictor feature.
+  m2_stable: &m2_stable
+    <<: *m1_time_struct
+    run_name: HACED_Internal_Admission_PhoBERT_M2_STABLE
+    cv:
+      fold_manifest_path: results/haced/stroke_internal_admission_v3/m1_preflight/folds.json
+      fold_seed_offset: 1000
+    training: &m2_training
+      batch_size: 2
+      num_workers: 2
+      persistent_workers: true
+      max_note_tokens: 256
+      max_note_chunks: 6
+      note_encoder_learning_rate: 0.000005
+      init_checkpoint: null
+      transfer_adapter: {enabled: false}
+      m2_enabled: true
+      gradient_accumulation_steps: 8
+      encoder_warmup_epochs: 2
+      pos_weight: null
+      pair_ranking_weight: 0.0
+      checkpoint_selection: ap_nll_guard
+      nll_guard_ratio: 1.05
+      export_logits: true
+      log_every_batches: 100
+
+  m2_fusion: &m2_fusion
+    <<: *m2_stable
+    run_name: HACED_Internal_Admission_PhoBERT_M2_FUSION
+    model: &m2_fusion_model
+      note_encoder_name: vinai/phobert-base-v2
+      note_encoder_trainable_layers: 2
+      note_word_segmenter: underthesea
+      fusion_mode: controlled
+      note_modality_dropout: 0.15
+    training: &m2_fusion_training
+      <<: *m2_training
+      modality_aux_weight: 0.1
+
+  m2_pair:
+    <<: *m2_fusion
+    run_name: HACED_Internal_Admission_PhoBERT_M2_PAIR
+    training:
+      <<: *m2_fusion_training
+      batch_sampler: context_horizon_pairs
+      pair_ranking_mode: context_logit
+      pair_ranking_weight: 0.01
+      pair_ranking_horizons: [0, 1, 2]
+
+  # Optional trained ablation: structured attention pooling without dual stream.
+  # This is NOT a claim to be a pure text-only or linear baseline.
+  m2_simple:
+    <<: *m2_fusion
+    run_name: HACED_Internal_Admission_PhoBERT_M2_SIMPLE
+    model:
+      <<: *m2_fusion_model
+      use_evidence_decomposition: false
+    training:
+      <<: *m2_fusion_training
+      gate_prior_weight: 0.0
+
+  # M2R: restore the M1 update budget before changing the predictor. Same
+  # patient folds and per-fold seeds across all three new experiments.
+  # No M1/M2 checkpoint or old output directory is overwritten.
+  m2r_control: &m2r_control
+    <<: *m1_time_struct
+    run_name: HACED_Internal_Admission_PhoBERT_M2R_CONTROL
+    cv:
+      fold_manifest_path: results/haced/stroke_internal_admission_v3/m1_preflight/folds.json
+      fold_seed_offset: 2000
+    training: &m2r_training
+      batch_size: 2
+      num_workers: 2
+      persistent_workers: true
+      max_note_tokens: 256
+      max_note_chunks: 6
+      note_encoder_learning_rate: 0.00001
+      init_checkpoint: null
+      transfer_adapter: {enabled: false}
+      m2_enabled: true
+      m2r_enabled: true
+      gradient_accumulation_steps: 1
+      encoder_warmup_epochs: 0
+      pos_weight: auto
+      pair_ranking_weight: 0.05
+      checkpoint_selection: ap_only
+      export_logits: true
+      log_every_batches: 100
+
+  m2r_event_time: &m2r_event_time
+    <<: *m2r_control
+    run_name: HACED_Internal_Admission_PhoBERT_M2R_EVENT_TIME
+    model:
+      note_encoder_name: vinai/phobert-base-v2
+      note_encoder_trainable_layers: 2
+      note_word_segmenter: underthesea
+      prediction_head: event_time
+      event_time_width: 64
+      event_time_dropout: 0.15
+    training: &m2r_event_training
+      <<: *m2r_training
+      event_time_loss_weight: 0.2
+
+  m2r_recurrence:
+    <<: *m2r_event_time
+    run_name: HACED_Internal_Admission_PhoBERT_M2R_RECURRENCE
+    training:
+      <<: *m2r_event_training
+      recurrence_loss_weight: 0.2

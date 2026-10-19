@@ -6,6 +6,84 @@ import numpy as np
 from torch.utils.data import Sampler
 
 
+class ContextHorizonPairBatchSampler(Sampler):
+    """One exposure per epoch; horizon-specific negatives within history strata.
+
+    Never consult the cohort-wide hard-negative tag. Pair members have distinct
+    patients and observed opposite labels for their selected horizon. Other
+    horizons may have different labels. Only train-fold arrays are supplied.
+    """
+    def __init__(self, labels, masks, contexts, patients, batch_size, horizons, seed=42):
+        self.y, self.m = np.asarray(labels), np.asarray(masks)
+        self.contexts, self.patients = np.asarray(contexts), np.asarray(patients).astype(str)
+        self.batch_size, self.horizons = int(batch_size), list(horizons)
+        self.seed, self.epoch = int(seed), 0
+        if (self.y.ndim != 2 or self.m.shape != self.y.shape or self.batch_size < 2
+                or self.contexts.shape != (len(self.y),) or self.patients.shape != (len(self.y),)
+                or not self.horizons or any(h < 0 or h >= self.y.shape[1] for h in self.horizons)):
+            raise ValueError("Invalid context pair sampler arrays/batch size/horizons.")
+        self._batches, self.stats = None, {}
+
+    def set_epoch(self, epoch):
+        self.epoch, self._batches = int(epoch), None
+
+    def _plan(self):
+        if self._batches is not None:
+            return self._batches
+        rng = np.random.default_rng(self.seed + self.epoch)
+        y, m = self.y, self.m > .5
+        used = np.zeros(len(y), dtype=bool)
+        pools = {(h, c): rng.permutation(np.flatnonzero(
+            (y[:, h] < .5) & m[:, h] & (self.contexts == c))).tolist()
+            for h in self.horizons for c in np.unique(self.contexts)}
+        anchors = np.flatnonzero(((y[:, self.horizons] > .5) & m[:, self.horizons]).any(1))
+        pairs, counts = [], {str(h): 0 for h in self.horizons}
+        for i in rng.permutation(anchors):
+            if used[i]:
+                continue
+            for h in rng.permutation(self.horizons):
+                if not (m[i, h] and y[i, h] > .5):
+                    continue
+                pool = pools[h, self.contexts[i]]
+                while pool and used[pool[-1]]:
+                    pool.pop()
+                at = next((k for k in range(len(pool) - 1, -1, -1)
+                           if not used[pool[k]] and self.patients[pool[k]] != self.patients[i]), None)
+                if at is not None:
+                    j = pool.pop(at)
+                    used[i] = used[j] = True
+                    pairs.append([int(i), int(j)])
+                    counts[str(h)] += 1
+                    break
+        # Keep pair members together without creating extra singleton batches
+        # merely because a singleton was encountered before a full pair.
+        singles = rng.permutation(np.flatnonzero(~used)).tolist()
+        pair_count = len(pairs)
+        rng.shuffle(pairs)
+        batches = []
+        while pairs:
+            current = []
+            while pairs and len(current) + 2 <= self.batch_size:
+                current.extend(pairs.pop())
+            while singles and len(current) < self.batch_size:
+                current.append(int(singles.pop()))
+            batches.append(current)
+        while singles:
+            batches.append([int(i) for i in singles[:self.batch_size]])
+            singles = singles[self.batch_size:]
+        rng.shuffle(batches)
+        self._batches = batches
+        self.stats = {"samples": len(y), "pairs": pair_count, "pairs_by_horizon": counts,
+                      "batches": len(batches), "exposures_per_sample": 1}
+        return batches
+
+    def __iter__(self):
+        return iter(self._plan())
+
+    def __len__(self):
+        return len(self._plan())
+
+
 class HardNegativePairBatchSampler(Sampler):
     """Pair observed positives with hard negatives, without oversampling.
 

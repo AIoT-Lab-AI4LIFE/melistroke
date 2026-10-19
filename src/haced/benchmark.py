@@ -7,6 +7,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+import random
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -15,6 +16,10 @@ import pandas as pd
 import torch
 from torch.optim import AdamW
 from torch.utils.data import DataLoader, Dataset
+
+from src.haced.clinical_features import (
+    build_features, check_contract, days, feature_names, m1_mode, number, timestamp, validate_stats,
+)
 
 from src.haced.data import (
     CANONICAL_RACE_CATEGORIES,
@@ -40,7 +45,9 @@ from src.haced.metrics import (
     probability_columns,
 )
 from src.haced.model import HACEDModel
-from src.haced.sampling import HardNegativePairBatchSampler
+from src.haced.sampling import HardNegativePairBatchSampler, ContextHorizonPairBatchSampler
+from src.haced.m2 import GuardedAPSelector, accumulation_batches, history_context, null_logits, proper_nll
+from src.haced.event_time import fit_event_time_contract, interval_supervision
 
 
 DUMMY_RATIONALE = "No clinical reasoning available."
@@ -724,8 +731,19 @@ class HACEDDataset(Dataset):
         icd_source_prefix_size: int | None = None,
         activate_other_for_residual_icd: bool = False,
         hard_negative_candidates: np.ndarray | None = None,
+        m1_features: str = "off",
+        m1_stats: dict | None = None,
+        pair_context_features: bool = False,
+        event_time_supervision: bool = False,
     ):
         self.records = records
+        self.m1_features = str(m1_features)
+        self.m1_feature_names = feature_names(self.m1_features, lab_names)
+        self.m1_stats = m1_stats
+        self.pair_context_features = bool(pair_context_features)
+        self.event_time_supervision = bool(event_time_supervision)
+        if self.m1_features == "time_struct":
+            validate_stats(m1_stats or {})
         self.labels = np.asarray(labels)
         if self.labels.ndim == 1:
             self.labels = self.labels.astype(np.int64)
@@ -788,6 +806,8 @@ class HACEDDataset(Dataset):
         # windows hours apart, where a day-resolution gap quantises to 0/1 and
         # destroys the temporal signal the acute stream depends on.
         self.time_unit = str(time_unit).strip().lower()
+        if self.m1_features != "off" and self.time_unit != "days":
+            raise ValueError("M1 currently supports day-based admission cohorts only.")
         if self.time_unit not in {"days", "hours"}:
             raise ValueError(
                 f"Unsupported time_unit='{time_unit}'. Choose from {{'days', 'hours'}}."
@@ -891,6 +911,23 @@ class HACEDDataset(Dataset):
                     dt_reverse[i, 0] = float(gap_default * (nv - 1 - i))
 
         demo = _build_demo_vector(visits[-1] if visits else {})
+        m1_array = None
+        if self.m1_features != "off":
+            extra, index = build_features(
+                p, visits, self.m1_features, self.m1_stats, list(self.lab_name2idx), self.lab_std,
+            )
+            m1_array = np.zeros((t_max, len(self.m1_feature_names)), dtype=np.float32)
+            m1_array[:nv] = extra
+            # Keep fractional days and anchor recency to the requested index,
+            # not the last historical encounter. Legacy tensors stay untouched.
+            for i, visit in enumerate(visits):
+                dt_reverse[i, 0] = days(index, timestamp(visit[self.visit_time_key]))
+                if i:
+                    dt_forward[i, 0] = days(timestamp(visit[self.visit_time_key]),
+                                             timestamp(visits[i - 1][self.visit_time_key]))
+            age = number((visits[-1].get("demographics") or {}).get("age"))
+            if age is not None and 0 <= age <= 120:
+                demo[0] = (age + days(index, timestamp(visits[-1]["admit_time"])) / 365.25) / 100.
         if self.labels.ndim == 1:
             target = np.array([self.labels[idx]], dtype=np.float32)
             target_mask = np.ones_like(target, dtype=np.float32)
@@ -959,6 +996,15 @@ class HACEDDataset(Dataset):
                     note_char_per_visit=self.note_char_per_visit,
                     note_text_key=self.note_text_key,
                 )
+        if m1_array is not None:
+            sample["m1_features"] = torch.from_numpy(m1_array)
+        if self.pair_context_features:
+            sample["pair_context"] = torch.tensor(history_context(p, self.max_visits))
+            sample["pair_patient_id"] = patient_id
+        if self.event_time_supervision:
+            interval_y, interval_m = interval_supervision(p, target, target_mask, self.horizon_days)
+            sample["interval_targets"] = torch.from_numpy(interval_y)
+            sample["interval_masks"] = torch.from_numpy(interval_m)
         return sample
 
 
@@ -1038,6 +1084,14 @@ def make_collate(
             "recent_acute_indicator": torch.stack([sample["recent_acute_indicator"] for sample in batch]),
             "has_any_note": torch.stack([sample["has_any_note"] for sample in batch]),
         }
+        if "m1_features" in batch[0]:
+            out["m1_features"] = torch.stack([sample["m1_features"] for sample in batch])
+        if "pair_context" in batch[0]:
+            out["pair_context"] = torch.stack([sample["pair_context"] for sample in batch])
+            out["pair_patient_id"] = [sample["pair_patient_id"] for sample in batch]
+        if "interval_targets" in batch[0]:
+            out["interval_targets"] = torch.stack([sample["interval_targets"] for sample in batch])
+            out["interval_masks"] = torch.stack([sample["interval_masks"] for sample in batch])
         texts = [sample["rationale_text"] for sample in batch]
         enc = tokenizer(
             texts,
@@ -1144,6 +1198,19 @@ class HACEDTrainer:
         os.makedirs(self.pred_dir, exist_ok=True)
         os.makedirs(self.res_dir, exist_ok=True)
 
+        self.event_time_contract = None
+        if getattr(self.model, "event_time_head", None) is not None:
+            self.event_time_contract = fit_event_time_contract(train_ds, self.model.horizon_days)
+            self.model.event_time_head.initialize_from_train(self.event_time_contract)
+            from src.haced.clinical_features import file_sha, save_json
+            save_json(Path(self.res_dir) / f"event_time_contract_fold_{self.fold_id}.json", {
+                **self.event_time_contract,
+                "cohort_sha256": file_sha(config["data"]["patients_jsonl"]),
+                "train_idx": train_ds.meta_idx.tolist(),
+            })
+            self.logger.info(f"Event-time TRAIN support={self.event_time_contract['observed']} | "
+                             f"positive={self.event_time_contract['positive']}")
+
         self.batch_size = int(train_cfg["batch_size"])
         self.epochs = int(train_cfg["epochs"])
         self.patience = int(train_cfg.get("early_stopping_patience", train_cfg.get("patience", 5)))
@@ -1208,11 +1275,58 @@ class HACEDTrainer:
         self.start_epoch = 0
         self.patience_counter = 0
         self.resume_path = train_cfg.get("resume_path")
+        self.m2_enabled = bool(train_cfg.get("m2_enabled", False))
+        self.accumulation_steps = int(train_cfg.get("gradient_accumulation_steps", 1))
+        self.encoder_warmup_epochs = int(train_cfg.get("encoder_warmup_epochs", 0))
+        if self.accumulation_steps < 1 or self.encoder_warmup_epochs < 0:
+            raise ValueError("Invalid accumulation steps/warmup epochs.")
+        self._encoder_params = [] if getattr(model, "note_enc", None) is None else [
+            p for p in model.note_enc.model.parameters() if p.requires_grad]
+        self.selector = None
+        self.null_val_nll = None
+        if train_cfg.get("checkpoint_selection") == "ap_nll_guard":
+            z = np.broadcast_to(null_logits(train_ds.labels, train_ds.label_masks), val_ds.labels.shape)
+            self.null_val_nll = proper_nll(z, val_ds.labels, val_ds.label_masks)
+            self.selector = GuardedAPSelector(self.null_val_nll * float(train_cfg.get("nll_guard_ratio", 1.05)))
+        self.m2_protocol = None
+        if self.m2_enabled:
+            self.m2_protocol = {"version": "haced_m2_v1", "training": {
+                k: v for k, v in train_cfg.items() if k not in {
+                    "resume_path", "log_every_batches", "num_workers", "persistent_workers", "device"}},
+                "loss": dict(config.get("loss", {})), "fold_seed_offset": config["cv"].get("fold_seed_offset")}
+            if train_cfg.get("m2r_enabled"):
+                # M2R protocols also protect non-parameter architectural flags
+                # and fitted TRAIN-only event-time statistics on resume.
+                self.m2_protocol.update(model=dict(config["model"]), event_time=self.event_time_contract)
+
+    def _set_encoder_phase(self, epoch):
+        if not self._encoder_params or not self.encoder_warmup_epochs:
+            return
+        frozen = epoch < self.encoder_warmup_epochs
+        for p in self._encoder_params:
+            p.requires_grad_(not frozen)
+        self.model.note_enc.freeze = frozen
+        self.model.note_enc.train(self.model.training)
 
     def _get_loader(self, dataset, shuffle: bool = False):
         strategy = str(self.cfg["training"].get("batch_sampler", "random")).lower()
-        if strategy not in {"random", "hard_negative_pairs"}:
+        if strategy not in {"random", "hard_negative_pairs", "context_horizon_pairs"}:
             raise ValueError(f"Unsupported training.batch_sampler={strategy!r}.")
+        if shuffle and dataset is self.train_ds and strategy == "context_horizon_pairs":
+            if not dataset.pair_context_features or self.model.pair_ranking_mode != "context_logit":
+                raise ValueError("context_horizon_pairs requires context_logit loss/metadata.")
+            sampler = ContextHorizonPairBatchSampler(
+                dataset.labels, dataset.label_masks,
+                [history_context(r, dataset.max_visits) for r in dataset.records],
+                [r["patient_id"] for r in dataset.records], self.batch_size,
+                self.model.pair_ranking_horizons,
+                seed=int(self.cfg["cv"].get("random_state", 42)) + self.fold_id - 1)
+            len(sampler)
+            self.logger.info(f"Context/horizon pairs | {sampler.stats}")
+            return DataLoader(dataset, batch_sampler=sampler, num_workers=self.num_workers,
+                              pin_memory=self.device.type == "cuda", collate_fn=self.collate_fn,
+                              persistent_workers=bool(self.cfg["training"].get("persistent_workers", False))
+                              and self.num_workers > 0)
         if shuffle and dataset is self.train_ds and strategy == "hard_negative_pairs":
             if not isinstance(self.model, HACEDModel):
                 raise ValueError("hard_negative_pairs requires HACED.")
@@ -1289,7 +1403,19 @@ class HACEDTrainer:
             self.logger.warning(f"Checkpoint at {path} has no 'model' key; skipping resume.")
             return
 
-        missing, unexpected = self.model.load_state_dict(ckpt["model"], strict=False)
+        if self.m2_enabled:
+            if ckpt.get("m2_protocol") != self.m2_protocol:
+                raise ValueError("M2 resume training protocol changed; use a new run instead.")
+            if "optimizer" not in ckpt or "scheduler" not in ckpt or "rng_state" not in ckpt:
+                raise ValueError("Exact M2 resume needs the last checkpoint, not best weights only.")
+            if self.selector is not None:
+                self.selector.load_state_dict(ckpt["selector"])
+
+        if self.train_ds.m1_features != "off":
+            check_contract(ckpt.get("m1_contract"), self.train_ds.m1_provenance)
+        missing, unexpected = self.model.load_state_dict(
+            ckpt["model"], strict=self.train_ds.m1_features != "off",
+        )
         if missing:
             self.logger.warning(f"Resume: missing keys ({len(missing)}) first={missing[:3]}")
         if unexpected:
@@ -1301,6 +1427,8 @@ class HACEDTrainer:
                 self.optimizer.load_state_dict(ckpt["optimizer"])
                 optimizer_restored = True
             except Exception as exc:
+                if self.m2_enabled:
+                    raise
                 self.logger.warning(f"Resume: could not restore optimizer state ({exc}); continuing with fresh optimizer.")
         scheduler_restored = False
         if "scheduler" in ckpt:
@@ -1308,6 +1436,8 @@ class HACEDTrainer:
                 self.scheduler.load_state_dict(ckpt["scheduler"])
                 scheduler_restored = True
             except Exception as exc:
+                if self.m2_enabled:
+                    raise
                 self.logger.warning(f"Resume: could not restore scheduler state ({exc}); continuing with fresh scheduler.")
 
         last_epoch = int(ckpt.get("epoch", -1))
@@ -1318,6 +1448,8 @@ class HACEDTrainer:
             "model": ckpt["model"],
             "metrics": metrics,
         }
+        if self.train_ds.m1_features != "off":
+            self.best_state.setdefault("m1_contract", ckpt["m1_contract"])
         best_metrics = (self.best_state or {}).get("metrics") or metrics
         try:
             self.best_score = float(ckpt.get("best_score", metrics_for_selection(best_metrics, self.selection_metric)))
@@ -1325,6 +1457,13 @@ class HACEDTrainer:
             self.best_score = -1.0
         self.history = list(ckpt.get("history") or [])
         self.patience_counter = int(ckpt.get("patience_counter", 0))
+        if self.m2_enabled:
+            rng = ckpt["rng_state"]
+            random.setstate(rng["python"])
+            np.random.set_state(rng["numpy"])
+            torch.set_rng_state(rng["torch"].cpu())
+            if self.device.type == "cuda" and rng["cuda"] is not None:
+                torch.cuda.set_rng_state_all([s.cpu() for s in rng["cuda"]])
         self.logger.info(
             f"Resumed from {path} | next_epoch={self.start_epoch} | "
             f"best_score={self.best_score:.4f} | history_len={len(self.history)} | "
@@ -1346,6 +1485,14 @@ class HACEDTrainer:
                 "metrics": val_metrics,
                 "selection_metric": self.selection_metric,
                 "horizon_keys": self.horizon_keys,
+                "m1_contract": getattr(self.train_ds, "m1_provenance", None),
+                **({"event_time_contract": self.event_time_contract} if self.event_time_contract else {}),
+                **({"m2_protocol": self.m2_protocol,
+                    "selector": self.selector.state_dict() if self.selector else None,
+                    "rng_state": {"python": random.getstate(), "numpy": np.random.get_state(),
+                                  "torch": torch.get_rng_state(),
+                                  "cuda": torch.cuda.get_rng_state_all() if self.device.type == "cuda" else None}}
+                   if self.m2_enabled else {}),
             },
             path,
         )
@@ -1380,9 +1527,9 @@ class HACEDTrainer:
             f"val={len(self.val_ds)} | selection={self.selection_metric}"
         )
         self._try_resume()
-        if self.start_epoch >= self.epochs:
+        if self.start_epoch >= self.epochs or (self.m2_enabled and self.patience_counter >= self.patience):
             self.logger.info(
-                f"Resume checkpoint already reached epoch {self.start_epoch}; "
+                f"Resume checkpoint reached epoch {self.start_epoch} or early stopping; "
                 f"configured epochs={self.epochs}. Nothing left to train."
             )
             if self.best_state:
@@ -1395,13 +1542,19 @@ class HACEDTrainer:
         for epoch in range(self.start_epoch, self.epochs):
             if hasattr(train_loader.batch_sampler, "set_epoch"):
                 train_loader.batch_sampler.set_epoch(epoch)
+                if self.m2_enabled:
+                    len(train_loader.batch_sampler)
+                    self.logger.info(f"Pair epoch {epoch}: {getattr(train_loader.batch_sampler, 'stats', {})}")
             self.model.train()
+            self._set_encoder_phase(epoch)
             total = cls = aux = align = 0.0
             num_batches = 0
             pair_batches = 0
             pair_loss_total = 0.0
+            event_loss_total = recurrence_loss_total = 0.0
+            optimizer_steps = 0
             epoch_started = time.perf_counter()
-            for batch in train_loader:
+            for batch, micro_weight, window_start, window_end in accumulation_batches(train_loader, self.accumulation_steps):
                 batch = self._move_batch(batch)
                 if epoch == self.start_epoch and num_batches == 0:
                     msg = [
@@ -1411,32 +1564,39 @@ class HACEDTrainer:
                     if "note_ids" in batch:
                         msg.append(f"note_ids={tuple(batch['note_ids'].shape)}")
                     self.logger.info(" | ".join(msg))
-                self.optimizer.zero_grad()
+                if window_start:
+                    self.optimizer.zero_grad(set_to_none=True)
                 out = self.model(batch)
                 losses = self._compute_loss(out, batch)
                 if not bool(torch.isfinite(losses["total"])):
                     raise FloatingPointError(f"Nonfinite training loss at epoch={epoch}, batch={num_batches}.")
                 pair_value = losses.get("aux_hard_negative_pair")
+                if "aux_event_time_likelihood" in losses:
+                    event_loss_total += float(losses["aux_event_time_likelihood"].detach())
+                if "aux_recurrence_balanced" in losses:
+                    recurrence_loss_total += float(losses["aux_recurrence_balanced"].detach())
                 if pair_value is not None:
                     pair_batches += int(float(pair_value.detach()) > 0)
                     pair_loss_total += float(pair_value.detach())
-                losses["total"].backward()
+                (losses["total"] * micro_weight).backward()
                 # A finite forward loss can still yield nonfinite gradients.
                 # Reject them before clipping/AdamW can corrupt the weights.
-                try:
-                    torch.nn.utils.clip_grad_norm_(
-                        self.model.parameters(),
-                        self.grad_clip if self.grad_clip > 0 else float("inf"),
-                        error_if_nonfinite=True,
-                    )
-                except RuntimeError as exc:
-                    if "non-finite" not in str(exc):
-                        raise
-                    raise FloatingPointError(
-                        f"Nonfinite training gradients at epoch={epoch}, batch={num_batches}; "
-                        "optimizer step was not applied."
-                    ) from exc
-                self.optimizer.step()
+                if window_end:
+                    try:
+                        torch.nn.utils.clip_grad_norm_(
+                            self.model.parameters(),
+                            self.grad_clip if self.grad_clip > 0 else float("inf"),
+                            error_if_nonfinite=True,
+                        )
+                    except RuntimeError as exc:
+                        if "non-finite" not in str(exc):
+                            raise
+                        raise FloatingPointError(
+                            f"Nonfinite training gradients at epoch={epoch}, batch={num_batches}; "
+                            "optimizer step was not applied."
+                        ) from exc
+                    self.optimizer.step()
+                    optimizer_steps += 1
                 total += float(losses["total"].item())
                 cls += float(losses["cls"].item())
                 align += float(losses["align"].item())
@@ -1455,6 +1615,8 @@ class HACEDTrainer:
             train_loss = total / max(num_batches, 1)
             val_metrics, val_loss = self.evaluate(val_loader)
             score = metrics_for_selection(val_metrics, self.selection_metric)
+            improved = (self.selector.consider(score, val_metrics["macro"]["macro_NLL"])
+                        if self.selector else score > self.best_score)
             self.history.append(
                 {
                     "epoch": epoch,
@@ -1464,6 +1626,15 @@ class HACEDTrainer:
                     "train_aux": aux / max(num_batches, 1),
                     "train_hard_negative_pair": pair_loss_total / max(num_batches, 1),
                     "train_hard_negative_pair_batches": pair_batches,
+                    **({"train_event_time_likelihood": event_loss_total / max(num_batches, 1),
+                        "train_recurrence_balanced": recurrence_loss_total / max(num_batches, 1)}
+                       if self.cfg["training"].get("m2r_enabled") else {}),
+                    **({"optimizer_steps": optimizer_steps,
+                        "encoder_frozen": epoch < self.encoder_warmup_epochs,
+                        "null_val_NLL": self.null_val_nll,
+                        "nll_limit": self.selector.limit if self.selector else None,
+                        "checkpoint_qualified": self.selector.qualified if self.selector else None,
+                        "checkpoint_updated": improved} if self.m2_enabled else {}),
                     "val_loss": val_loss,
                     **val_metrics["macro"],
                 }
@@ -1473,13 +1644,24 @@ class HACEDTrainer:
                 f"val={val_loss:.4f} macro_AUPRC={val_metrics['macro']['macro_AUPRC']:.4f} "
                 f"macro_AUC={val_metrics['macro']['macro_AUC']:.4f}"
             )
-            if score > self.best_score:
+            if self.m2_enabled:
+                self.logger.info(f"M2 | NLL={val_metrics['macro']['macro_NLL']:.4f} | "
+                                 f"guard={self.selector.limit if self.selector else None} | "
+                                 f"selected={improved} | optimizer_steps={optimizer_steps}")
+            if improved:
                 self.best_score = score
                 self.best_state = {
                     "epoch": epoch,
                     "model": self._snapshot_model_state(),
                     "metrics": val_metrics,
                 }
+                if self.train_ds.m1_features != "off":
+                    self.best_state["m1_contract"] = self.train_ds.m1_provenance
+                if self.m2_enabled:
+                    self.best_state["m2_protocol"] = self.m2_protocol
+                    self.best_state["selector"] = self.selector.state_dict() if self.selector else None
+                if self.event_time_contract is not None:
+                    self.best_state["event_time_contract"] = self.event_time_contract
                 self._save_checkpoint()
                 patience_counter = 0
             else:
@@ -1490,6 +1672,11 @@ class HACEDTrainer:
                 break
         if self.best_state:
             self.model.load_state_dict(self.best_state["model"])
+        if self.selector is not None and not self.selector.qualified:
+            self.logger.warning(
+                "No epoch satisfied the validation NLL guard; using the lowest-NLL fallback. "
+                "This checkpoint is not a guarded-selection success."
+            )
         self._save_history()
         return self.best_score
 
@@ -1498,6 +1685,7 @@ class HACEDTrainer:
         self.model.eval()
         total_loss = 0.0
         all_scores, all_labels, all_masks = [], [], []
+        all_logits = []
         progress_every = int((self.cfg.get("_evaluation", {}) or {}).get(
             "log_every_batches", self.cfg.get("training", {}).get("log_every_batches", 0)
         ))
@@ -1512,6 +1700,8 @@ class HACEDTrainer:
             all_scores.append(probs.cpu().numpy())
             all_labels.append(batch["targets"].cpu().numpy())
             all_masks.append(batch["target_masks"].cpu().numpy())
+            if self.m2_enabled:
+                all_logits.append(out["logits"].cpu().numpy())
             if progress_every > 0 and batch_idx % progress_every == 0:
                 total_batches = len(loader) if hasattr(loader, "__len__") else "?"
                 self.logger.info(
@@ -1522,6 +1712,8 @@ class HACEDTrainer:
         labels = np.vstack(all_labels) if all_labels else np.zeros_like(scores)
         masks = np.vstack(all_masks) if all_masks else np.zeros_like(scores)
         metrics = compute_multihorizon_metrics(labels, masks, scores, self.horizon_keys, threshold=self.threshold)
+        if all_logits:
+            metrics["macro"]["macro_NLL"] = proper_nll(np.vstack(all_logits), labels, masks)
         return metrics, total_loss / max(len(loader), 1)
 
     @torch.no_grad()
@@ -1529,6 +1721,10 @@ class HACEDTrainer:
         self.model.eval()
         all_scores, all_labels, all_masks, all_idxs = [], [], [], []
         all_hazards, all_gates, all_pmfs = [], [], []
+        all_logits, all_text_gates = [], []
+        all_atom, all_event_logits = [], []
+        export_logits = bool(self.cfg["training"].get("export_logits", False) or
+                             (self.cfg.get("_evaluation", {}) or {}).get("export_logits", False))
         progress_every = int((self.cfg.get("_evaluation", {}) or {}).get(
             "log_every_batches", self.cfg.get("training", {}).get("log_every_batches", 0)
         ))
@@ -1542,6 +1738,15 @@ class HACEDTrainer:
             all_labels.append(batch["targets"].cpu().numpy())
             all_masks.append(batch["target_masks"].cpu().numpy())
             all_idxs.extend(batch["idx"].cpu().numpy().astype(np.int64).tolist())
+            if export_logits:
+                all_logits.append(out["logits"].cpu().numpy())
+            if "event_time_logits" in out:
+                all_event_logits.append(out["event_time_logits"].cpu().numpy())
+                all_atom.append(out["index_event_probability"].cpu().numpy())
+            if "text_fusion_gate" in out:
+                mask = batch["visit_mask"].float()
+                gate = (out["text_fusion_gate"] * mask).sum(1) / mask.sum(1).clamp_min(1)
+                all_text_gates.append(gate.cpu().numpy())
             if "interval_hazard" in out:
                 all_hazards.append(out["interval_hazard"].cpu().numpy())
             if "stream_gate" in out:
@@ -1569,6 +1774,17 @@ class HACEDTrainer:
             hazards = np.vstack(all_hazards)
             for h, key in enumerate(self.horizon_keys):
                 df[f"hazard_{key}"] = hazards[:, h].astype(np.float32)
+        if all_logits:
+            for h, key in enumerate(self.horizon_keys):
+                df[f"logit_{key}"] = np.vstack(all_logits)[:, h]
+        if all_text_gates:
+            df["mean_text_fusion_gate"] = np.concatenate(all_text_gates)
+        if all_atom:
+            df["prob_index_event"] = np.concatenate(all_atom)
+            event_logits = np.vstack(all_event_logits)
+            df["logit_index_event"] = event_logits[:, 0]
+            for h, key in enumerate(self.horizon_keys):
+                df[f"conditional_logit_{key}"] = event_logits[:, h + 1]
         if all_gates:
             gates = np.vstack(all_gates)
             for h, key in enumerate(self.horizon_keys):
@@ -1604,6 +1820,8 @@ def build_haced_model(
         raise ValueError("This package exposes only model.type='haced'.")
 
     num_classes = int(output_dim if output_dim is not None else model_cfg.get("num_classes", 5))
+    if model_cfg.get("fusion_mode") == "controlled" and model_cfg.get("note_mode", "patient") != "visit":
+        raise ValueError("Controlled fusion requires model.note_mode='visit'.")
     return HACEDModel(
         num_icd_codes=num_icd_codes,
         num_lab_items=num_lab_items,
@@ -1622,7 +1840,7 @@ def build_haced_model(
         transformer_layers=int(model_cfg.get("transformer_layers", 1)),
         use_rationale=bool(config.get("rationale", {}).get("enabled", False)),
         horizon_days=resolve_horizon_values(config),
-        prediction_head="bce",
+        prediction_head=str(model_cfg.get("prediction_head", "bce")),
         hist_feature_dim=int(model_cfg.get("hist_feature_dim", len(TARGET_LIKE_FEATURE_NAMES))),
         use_evidence_decomposition=bool(model_cfg.get("use_evidence_decomposition", True)),
         use_chronic_stream=bool(model_cfg.get("use_chronic_stream", True)),
@@ -1638,6 +1856,15 @@ def build_haced_model(
         pair_margin=float(config["training"].get("pair_margin", 0.02)),
         pair_ranking_horizons=config["training"].get("pair_ranking_horizons", "all"),
         pretrained_kwargs=dict(model_cfg.get("pretrained_kwargs", {}) or {}),
+        m1_feature_dim=len(feature_names(m1_mode(config), config["data"].get("lab_names", []))),
+        fusion_mode=str(model_cfg.get("fusion_mode", "legacy")),
+        note_modality_dropout=float(model_cfg.get("note_modality_dropout", 0.15)),
+        modality_aux_weight=float(config["training"].get("modality_aux_weight", 0.0)),
+        pair_ranking_mode=str(config["training"].get("pair_ranking_mode", "legacy")),
+        event_time_width=int(model_cfg.get("event_time_width", 64)),
+        event_time_dropout=float(model_cfg.get("event_time_dropout", .15)),
+        event_time_loss_weight=float(config["training"].get("event_time_loss_weight", 0.0)),
+        recurrence_loss_weight=float(config["training"].get("recurrence_loss_weight", 0.0)),
     )
 
 def _build_demo_vector(visit: dict) -> np.ndarray:

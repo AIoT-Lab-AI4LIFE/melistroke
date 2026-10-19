@@ -74,6 +74,9 @@ from src.haced.benchmark import (  # noqa: E402
     select_records_view,
 )
 from src.haced.cv import iter_grouped_cv_splits as iter_haced_cv_splits  # noqa: E402
+from src.haced.clinical_features import (  # noqa: E402
+    dataset_kwargs as m1_dataset_kwargs, feature_names as m1_feature_names, m1_mode, file_sha,
+)
 from src.haced.multihorizon import (  # noqa: E402
     compute_pos_weight as compute_haced_pos_weight,
     resolve_horizon_keys as resolve_haced_horizon_keys,
@@ -716,10 +719,45 @@ def _find_haced_fold(
         strategy=str(config["cv"].get("strategy", "fixed_split")),
         split_path=config["cv"].get("split_path"),
         masks=masks if strategy == "stratified_grouped" else None,
+        fold_manifest_path=(config["cv"].get("fold_manifest_path")
+                            if n_folds > 1 and not config.get("data", {}).get("max_samples") else None),
     ):
         if fold.fold_id == int(fold_id):
             return fold, n_folds
     raise ValueError(f"Fold {fold_id} was not produced by the configured HACED CV splitter.")
+
+
+def _m1_checkpoint_dataset_kwargs(config, fold, bundle, checkpoint_path, output_dir, lab_mean, lab_std):
+    if m1_mode(config) == "off":
+        return {}
+    path = checkpoint_path or _default_checkpoint_path(output_dir, "haced", fold.fold_id)
+    saved = _torch_load(Path(path), map_location="cpu").get("m1_contract")
+    if not saved or saved.get("mode") != m1_mode(config):
+        raise ValueError("M1 evaluation requires an M1 checkpoint with matching input contract.")
+    if saved.get("cohort_sha256") != file_sha(config["data"]["patients_jsonl"]):
+        raise ValueError("M1 evaluation cohort changed.")
+    if saved.get("feature_names") != m1_feature_names(m1_mode(config), bundle.lab_names):
+        raise ValueError("M1 evaluation feature order changed.")
+    if saved.get("icd_codes") != bundle.icd_codes or saved.get("include_icd_other_bucket") != bundle.include_icd_other_bucket:
+        raise ValueError("M1 evaluation ICD vocabulary/order changed.")
+    for part in ("train", "val", "test"):
+        if saved[f"{part}_idx"] != getattr(fold, f"{part}_idx").tolist():
+            raise ValueError("M1 evaluation fold membership changed.")
+    if not np.allclose(saved["lab_mean"], lab_mean) or not np.allclose(saved["lab_std"], lab_std):
+        raise ValueError("M1 evaluation lab statistics changed.")
+    for key in ("note_text_key", "note_sources", "time_unit", "visit_time_key", "max_visits"):
+        if saved["config"]["data"].get(key) != config["data"].get(key):
+            raise ValueError(f"M1 evaluation input contract changed: {key}")
+    for key in ("note_encoder_name", "note_word_segmenter"):
+        if saved["config"]["model"].get(key) != config["model"].get(key):
+            raise ValueError(f"M1 evaluation text encoder contract changed: {key}")
+    for key in ("max_note_tokens", "max_note_chunks"):
+        if saved["config"]["training"].get(key) != config["training"].get(key):
+            raise ValueError(f"M1 evaluation tokenization changed: {key}")
+    if config.get("training", {}).get("m2r_enabled"):
+        if saved["config"]["model"] != config["model"] or saved["config"]["task"] != config["task"]:
+            raise ValueError("M2R evaluation architecture/time contract changed.")
+    return m1_dataset_kwargs(config, [], stats=saved["vital_stats"])
 
 
 def evaluate_haced_fold(
@@ -831,6 +869,7 @@ def evaluate_haced_fold(
             config.get("data", {}).get("activate_other_for_residual_icd", False)
         ),
         note_text_key=str(config.get("data", {}).get("note_text_key", "notes")),
+        **_m1_checkpoint_dataset_kwargs(config, fold, bundle, checkpoint_path, output_dir, lab_mean, lab_std),
     )
     train_ds = HACEDDataset(
         records=train_records,
@@ -881,6 +920,9 @@ def evaluate_haced_fold(
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 
     checkpoint = _torch_load(checkpoint_path, map_location=trainer.device)
+    if config.get("model", {}).get("prediction_head") == "event_time":
+        if checkpoint.get("event_time_contract") != trainer.event_time_contract:
+            raise ValueError("M2R evaluation TRAIN event-time contract changed.")
     compatibility = load_haced_checkpoint(
         trainer.model,
         checkpoint,
@@ -910,13 +952,13 @@ def evaluate_haced_fold(
             )
             logger.info("Saved validation metrics from checkpoint.")
 
-    # Validation inference is used only to select thresholds. Keep those
+    if prediction_output_dir is not None:
+        prediction_output_dir.mkdir(parents=True, exist_ok=True)
+        trainer.pred_dir = str(prediction_output_dir)
+    # Validation inference is used only to select thresholds/calibration. Keep those
     # predictions separate from the untouched outer-test predictions.
     if prediction_partition == "val":
         val_loader = trainer._get_loader(val_ds, shuffle=False)
-        if prediction_output_dir is not None:
-            prediction_output_dir.mkdir(parents=True, exist_ok=True)
-            trainer.pred_dir = str(prediction_output_dir)
         trainer.save_predictions(val_loader, meta_df)
         logger.info(
             f"Saved validation predictions under: {trainer.pred_dir} "
