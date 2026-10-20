@@ -112,7 +112,8 @@ mimic-iv/
 *.tar
 *.tar.gz
 *.7z
-tests/
+tests/*
+!tests/test_bachmai_analysis.py
 tmp/
 .env
 TEE4EHR/
