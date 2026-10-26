@@ -75,18 +75,21 @@ def main() -> None:
             if job is None:
                 time.sleep(2)
                 continue
+            job_store = store.for_tenant(job["tenant_id"])
+            job_service = AssessmentService(predictor, job_store, service.model_version_id)
             try:
-                result = process_job(job, service)
-                store.finish_job(job["id"], result)
+                result = process_job(job, job_service)
+                job_store.finish_job(job["id"], result)
             except Exception as exc:
-                LOG.exception("Job %s failed", job["id"])
+                LOG.error("Job %s failed (%s)", job["id"], type(exc).__name__)
+                message = "Xử lý thất bại; mã lỗi: " + type(exc).__name__
                 if job["kind"] == "explanation":
-                    store.save_explanation(job["payload_json"]["assessment_id"], {
-                        "status": "failed", "message": str(exc)[:500]
+                    job_store.save_explanation(job["payload_json"]["assessment_id"], {
+                        "status": "failed", "message": message
                     })
-                store.fail_job(job["id"], str(exc))
-        except Exception:
-            LOG.exception("Worker cannot reach PostgreSQL; retrying")
+                job_store.fail_job(job["id"], message)
+        except Exception as exc:
+            LOG.error("Worker cannot reach PostgreSQL; retrying (%s)", type(exc).__name__)
             time.sleep(5)
 
 

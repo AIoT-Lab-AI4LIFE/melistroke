@@ -1,6 +1,6 @@
 # Lộ trình enhance AI dự đoán stroke từ lịch sử encounter Bạch Mai
 
-Cập nhật: **17/10/2026**. Trạng thái implement/test và hiệu quả thực nghiệm được ghi riêng; qua smoke test không có nghĩa đã cải thiện dự đoán.
+Cập nhật: **22/10/2026**. Trạng thái implement/test và hiệu quả thực nghiệm được ghi riêng; qua smoke test không có nghĩa đã cải thiện dự đoán.
 
 ## 1. Mục tiêu và quyết định nền
 
@@ -315,6 +315,260 @@ Xem [REF calibration](../results/haced/stroke_internal_admission_v3/HACED_Intern
 **Kiểm thử:** suite liên quan M1/M2/note Việt/builder admission: 69 test pass. Bốn cấu hình M2 chạy đủ 5 fold bằng encoder tiny trong test; có test label/mask/tag không đổi prediction, window cuối accumulation, negative 7d/positive 30d, missing note/dropout/gradient, exact interrupted resume và từ chối đổi protocol. Smoke GPU dùng PhoBERT thật: STABLE/FUSION/PAIR, 96 sample/fold 1/3 epoch; freeze hai epoch đầu rồi mở encoder, reload max difference = 0, pair loss hoạt động 20/19/20 batch ở ba epoch. [Smoke checks](../results/haced/stroke_internal_admission_v3/m2_preflight/smoke_checks.json). Warnings trong tiny smoke là strata hiếm và PyTorch nested-tensor; không coi smoke metric là chất lượng full. Chưa chạy full training M2.
 
 Preflight pairing trên toàn training partition của 5 frozen fold, epoch 0: **388/395/391/392/395 cặp hợp lệ**, cả ba horizon đều có pair, không trùng sample trong epoch và số batch không tăng so với random batch size 2. Đây là kiểm tra sampler, không phải kết quả training. [Pair coverage](../results/haced/stroke_internal_admission_v3/m2_preflight/pair_coverage.json).
+
+### 21/10/2026 — M2H: readout đóng băng và kiểm tra regularization mạnh hơn
+
+M2H đã chạy đủ 5 fold trên representation của M1 TIME+STRUCT: giữ nguyên backbone,
+fit scaler/head chỉ trên train, chọn một C chung cho 7/30/90d theo validation macro
+AP. Macro AUROC/AP **0.6922/0.4977**, so với M1 **0.6876/0.4801**; F1 sau cùng
+calibration/validation-F1 gần như không đổi: **0.5054 vs 0.5040**. Mức tăng AP tập
+trung ở đầu bảng xếp hạng và không đồng đều giữa fold. Nhóm prior-stroke + nhiều
+history + có labs vẫn yếu ở 7d (AUROC khoảng 0.52, 26 positive); chưa giải quyết
+được chỉ bằng thay head. Không thay checkpoint của API.
+
+**Bước tiếp theo duy nhất trong vòng này:** mở grid về C nhỏ hơn (L2 mạnh hơn),
+vì 3/5 fold đã chọn C thấp nhất của grid cũ. Giữ các C cũ để validation có thể
+giữ lại head cũ; không bắt buộc mọi fold phải chọn regularization mạnh hơn.
+Grid mới: `1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1`. Không đổi input, cohort,
+mask, fold, loss của readout, class weighting hoặc sampler.
+
+```bash
+python tools/run_internal_head_regularization.py --config configs/haced_stroke_internal_admission.yaml
+```
+
+Cấu hình ở `head_probe_regularization` trong YAML admission chung. Tool đọc cache
+full M2H cũ **read-only**, kiểm tra checksum/provenance/split và replay cả M1 lẫn
+head M2H cũ; thiếu/stale cache thì dừng, không fallback chạy encoder/GPU. Không
+nhân đôi representation cache. Nếu bị ngắt, chạy lại đúng lệnh; không cần
+`--resume`. Thay config/code thì dùng output directory mới để tránh trộn run.
+
+Kết quả mới nằm tại
+`results/haced/stroke_internal_admission_v3/HACED_Internal_Admission_PhoBERT_M2H_StrongReg_5Fold/`.
+Report so sánh `SOURCE_M1`, `ORIGINAL_PROBE` (M2H đã chạy) và `LINEAR_PROBE` (grid
+mới): ranking/F1/calibration, nhóm yếu, cùng top-5/10/20% budget và confusion.
+`partition_diagnostics.csv` tách train/val/test để kiểm tra generalization gap;
+`regularization_selection_by_fold.csv` ghi C được chọn và có chạm biên grid
+không. Chọn C, calibration và threshold không sử dụng test. Test đã được xem
+qua nhiều vòng phát triển nên kết quả vẫn là exploratory, không là external
+validation độc lập hoặc cơ chế tự động chọn bản production.
+
+**Trạng thái:** đã test và smoke cả 5 fold trên cache thật với GPU bị ẩn, không
+train full. Thư mục `_smoke` không có `final_summary.json` và không dùng kết
+luận hiệu quả. Suite liên quan **84 passed**; hash của toàn bộ 134 file trong
+run M2H cũ không đổi sau smoke. Đây là trạng thái tại 21/10; kết quả full và bước
+tiếp theo được cập nhật bên dưới.
+
+### 22/10/2026 — Kết luận StrongReg và M2A: fine-tune evidence có kiểm soát
+
+StrongReg đã chạy full 5 fold: macro AUROC/AP **0.6899/0.4881**, F1 sau
+calibration/validation-F1 **0.5108**. So M2H cũ **0.6922/0.4977/0.5054**, ranking
+không tốt hơn dù xác suất thô bớt lỗi. Fold 5 tăng AP validation chỉ **0.00035**
+nhưng AP test giảm **0.05654**; validation nhỏ làm lựa chọn C nhạy. Nhóm
+prior-stroke + nhiều history + có labs vẫn yếu. Không tiếp tục mở grid C và
+không tự thay model trong API.
+
+**M2A là một thí nghiệm tiếp theo, không phải kết quả đã cải thiện:** khởi tạo
+đúng M1 TIME+STRUCT từng fold và head tuyến tính **M2H cũ**, không lấy StrongReg.
+Giữ nguyên cohort, stats, ICD, labels/masks, note Việt, horizon và frozen fold.
+Không gọi LLM, tạo feature, thêm sample hoặc dùng thông tin tại admission index.
+
+- Đóng băng PhoBERT, structured/note fusion encoders, M1 projection, chronic
+  GRU, gate, target/horizon embeddings; các module này luôn ở eval mode.
+- Chỉ cập nhật `chronic_attn`, `residual_proj`, `acute_attn`, `acute_decay` và
+  head tuyến tính: **137.478 tham số**. HACED vẫn có acute/chronic evidence.
+- TRAIN masked BCE cân bằng trọng số giữa các horizon theo xác suất quan sát
+  trên train (không phải class/group weighting), cộng L2 neo về trọng số khởi
+  tạo M1/M2H. Không dùng legacy auxiliary losses trong vòng fine-tune này.
+- LR evidence `5e-6`, head `1e-5`, tối đa 15 epochs, accumulation 4 microbatch,
+  patience 4. Checkpoint epoch 0 luôn là ứng viên; chỉ thay best khi validation
+  macro AP tăng **hơn 0.005** so best hiện có. Đây là heuristic bảo thủ, không
+  phải bảo đảm thống kê hoặc bảo đảm test không giảm.
+- Cache mới nằm **trước evidence**: không thể dùng representation sau head của
+  M2H để cập nhật evidence. Encoder chạy một lần/fold; các epoch học trên
+  context đóng băng. Giữ nguyên độ rộng padding/source microbatch vì time
+  features legacy phụ thuộc V; shuffle các microbatch nguyên khối, không đổi
+  ngầm baseline bằng cách re-pad bệnh nhân.
+- Chỉ validation chọn epoch/calibration/threshold. Test chỉ đánh giá sau khi
+  nạp lại best. Lưu prediction validation từng epoch để phân tích độ nhạy lựa
+  chọn sau này; không dùng test để lựa chọn C/epoch hay chỉnh lại nhãn.
+
+```bash
+python tools/run_internal_evidence_adaptation.py --config configs/haced_stroke_internal_admission.yaml
+```
+
+Nếu bị ngắt, chạy lại có `--resume`:
+
+```bash
+python tools/run_internal_evidence_adaptation.py --config configs/haced_stroke_internal_admission.yaml --resume
+```
+
+Cấu hình trong `evidence_adaptation` của YAML admission chung. Kết quả:
+`results/haced/stroke_internal_admission_v3/HACED_Internal_Admission_PhoBERT_M2A_EvidenceAdapt_5Fold/`.
+`run.log` theo dõi encode/epoch; `report.html` tự so sánh M1/M2H/M2A, subgroup,
+fixed-budget và confusion. `results/history_fold_<f>.csv`,
+`results/validation_trajectory_fold_<f>.npz` và `completion_fold_<f>.json` ghi
+epoch/best và fallback. Nếu `best_epoch=0`, fine-tune đã chạy nhưng chưa đạt
+điều kiện thay checkpoint ban đầu; không được gọi đó là gain.
+
+Checkpoint `models/fold_<f>/{best,last}.pth` chỉ lưu phần thích nghi + optimizer,
+RNG và provenance, không nhân đôi PhoBERT. Đây là schema M2A: loader nằm trong
+tool mới và cần checkpoint M1/head M2H nguồn; không nạp thẳng file delta vào
+evaluator/API legacy. Resume kiểm tra config/code/source/context hashes;
+không đổi protocol giữa chừng. Các kết quả M1/M2H/StrongReg cũ không bị ghi đè.
+
+**Trạng thái triển khai trước full:** đã implement, test và smoke trên GPU cả 5 checkpoint thật.
+Bộ regression khi triển khai có **94 passed**; có kiểm tra gradient,
+frozen mode/weights, mask, padding, epoch-zero fallback, save/load, exact resume
+và runner/report 5 fold bằng fixture. Smoke thật cập nhật cả evidence lẫn head;
+metric smoke không dùng kết luận hiệu quả. Chờ full rồi phân tích ranking,
+nhóm prior-stroke và trade-off tại cùng budget, không chọn chỉ vì F1 tăng.
+
+**Kết quả full đã nhận ngày 22/10:** macro AUROC/AP **0.6918/0.4970**, F1 sau
+calibration/validation-F1 **0.5050**, chưa tăng có ý nghĩa so M2H cũ
+**0.6922/0.4977/0.5054**. Bốn fold chọn epoch 0; chỉ fold 5 chọn epoch 3,
+validation AP tăng nhưng test AP giảm khoảng 0.00354. Ở các operating point
+đang so sánh, không cứu FN cũ ở cả ba horizon; chưa khắc phục nhóm prior-acute
++ nhiều history + labs. Không mặc định quy lỗi cho PhoBERT: ViHealthBERT từng
+không tốt hơn, và một score không thể phát hiện chắc chắn dấu hiệu mới chưa có
+trong input. Giữ M2H làm reference, chuyển sang kiểm tra thông tin lâm sàng có
+nguồn trước index mà representation/readout cũ có thể chưa khai thác tốt.
+
+### 22/10/2026 — Clinical hybrid: clinical timeline + residual trên M2H
+
+**Giả thuyết:** phân biệt bệnh sử, trạng thái khám được ghi nhận và thay đổi
+giữa encounter có thể giúp nhóm prior-stroke mà attention fine-tune chưa cứu
+được. Không coi nhóm này có cơ chế sinh học đã xác nhận hoặc hứa AUROC 0.8.
+
+#### Hai setup và một đối chứng chung
+
+| Setup/model | Phần neural/readout | Phần clinical |
+|---|---|---|
+| `warm_start`: `M2H_BASE` → `HYBRID` | Tái sử dụng đúng M1 TIME+STRUCT + M2H cũ, read-only | Học residual mới trên logit nền |
+| `scratch`: `M2H_BASE` → `HYBRID` | Train HACED mới, sau đó fit readout M2H **mới**, không nạp checkpoint supervised cũ | Học residual mới từ đầu |
+| `CLINICAL_ONLY` (tự chạy trong mỗi setup) | Không nhận score/representation neural | Cùng clinical timeline, cùng tree search; baseline là class prior fit train |
+
+`scratch` vẫn khởi tạo text encoder từ **general-language pretrained PhoBERT**
+như các thí nghiệm scratch trước; không phải random-init toàn bộ mô hình ngôn
+ngữ. Đây là pipeline **huấn luyện theo giai đoạn**, không joint-backprop cây qua
+PhoBERT. Nhánh clinical không thay đổi representation neural trong vòng này.
+Scratch base giữ architecture/loss/budget của M1 nhưng đặt seed tường minh
+`42 + fold_id`; vì có biến động retraining/seed, chênh warm vs scratch không
+được gọi là tác động nhân quả riêng của warm-start. So sánh `M2H_BASE` với
+`HYBRID` trong từng run mới cô lập giá trị bổ sung của residual.
+
+#### Feature và provenance
+
+[Extractor](../src/haced/clinical_timeline.py) tạo **61 biến**, không phải 61
+phép đo mới: 7 bối cảnh/time/demo + 12 biến số × (giá trị gần nhất, age proxy,
+delta có thật) + 9 khẳng định lâm sàng × (trạng thái, age proxy).
+
+- Bốn vitals: SBP/DBP/pulse/BMI; sáu labs: glucose/HbA1c/creatinine/LDL/INR/platelets.
+  Đọc từ giá trị canonical đã có, không chạy lại lab regex/normalization.
+- NIHSS/GCS chỉ nhận số nguyên hợp lệ trong `fullExam`/`partExam` của note Việt:
+  NIHSS 0–42, GCS 3–15. Không đọc score từ phần tiền sử, radiology hoặc note index.
+  Range/diễn biến mơ hồ, denominator sai, score mâu thuẫn trong encounter → missing.
+- Khẳng định có nguồn: hypertension/diabetes/AF/heart failure/stroke sequelae;
+  motor deficit/aphasia/dysarthria/exam stable tách riêng, chỉ dùng phần khám
+  cho nhóm trạng thái thần kinh. Không đồng nhất liệt với thất ngôn.
+- Negated = −1, affirmed = +1, unknown/conflict/uncertain = NaN. Không nhắc đến
+  không có nghĩa không mắc. XGBoost xử lý missing trực tiếp; không tạo giá trị bình thường.
+- Last/delta dùng các quan sát hợp lệ theo encounter. Một history không có trend.
+  Discharge là **availability proxy**, không khẳng định measurement lúc xuất viện.
+  Nội dung mơ hồ mới không được bị một giá trị cũ carry-forward che lấp.
+- Chỉ đọc `input_visits`, index clock và identity/guard; không đọc index/future
+  clinical content, event/label reason, English notes hoặc hard-negative outcomes.
+- Không gọi LLM trong vòng này. Đây là **rule-grounded extraction**, chưa phải
+  concepts đã được bác sĩ xác minh. Không trích xuất thuốc/compliance hoặc tự suy
+  onset/thời điểm đo. Không sửa cohort, nhãn event hay masks.
+
+Artifact chung là
+`results/haced/stroke_internal_admission_v3/clinical_timeline_v1/`, **không phải
+cohort khác**. Có `feature_coverage.csv`, `extraction_quality.json`, manifest +
+hashes và `extraction_evidence_private.jsonl` quyền **0600**, chứa đoạn nguồn,
+section, offsets và trạng thái chấp nhận/loại. Không đưa clinical quotes vào
+HTML/log. Cache stale/corrupt phải dừng, không âm thầm dùng lại.
+
+#### Objective, selection và kiểm chứng
+
+`z_new,h = z_M2H,h + lambda * r_h(clinical_timeline)`. XGBoost dùng logit nền
+làm training `base_margin`, masked log-loss fit TRAIN only. Cây chỉ nhìn 61
+clinical features, không nhìn nhãn nhóm FN/FP, lý do event hay toàn bộ embedding
+hàng nghìn chiều. Không oversampling hoặc ép mọi prior-stroke phải có score cao.
+
+Chọn **chung** depth/L2/round/lambda trên validation macro AP 7/30/90d:
+depth [2,3], L2 [10,50], learning rate 0.03, tối đa 150 rounds, kiểm tra mỗi
+10 rounds, lambda [0,0.25,0.5,1]. Muốn thay baseline phải tăng validation AP
+ít nhất 0.002; đây là guard heuristic, không bảo đảm test gain. `lambda=0`
+giữ **đúng nguyên logit M2H**, không đổi intercept/temperature ngầm.
+Clinical-only dùng class priors fit train, không mượn score M2H.
+
+Giữ patient folds/masks/units cũ; test không chọn cấu hình. Calibration + F1
+threshold fit validation như các run trước; raw ranking lưu riêng. Report có
+subgroups, confusion, same global budget 5/10/20%, paired FN→TP/TP→FN,
+selection/fallback từng fold và feature gain (không phải causal XAI).
+
+Runner lưu model JSON, schemas/hashes, head nguồn/scratch head và completion
+receipt từng fold. Chạy lại cùng lệnh tự bỏ qua fold hoàn tất **sau khi kiểm
+checksum**; fold dở chạy lại, không resume giữa một tree grid. Source/config/code
+thay đổi thì dừng, dùng output mới để không trộn các run.
+
+#### Lệnh chạy full
+
+Môi trường hiện tại đã có XGBoost; dependency cũng nằm trong `requirements.txt`.
+Trên máy mới:
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+**1. Warm-start hybrid + clinical-only** (không train lại PhoBERT):
+
+```bash
+python tools/run_internal_clinical_hybrid.py --config configs/haced_stroke_internal_admission.yaml --setup warm_start
+```
+
+**2. Scratch hybrid, giai đoạn neural — phải chạy xong trước bước 3:**
+
+```bash
+python run_haced.py --config configs/haced_stroke_internal_admission.yaml --experiment clinical_hybrid_scratch_base --cv-profile five_fold
+```
+
+Nếu bị ngắt khi train neural, chạy lại lệnh bước 2 thêm `--resume`.
+
+**3. Scratch hybrid, giai đoạn readout mới + clinical-only + residual:**
+
+```bash
+python tools/run_internal_clinical_hybrid.py --config configs/haced_stroke_internal_admission.yaml --setup scratch
+```
+
+Hai report full nằm ở:
+
+- `HACED_Internal_Admission_PhoBERT_ClinicalHybrid_WarmStart_5Fold/report.html`
+- `HACED_Internal_Admission_PhoBERT_ClinicalHybrid_Scratch_5Fold/report.html`
+
+dưới `results/haced/stroke_internal_admission_v3/`. Theo dõi `run.log` và
+`status.json`: full chỉ hoàn tất khi `complete_5fold: true`, `smoke: false`.
+Đọc thêm `comparison_macro.csv`, `subgroup_summary.csv`, `budget_summary.csv`,
+`selection_by_fold.csv`, `paired_errors_by_fold.csv`, `confusion_tuned.png`.
+`final_summary.json` là raw hybrid; metrics calibrated/tuned ở comparison files.
+Không nạp tree delta trực tiếp vào evaluator/API legacy: hybrid cần source
+HACED checkpoint + readout + clinical schema + trees + calibrator đúng fold.
+
+**Test/smoke triển khai:** regression cuối **159 passed** (135 warning hiện
+có của tiny CV/nested tensors, không có test fail); full CLI 5-fold warm/scratch bằng fixture,
+checksums/resume và test-label invariance. Smoke warm thực tế đủ 5 fold trên
+128 mẫu/partition; đã train scratch PhoBERT thật 1 epoch trên 96 mẫu/fold 1,
+strict replay/reload source rồi fit readout mới và clinical hybrid. Đã kiểm
+7.138 source spans khớp exact text gốc và replay quyết định baseline M2H trên
+toàn bộ validation/test của 5 fold. Chưa chạy
+training full, metric smoke không chứng minh performance. Bộ test:
+
+```bash
+python -m pytest tools/test_internal_clinical_hybrid.py tools/test_internal_head_probe.py tools/test_internal_head_regularization.py tools/test_internal_evidence_adaptation.py tools/test_haced_m1.py tools/test_haced_m2.py tools/test_haced_m2r.py tools/test_haced_vietnamese_notes.py -q
+```
+
+Receipt kỹ thuật: `clinical_timeline_v1/preflight_smoke_checks.json` và
+`clinical_timeline_v1/preflight_tests.xml` dưới result root admission.
 
 ### Câu hỏi và mục tiêu
 

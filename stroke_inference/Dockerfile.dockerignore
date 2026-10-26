@@ -10,6 +10,8 @@
 !data/internal_stroke_admission_v3/icd_vocab_hybrid.json
 **/__pycache__/
 **/*.pyc
+**/.env
+**/.env.*
 stroke_inference/ui/
 stroke_inference/tests/
 stroke_inference/examples/

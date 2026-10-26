@@ -7,6 +7,13 @@ x-stroke-env: &stroke-env
   HACED_MAX_UPLOAD_BYTES: ${HACED_MAX_UPLOAD_BYTES:-10485760}
   HACED_MAX_BATCH_SIZE: ${HACED_MAX_BATCH_SIZE:-100}
   STROKE_DATABASE_URL: postgresql://${STROKE_DB_USER:-stroke}:${STROKE_DB_PASSWORD:-stroke}@postgres:5432/${STROKE_DB_NAME:-stroke}
+  MELIDATA_BASE_URL: ${MELIDATA_BASE_URL:-}
+  MELIDATA_TENANT_ID: ${MELIDATA_TENANT_ID:-development}
+  MELIDATA_ACCESS_TOKEN: ${MELIDATA_ACCESS_TOKEN:-}
+  MELIDATA_CLIENT_ID: ${MELIDATA_CLIENT_ID:-stroke-inference}
+  MELIDATA_TIMEOUT_SECONDS: ${MELIDATA_TIMEOUT_SECONDS:-30}
+  STROKE_PUBLIC_BASE_URL: ${STROKE_PUBLIC_BASE_URL:-}
+  STROKE_INPUT_TIMEZONE: ${STROKE_INPUT_TIMEZONE:-Asia/Ho_Chi_Minh}
 
 services:
   postgres:
@@ -25,7 +32,7 @@ services:
     restart: unless-stopped
 
   haced-stroke-api:
-    image: melistroke-inference:local
+    image: melistroke-inference:${STROKE_IMAGE_TAG:-local}
     build:
       context: ..
       dockerfile: stroke_inference/Dockerfile
@@ -46,7 +53,7 @@ services:
     restart: unless-stopped
 
   stroke-web:
-    image: melistroke-web:local
+    image: melistroke-web:${STROKE_IMAGE_TAG:-local}
     build:
       context: ..
       dockerfile: stroke_inference/ui/Dockerfile
@@ -63,7 +70,7 @@ services:
     restart: unless-stopped
 
   stroke-worker:
-    image: melistroke-inference:local
+    image: melistroke-inference:${STROKE_IMAGE_TAG:-local}
     build:
       context: ..
       dockerfile: stroke_inference/Dockerfile

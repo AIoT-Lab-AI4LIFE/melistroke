@@ -108,6 +108,86 @@ loss:
   objective: bce
   monotonic_weight: 0.01
 
+# First post-M1 diagnostic. Run with tools/run_internal_head_probe.py, not
+# run_haced.py. One frozen M1 checkpoint per matching outer fold; no new input,
+# sampling, backbone updates or group loss. This is not a DFR benchmark.
+head_probe:
+  run_name: HACED_Internal_Admission_PhoBERT_M2H_LinearProbe_5Fold
+  source_experiment: m1_time_struct
+  checkpoint_template: results/haced/stroke_internal_admission_v3/HACED_Internal_Admission_PhoBERT_M1_TIME_STRUCT_5Fold/models/haced_fold_{fold}_best.pth
+  folds: [1, 2, 3, 4, 5]
+  batch_size: 2
+  num_workers: 0
+  device: cuda
+  local_files_only: true
+  log_every_batches: 25
+  c_grid: [0.001, 0.01, 0.1, 1.0]
+  max_iter: 2000
+  tolerance: 0.000001
+  selection: validation_macro_AUPRC
+  class_weight: null
+
+# Follow-up: extend only the C grid toward STRONGER regularization (smaller C).
+# Run tools/run_internal_head_regularization.py. Reads the original M2H full
+# cache/checkpoints/results without writing there; missing/stale cache is fatal.
+# No encoder extraction, resampling, new input or test-based C selection.
+head_probe_regularization:
+  run_name: HACED_Internal_Admission_PhoBERT_M2H_StrongReg_5Fold
+  reference_run: results/haced/stroke_internal_admission_v3/HACED_Internal_Admission_PhoBERT_M2H_LinearProbe_5Fold
+  folds: [1, 2, 3, 4, 5]
+  c_grid: [0.000001, 0.00001, 0.0001, 0.001, 0.01, 0.1, 1.0]
+  max_iter: 2000
+  tolerance: 0.000001
+  selection: validation_macro_AUPRC
+
+# M2A: warm start M1 + ORIGINAL M2H readout, not StrongReg. No input/label
+# change. tools/run_internal_evidence_adaptation.py trains only small evidence
+# blocks + readout; frozen pre-evidence contexts are encoded once per fold.
+evidence_adaptation:
+  run_name: HACED_Internal_Admission_PhoBERT_M2A_EvidenceAdapt_5Fold
+  reference_run: results/haced/stroke_internal_admission_v3/HACED_Internal_Admission_PhoBERT_M2H_LinearProbe_5Fold
+  folds: [1, 2, 3, 4, 5]
+  device: cuda
+  epochs: 15
+  patience: 4
+  selection_min_delta: 0.005
+  evidence_learning_rate: 0.000005
+  head_learning_rate: 0.00001
+  evidence_anchor_weight: 0.01
+  head_anchor_weight: 0.01
+  gradient_accumulation_steps: 4
+  grad_clip: 1.0
+  seed: 42
+  local_files_only: true
+
+# Clinical timeline experiment. No new cohort, index notes, English notes, LLM
+# labels or synthetic measurements. Unknown/conflicting facts remain missing.
+# The tree branch is trained AFTER the supervised neural base/readout, not by
+# joint backpropagation. warm_start reuses M1/M2H read-only; scratch fits every
+# supervised component anew (general-language pretrained PhoBERT is retained).
+clinical_hybrid:
+  folds: [1, 2, 3, 4, 5]
+  clinical_cache: results/haced/stroke_internal_admission_v3/clinical_timeline_v1
+  booster:
+    depths: [2, 3]
+    reg_lambdas: [10.0, 50.0]
+    learning_rate: 0.03
+    max_rounds: 150
+    eval_every: 10
+    lambda_grid: [0.0, 0.25, 0.5, 1.0]
+    min_delta: 0.002
+    min_child_weight: 10.0
+    threads: 2
+    seed: 42
+  setups:
+    warm_start:
+      run_name: HACED_Internal_Admission_PhoBERT_ClinicalHybrid_WarmStart_5Fold
+      source_experiment: m1_time_struct
+      reference_run: results/haced/stroke_internal_admission_v3/HACED_Internal_Admission_PhoBERT_M2H_LinearProbe_5Fold
+    scratch:
+      run_name: HACED_Internal_Admission_PhoBERT_ClinicalHybrid_Scratch_5Fold
+      source_experiment: clinical_hybrid_scratch_base
+
 experiments:
   zero_shot:
     run_name: HACED_Internal_Admission_ZeroShot
@@ -231,6 +311,27 @@ experiments:
       m1_audit_json: results/haced/stroke_internal_admission_v3/m1_preflight/audit.json
     cv:
       fold_manifest_path: results/haced/stroke_internal_admission_v3/m1_preflight/folds.json
+
+  # First stage for clinical_hybrid --setup scratch. No old supervised weights.
+  # Same architecture/input and budget as M1, explicit independent per-fold RNG.
+  clinical_hybrid_scratch_base:
+    <<: *m1_time_struct
+    run_name: HACED_Internal_Admission_PhoBERT_ClinicalHybrid_ScratchBase
+    execution: train_from_scratch
+    cv:
+      fold_manifest_path: results/haced/stroke_internal_admission_v3/m1_preflight/folds.json
+      fold_seed_offset: 0
+    training:
+      batch_size: 2
+      num_workers: 2
+      persistent_workers: true
+      max_note_tokens: 256
+      max_note_chunks: 6
+      note_encoder_learning_rate: 0.00001
+      init_checkpoint: null
+      resume_path: null
+      transfer_adapter:
+        enabled: false
 
   # M2 is cumulative: STABLE -> FUSION -> PAIR. Keep M1 runs untouched.
   # No target event or outcome-derived tag is a predictor feature.

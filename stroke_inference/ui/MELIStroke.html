@@ -4078,6 +4078,10 @@ body#mcTypography.suite-cardio .compactClinicalGrid :is(.combinedRiskBody,.lifes
 body#mcTypography .si-help{font-size:14px!important;margin:12px 0 0}
 .si-btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:44px;padding:10px 15px;border-radius:11px;font-weight:700;white-space:normal;line-height:1.4;cursor:pointer}
 .si-btn-light{background:var(--suite-sky,#eaf7ff);color:#126d9b;border:1px solid #c5e4f3}.si-btn-light:hover{background:#dff2fc;border-color:#b5d9ec}
+.si-btn-primary{background:var(--suite-yellow,#ffd45c);color:var(--read-ink,#173c54);border:1px solid #e5b83e}.si-btn-primary:hover{background:#ffce44}.si-btn:disabled{opacity:.65;cursor:not-allowed}
+.si-field .si-time-hint{display:block;margin-top:8px;font-weight:400;color:var(--read-secondary,#435f73);font-size:13px;line-height:1.5}
+.si-field input[aria-invalid="true"]{border-color:var(--read-red,#aa3545)!important;box-shadow:0 0 0 2px #aa354520}
+.si-index-group .fieldGrid>.field:only-child{grid-column:1/-1}
 .si-visits{display:grid;gap:18px}
 .si-visit{border:1px solid var(--read-line,#d8e3eb);border-radius:16px;background:#fff;overflow:hidden}
 .si-visit-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;background:linear-gradient(105deg,#fbfdff,#f3faff);border-bottom:1px solid var(--read-divider,#e8eef3)}
@@ -4135,6 +4139,12 @@ body#mcTypography .si-result-grid{align-items:start!important;margin-top:22px!im
 @media(max-width:1100px){.si-lab-row{grid-template-columns:repeat(2,minmax(0,1fr))}.si-summary-strip{grid-template-columns:repeat(2,minmax(0,1fr))}.si-trend-panel .panelHead{flex-wrap:wrap}}
 @media(max-width:760px){body#mcTypography .si-visit-groups{grid-template-columns:1fr!important}.si-full-group{grid-column:auto}.si-visit .si-form-grid{grid-template-columns:1fr}.si-visit-body{padding:12px}.si-section-heading{align-items:flex-start;flex-direction:column}.si-inline-head{align-items:flex-start;flex-direction:column}.si-results-head{align-items:flex-start;flex-direction:column}.si-entry .sectionHead{flex-wrap:wrap}.si-upload-side{align-self:stretch}.si-summary-stat{padding:13px}.si-horizons{gap:8px}.si-horizon{padding:12px 8px}.si-horizon strong{font-size:21px}}
 @media(max-width:480px){.si-lab-row{grid-template-columns:1fr;padding:14px 44px 14px 14px}.si-data-item{flex-direction:column;gap:5px}.si-data-item strong{text-align:left}.si-horizons{grid-template-columns:1fr}.si-horizon{display:grid;grid-template-columns:1fr auto;gap:5px 12px;align-items:center}.si-horizon strong{grid-column:2;grid-row:1/3;margin:0}.si-horizon small{grid-column:1}.si-effect-head{flex-wrap:wrap}}
+.si-record-block{margin:0 20px 20px;padding:18px;border:1px solid #d8e4ed;border-radius:12px;background:#f6fafc}
+.si-record-block h3{margin:0 0 14px}.si-record-actions,.si-publication-bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.si-record-block .si-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
+.si-publication-bar{padding:14px 18px;margin-bottom:16px;background:#f1f7fc;border:1px solid #dce7ee;border-radius:12px}
+.si-publication-bar span{font-size:12px;color:#536d80}.si-record-block[hidden],.si-publication-bar[hidden]{display:none}
+@media(max-width:760px){.si-record-block .si-form-grid{grid-template-columns:1fr}}
 </style>
 </head>
 <body id="mcTypography" class="mc-dx-child suite-ui suite-stroke suite-clinical meli-refined mc-v2 mc-layout-v3 mc-readable" data-mc-page="melistroke" data-module="MELIStroke" style=";--suite-accent:#128ac3;--suite-tint:#e6f5fc;--suite-edge:#b9dfef">
@@ -4164,15 +4174,28 @@ body#mcTypography .si-result-grid{align-items:start!important;margin-top:22px!im
       <div><span class="eyebrow">THÔNG TIN BỆNH NHÂN</span><h2>Dữ liệu đầu vào</h2><p>Nhập lịch sử thăm khám hoặc tải file dữ liệu. Chỉ dùng các lần khám đã kết thúc trước thời điểm nhập viện cần dự đoán.</p></div>
       <span class="si-api-indicator" id="siApiIndicator" role="status">Đang kết nối…</span>
     </div>
+    <div class="si-record-block" id="siRecordBlock" hidden>
+      <h3>Hồ sơ bệnh nhân dùng chung</h3>
+      <div class="fieldGrid si-form-grid" id="siRecordFields">
+        <label class="field"><span>Tìm theo</span><select id="siRecordSearchMode"><option value="identifier">Mã định danh</option><option value="name">Tên bệnh nhân</option></select></label>
+        <label class="field"><span>Tên hoặc mã bệnh nhân</span><input id="siRecordSearch" autocomplete="off" placeholder="Ví dụ: MELI-DEMO-008"></label>
+        <button class="si-btn si-btn-light" id="siRecordFind" type="button">Tìm hồ sơ</button>
+        <label class="field"><span>Chọn bệnh nhân</span><select id="siRecordPatient"><option value="">Chưa chọn hồ sơ</option></select></label>
+        <label class="field"><span>Dữ liệu tại thời điểm dự đoán</span><select id="siRecordTimePolicy"><option value="source_as_of">Đã có tại nguồn</option><option value="system_as_of">Đã được hệ thống tiếp nhận</option></select></label>
+      </div>
+      <p class="si-help">Chọn bệnh nhân và thời điểm nhập viện cần dự đoán ngay phía trên, sau đó xem dữ liệu hoặc dự đoán từ hồ sơ. Chỉnh sửa form bên dưới chỉ thay đầu vào thử nghiệm, không sửa hồ sơ gốc.</p>
+      <div class="si-record-actions"><button class="si-btn si-btn-light" id="siRecordLoad" type="button">Xem dữ liệu hồ sơ</button><button class="si-btn si-btn-primary" id="siRecordPredict" type="button">Dự đoán từ hồ sơ</button></div>
+      <div id="siRecordStatus" class="si-status" role="status" aria-live="polite"></div>
+    </div>
     <div class="entryGrid si-entry-grid">
       <div class="si-history-form">
         <div class="inputGroup si-index-group">
           <div class="groupTitle"><span class="groupIcon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="4"></circle><path d="M4.5 21a7.5 7.5 0 0 1 15 0"></path></svg></span><b>Thông tin đánh giá</b></div>
           <div class="fieldGrid">
             <label class="field si-field"><span>Mã bệnh nhân <b>*</b></span><input id="siPatientId" autocomplete="off" placeholder="Ví dụ: BN-001" required></label>
-            <label class="field si-field"><span>Thời điểm nhập viện cần dự đoán <b>*</b></span><input id="siIndexTime" type="datetime-local" required></label>
+            <label class="field si-field" id="siIndexTimeField"><span>Thời điểm nhập viện cần dự đoán <b>*</b></span><input id="siIndexTime" type="datetime-local" required aria-describedby="siIndexTimeHint"><small class="si-time-hint" id="siIndexTimeHint">Nhập theo múi giờ thiết bị. Mốc này dùng chung cho hồ sơ và nhập tay.</small></label>
           </div>
-          <p class="si-help">Không nhập dữ liệu của đợt nhập viện đang dự đoán. Lịch sử được sử dụng gồm tối đa 50 lần khám gần nhất.</p>
+          <p class="si-help" id="siAssessmentHelp">Thời gian nhập theo múi giờ thiết bị. Không nhập dữ liệu của đợt nhập viện đang dự đoán. Lịch sử được sử dụng gồm tối đa 50 lần khám gần nhất.</p>
         </div>
         <div class="si-section-heading"><div><h3>Lịch sử thăm khám</h3><p>Mỗi lần khám tương ứng một đợt khám hoặc nhập viện đã kết thúc.</p></div><button class="si-btn si-btn-light" id="siAddVisit" type="button">+ Thêm lần khám</button></div>
         <div id="siVisits" class="si-visits"></div>
@@ -4196,6 +4219,7 @@ body#mcTypography .si-result-grid{align-items:start!important;margin-top:22px!im
 
   <section class="results si-results" id="siResults" aria-label="Kết quả đánh giá">
     <div class="si-results-head"><div><span class="eyebrow">KẾT QUẢ ĐÁNH GIÁ</span><h2 id="siResultTitle">—</h2><p id="siResultMeta"></p></div><button class="si-btn si-btn-light" id="siCopyId" type="button">Sao chép mã đánh giá</button></div>
+    <div class="si-publication-bar" id="siPublicationBar" hidden><button class="si-btn si-btn-primary" id="siPublish" type="button">Lưu kết quả AI vào hồ sơ</button><span id="siPublishStatus" role="status" aria-live="polite">Kết quả chưa được công bố vào hồ sơ dùng chung.</span></div>
     <div class="si-summary-strip" id="siSummary"></div>
 
     <div class="topGrid si-overview-grid">
@@ -4231,7 +4255,7 @@ body#mcTypography .si-result-grid{align-items:start!important;margin-top:22px!im
   'use strict';
   const API_BASE = (window.STROKE_API_BASE || window.location.origin).replace(/\/$/, '');
   const $ = (id) => document.getElementById(id);
-  const state = { schema: null, assessment: null, horizon: 0, trend: 0, visitCounter: 0 };
+  const state = { schema: null, assessment: null, horizon: 0, trend: 0, visitCounter: 0, sharedEnabled: false, recordPreview: null };
   const contextFields = [
     ['atrial_fibrillation', 'Rung nhĩ'], ['heart_failure', 'Suy tim'],
     ['hypertension', 'Tăng huyết áp'], ['diabetes', 'Đái tháo đường'],
@@ -4262,6 +4286,13 @@ body#mcTypography .si-result-grid{align-items:start!important;margin-top:22px!im
   const missingLabels = {
     blood_pressure_or_hba1c_or_cholesterol_or_bmi_or_smoking: 'Huyết áp, HbA1c, cholesterol toàn phần, BMI hoặc hút thuốc'
   };
+  const recordWarningLabels = {
+    'clinical-time-unknown': 'Hồ sơ chưa có thời gian lâm sàng rõ ràng',
+    'encounter-ineligible': 'Lần khám chưa kết thúc trước mốc dự đoán',
+    'older-visits-excluded': 'Một số lần khám cũ vượt giới hạn model đã được bỏ qua',
+    'observation-time-ineligible': 'Chỉ số không có thời gian hợp lệ trong lần khám',
+    'lab-unit-or-value-unsupported': 'Giá trị hoặc đơn vị xét nghiệm chưa có mapping an toàn'
+  };
 
   function esc(value) {
     return String(value == null ? '' : value).replace(/[&<>"']/g, (c) =>
@@ -4269,7 +4300,11 @@ body#mcTypography .si-result-grid{align-items:start!important;margin-top:22px!im
   }
   function fmt(value, digits) { return Number(value).toLocaleString('vi-VN', { maximumFractionDigits: digits == null ? 1 : digits }); }
   function scoreText(value) { return Number(value).toFixed(4).replace('.', ','); }
-  function dateText(value) { return value ? String(value).slice(0, 16).replace('T', ' ') : '—'; }
+  function dateText(value) {
+    if (!value) return '—';
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString('vi-VN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false, timeZoneName: 'short' });
+  }
   const icons = {
     person: '<circle cx="12" cy="7" r="4"/><path d="M4.5 21a7.5 7.5 0 0 1 15 0"/>',
     diagnosis: '<rect x="4" y="4" width="16" height="18" rx="2"/><path d="M9 2h6v4H9zM8 11h8m-8 5h5"/>',
@@ -4305,7 +4340,12 @@ body#mcTypography .si-result-grid{align-items:start!important;margin-top:22px!im
     $('timelineProgress').style.width = step === 1 ? '0%' : step === 2 ? '50%' : '100%';
   }
   async function api(path, options) {
-    const response = await fetch(API_BASE + path, options || {});
+    options = options || {};
+    const headers = new Headers(options.headers || {});
+    const token = typeof window.getMeliAccessToken === 'function' ? await window.getMeliAccessToken() : window.MELI_ACCESS_TOKEN;
+    if (token) headers.set('Authorization', token.startsWith('Bearer ') ? token : 'Bearer ' + token);
+    if (window.MELI_TENANT_ID) headers.set('x-tenant-id', window.MELI_TENANT_ID);
+    const response = await fetch(API_BASE + path, { ...options, headers: headers });
     let data;
     try { data = await response.json(); } catch (_) { data = {}; }
     if (!response.ok) {
@@ -4377,8 +4417,8 @@ body#mcTypography .si-result-grid{align-items:start!important;margin-top:22px!im
     if (data) {
       const set = (cls, value) => { node.querySelector(cls).value = value == null ? '' : value; };
       set('.si-visit-id', data.visit_id);
-      set('.si-admit', data.admit_time ? data.admit_time.slice(0, 16) : '');
-      set('.si-discharge', data.discharge_time ? data.discharge_time.slice(0, 16) : '');
+      set('.si-admit', data.admit_time ? localTime(data.admit_time) : '');
+      set('.si-discharge', data.discharge_time ? localTime(data.discharge_time) : '');
       set('.si-age', data.demographics && data.demographics.age);
       set('.si-sex', data.demographics && data.demographics.sex || '');
       set('.si-race', data.demographics && data.demographics.race || 'OTHER');
@@ -4434,18 +4474,90 @@ body#mcTypography .si-result-grid{align-items:start!important;margin-top:22px!im
     if (get('.si-note-radiology')) notes.radiology = get('.si-note-radiology');
     return {
       visit_id: get('.si-visit-id') || 'visit-' + index,
-      admit_time: admit, discharge_time: discharge,
+      admit_time: new Date(admit).toISOString(), discharge_time: new Date(discharge).toISOString(),
       demographics: { age: Number(age), sex: get('.si-sex'), race: get('.si-race') || 'OTHER' },
       diagnoses_icd: diagnoses, labs: labs, notes_vi: notes,
       clinical_context: Object.keys(context).length ? context : null
     };
   }
   function collectRequest() {
-    const patientId = $('siPatientId').value.trim(), indexTime = $('siIndexTime').value;
-    if (!patientId || !indexTime) throw new Error('Cần mã bệnh nhân và thời điểm dự đoán.');
+    const patientId = $('siPatientId').value.trim();
+    if (!patientId) { $('siPatientId').focus(); throw new Error('Cần mã bệnh nhân.'); }
+    const indexTime = readIndexTime();
     const visits = Array.from($('siVisits').querySelectorAll('.si-visit'));
     if (!visits.length) throw new Error('Cần ít nhất một visit.');
     return { patient_id: patientId, index_time: indexTime, input_visits: visits.map((node, i) => collectVisit(node, i + 1)) };
+  }
+  function localTime(value) {
+    const date = new Date(value);
+    if (!Number.isFinite(date.getTime())) return String(value).slice(0, 16);
+    return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  }
+  function recordParams() {
+    const id = $('siRecordPatient').value;
+    if (!id) { $('siRecordPatient').focus(); throw new Error('Cần chọn bệnh nhân trong danh sách hồ sơ.'); }
+    return { patient_ref: 'Patient/' + id, index_time: readIndexTime(), time_policy: $('siRecordTimePolicy').value };
+  }
+  function readIndexTime() {
+    const input = $('siIndexTime'), date = new Date(input.value);
+    if (!input.checkValidity() || !Number.isFinite(date.getTime())) {
+      input.setAttribute('aria-invalid', 'true');
+      input.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      input.focus({ preventScroll: true });
+      input.reportValidity();
+      throw new Error('Cần nhập thời điểm nhập viện cần dự đoán tại trường được đánh dấu đỏ.');
+    }
+    input.removeAttribute('aria-invalid');
+    return date.toISOString();
+  }
+  async function findRecords() {
+    try {
+      $('siRecordFind').disabled = true;
+      const query = $('siRecordSearch').value.trim();
+      const result = await api('/v1/melidata/patients?' + new URLSearchParams({ [$('siRecordSearchMode').value]: query }));
+      $('siRecordPatient').innerHTML = '<option value="">Chọn bệnh nhân</option>' + (result.entry || []).map(e => {
+        const p = e.resource, name = (p.name || []).map(n => n.text || (n.given || []).join(' ') + ' ' + (n.family || '')).join(', ');
+        return '<option value="' + esc(p.id) + '">' + esc(name + ' · ' + ((p.identifier || [])[0] || {}).value) + '</option>';
+      }).join('');
+      state.recordPreview = null;
+      status('siRecordStatus', 'Tìm thấy ' + (result.total || 0) + ' hồ sơ.', false);
+    } catch (error) { status('siRecordStatus', error.message, true); }
+    finally { $('siRecordFind').disabled = false; }
+  }
+  async function loadRecord() {
+    try {
+      $('siRecordLoad').disabled = true;
+      const params = recordParams();
+      const data = await api('/v1/stroke/context', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params) });
+      $('siVisits').innerHTML = ''; state.visitCounter = 0;
+      $('siPatientId').value = data.input.patient_id;
+      data.input.input_visits.forEach(addVisit);
+      state.recordPreview = { params: JSON.stringify(params), digest: data.context_digest };
+      status('siRecordStatus', 'Đã lấy ' + data.input.input_visits.length + ' lần khám. ' + (data.warnings.length ? data.warnings.length + ' lưu ý về dữ liệu; xem chi tiết ở kết quả.' : ''), false);
+    } catch (error) { status('siRecordStatus', error.message, true); }
+    finally { $('siRecordLoad').disabled = false; }
+  }
+  async function predictRecord() {
+    try {
+      $('siRecordPredict').disabled = true; timeline(2);
+      const params = recordParams();
+      if (state.recordPreview && state.recordPreview.params === JSON.stringify(params)) params.expected_context_digest = state.recordPreview.digest;
+      status('siRecordStatus', 'Đang lấy hồ sơ và dự đoán…', false);
+      const result = await api('/v1/stroke/predict-from-record', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params) });
+      renderAssessment(result);
+      status('siRecordStatus', 'Đã dự đoán. Chọn “Lưu kết quả AI vào hồ sơ” nếu muốn công bố.', false);
+    } catch (error) { timeline(1); status('siRecordStatus', error.message, true); }
+    finally { $('siRecordPredict').disabled = false; }
+  }
+  async function publishAssessment() {
+    if (!state.assessment) return;
+    try {
+      $('siPublish').disabled = true;
+      status('siPublishStatus', 'Đang lưu kết quả vào hồ sơ…', false);
+      const patientRef = state.assessment.patient_ref || ($('siRecordPatient').value ? 'Patient/' + $('siRecordPatient').value : null);
+      const result = await api('/v1/assessments/' + encodeURIComponent(state.assessment.assessment_id) + '/publish', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ accepted: true, patient_ref: patientRef }) });
+      renderAssessment(result);
+    } catch (error) { status('siPublishStatus', error.message + ' Có thể thử lại để kiểm tra hoặc hoàn tất lần lưu này.', true); $('siPublish').disabled = false; }
   }
   function resultSummary(data) {
     const s = data.data_summary;
@@ -4460,10 +4572,11 @@ body#mcTypography .si-result-grid{align-items:start!important;margin-top:22px!im
     $('siSummary').innerHTML = cards.map((item) => '<div class="si-summary-stat"><strong>' + esc(item[0]) + '</strong><span>' + esc(item[1]) + '</span></div>').join('');
     $('siDataSummary').innerHTML = [
       ['Lần khám đầu tiên', dateText(s.first_visit_time)], ['Lần khám gần nhất', dateText(s.latest_visit_time)],
-      ['Thời điểm dự đoán', dateText(data.index_time)], ['Nguồn dữ liệu', data.source === 'upload' ? 'File ' + (data.source_filename || '') : 'Nhập trực tiếp']
+      ['Thời điểm dự đoán', dateText(data.index_time)], ['Nguồn dữ liệu', data.source === 'melidata' ? 'Hồ sơ dùng chung' : data.source === 'upload' ? 'File ' + (data.source_filename || '') : 'Nhập trực tiếp']
     ].map((item) => '<div class="si-data-item"><span>' + esc(item[0]) + '</span><strong>' + esc(item[1]) + '</strong></div>').join('') +
       '<div class="si-data-note">' + esc(s.time_note) + '</div>' +
       (s.warnings || []).map((warning) => '<div class="si-data-note">' + esc(warning) + '</div>').join('') +
+      ((data.context_summary || {}).warnings || []).map(w => '<div class="si-data-note">' + esc(recordWarningLabels[w.code] || w.code) + (w.lab ? ' · ' + esc((state.schema.labs.find(l => l.name === w.lab) || {}).label_vi || w.lab) : '') + '</div>').join('') +
       (legacy ? '<div class="si-data-note">Assessment này dùng checkpoint khác bản PhoBERT fold 1 hiện tại; không diễn giải theo mô tả của bản mới.</div>' : '');
   }
   function renderHorizons() {
@@ -4585,6 +4698,10 @@ body#mcTypography .si-result-grid{align-items:start!important;margin-top:22px!im
   }
   function renderAssessment(data) {
     state.assessment = data; state.horizon = 0; state.trend = 0;
+    $('siPublicationBar').hidden = !state.sharedEnabled;
+    const published = data.publication && data.publication.status === 'published';
+    $('siPublish').disabled = !!published;
+    status('siPublishStatus', published ? 'Đã lưu kết quả AI vào hồ sơ dùng chung.' : 'Kết quả chưa được công bố vào hồ sơ dùng chung.', false);
     $('siResults').classList.add('show');
     $('siResultTitle').textContent = 'Bệnh nhân ' + data.patient_id;
     $('siResultMeta').textContent = 'Dự đoán tại ' + dateText(data.index_time) + ' · Mã đánh giá ' + data.assessment_id;
@@ -4655,6 +4772,14 @@ body#mcTypography .si-result-grid{align-items:start!important;margin-top:22px!im
     finally { button.disabled = false; }
   }
   async function init() {
+    $('siIndexTime').addEventListener('input', () => {
+      $('siIndexTime').removeAttribute('aria-invalid');
+      if ($('siRecordStatus').classList.contains('error')) status('siRecordStatus', '', false);
+    });
+    $('siRecordFind').addEventListener('click', findRecords);
+    $('siRecordLoad').addEventListener('click', loadRecord);
+    $('siRecordPredict').addEventListener('click', predictRecord);
+    $('siPublish').addEventListener('click', publishAssessment);
     $('siSchemaLink').href = API_BASE + '/v1/schema';
     $('siAddVisit').addEventListener('click', () => addVisit());
     $('siVisits').addEventListener('click', (event) => {
@@ -4705,6 +4830,15 @@ body#mcTypography .si-result-grid{align-items:start!important;margin-top:22px!im
       $('siApiIndicator').classList.add('bad');
     }
     addVisit();
+    try {
+      const integration = await api('/v1/melidata/status');
+      state.sharedEnabled = !!integration.enabled; $('siRecordBlock').hidden = !state.sharedEnabled;
+      if (state.sharedEnabled) {
+        // One time control is shared with manual input; keep it beside record actions.
+        $('siRecordFields').appendChild($('siIndexTimeField'));
+        $('siAssessmentHelp').textContent = 'Nhập tay sử dụng thời điểm dự đoán đã chọn trong khối hồ sơ phía trên. Chỉ nhập các lần khám đã kết thúc trước mốc đó; tối đa 50 lần khám được model sử dụng.';
+      }
+    } catch (_) { $('siRecordBlock').hidden = true; }
   }
   document.addEventListener('DOMContentLoaded', init);
 })();

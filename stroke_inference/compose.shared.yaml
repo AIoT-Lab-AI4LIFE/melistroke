@@ -1,0 +1,79 @@
+# Local integration stack. For a remote Melidata use compose.yaml + MELIDATA_BASE_URL.
+services:
+  melidata-postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${MELIDATA_DB_USER:-melidata}
+      POSTGRES_PASSWORD: ${MELIDATA_DB_PASSWORD:-melidata}
+      POSTGRES_DB: ${MELIDATA_DB_NAME:-melidata}
+    volumes:
+      - melidata_shared_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  melidata:
+    image: melidata:${STROKE_IMAGE_TAG:-local}
+    build:
+      context: ../melidata
+    environment:
+      NODE_ENV: development
+      PORT: 3200
+      AUTH_DISABLED: "true"
+      BOOTSTRAP_DEVELOPMENT_TENANT: "true"
+      DEFAULT_TENANT_ID: ${MELIDATA_TENANT_ID:-development}
+      DB_HOST: melidata-postgres
+      DB_PORT: 5432
+      DB_USERNAME: ${MELIDATA_DB_USER:-melidata}
+      DB_PASSWORD: ${MELIDATA_DB_PASSWORD:-melidata}
+      DB_NAME: ${MELIDATA_DB_NAME:-melidata}
+      DB_MIGRATIONS_RUN: "true"
+      REQUEST_BODY_LIMIT: 8mb
+      RATE_LIMIT_MAX: 2000
+      PUBLIC_BASE_URL: http://localhost:${MELIDATA_PORT:-3200}/fhir/r4
+    ports:
+      - "127.0.0.1:${MELIDATA_PORT:-3200}:3200"
+    depends_on:
+      melidata-postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3200/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 10
+    restart: unless-stopped
+
+  haced-stroke-api:
+    environment:
+      MELIDATA_BASE_URL: http://melidata:3200
+    depends_on:
+      melidata:
+        condition: service_healthy
+  stroke-worker:
+    environment:
+      MELIDATA_BASE_URL: http://melidata:3200
+    depends_on:
+      melidata:
+        condition: service_healthy
+
+  melidata-demo:
+    profiles: [demo]
+    image: python:3.11-alpine
+    entrypoint: [python, /demo/seed_stroke_demo.py]
+    environment:
+      MELIDATA_BASE_URL: http://melidata:3200
+      MELIDATA_TENANT_ID: ${MELIDATA_TENANT_ID:-development}
+      MELIDATA_CLIENT_ID: ${MELIDATA_CLIENT_ID:-stroke-inference}
+    volumes:
+      - ../melidata/tools/seed_stroke_demo.py:/demo/seed_stroke_demo.py:ro
+    depends_on:
+      melidata:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  melidata_shared_data:

@@ -4,7 +4,8 @@ from contextlib import asynccontextmanager
 from hashlib import sha256
 from uuid import UUID
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
@@ -15,6 +16,9 @@ from .files import FileFormatError, parse_upload
 from .metadata import CSV_XLSX_COLUMNS, schema_metadata
 from .schemas import BatchResponse, PredictionRequest, PredictionResponse, SchemaResponse
 from .service import Predictor, Settings
+from .melidata_client import MelidataClient, MelidataError
+from .request_context import current_tenant
+from .record_api import install_record_routes
 
 
 def _valid_uuid(value: str) -> str:
@@ -28,8 +32,10 @@ def create_app(
     settings: Settings | None = None,
     predictor: Predictor | None = None,
     storage: Storage | None = None,
+    melidata: MelidataClient | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
+    melidata = melidata or MelidataClient()
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -40,6 +46,7 @@ def create_app(
         application.state.storage = store
         application.state.predictor = engine
         application.state.assessments = AssessmentService(engine, store, version_id)
+        application.state.melidata = melidata
         yield
 
     application = FastAPI(
@@ -48,12 +55,36 @@ def create_app(
         description="HACED–PhoBERT internal admission-indexed stroke trial; uncalibrated scores and persistent assessments.",
         lifespan=lifespan,
     )
+
+    @application.exception_handler(MelidataError)
+    async def melidata_error(_request: Request, error: MelidataError):
+        return JSONResponse(status_code=error.status, content={"detail": str(error), "code": error.code})
+
+    @application.middleware("http")
+    async def shared_record_access(request: Request, call_next):
+        token = None
+        try:
+            if melidata.enabled and request.url.path.startswith("/v1/") and request.url.path not in {"/v1/schema", "/v1/melidata/status"} and request.method != "OPTIONS":
+                remote = melidata.for_request(request.headers.get("authorization"), request.headers.get("x-tenant-id"))
+                access = await run_in_threadpool(remote.access)
+                if request.url.path != "/v1/melidata/patients":
+                    remote.require_clinical_read(access)
+                request.state.melidata, request.state.melidata_access = remote, access
+                token = current_tenant.set(access["tenant_id"])
+            response = await call_next(request)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        except MelidataError as error:
+            return JSONResponse(status_code=error.status, content={"detail": str(error), "code": error.code}, headers={"Cache-Control": "no-store"})
+        finally:
+            if token is not None:
+                current_tenant.reset(token)
     if settings.cors_origins:
         application.add_middleware(
             CORSMiddleware,
             allow_origins=list(settings.cors_origins),
             allow_methods=["GET", "POST"],
-            allow_headers=["Content-Type", "Authorization"],
+            allow_headers=["Content-Type", "Authorization", "x-tenant-id", "Idempotency-Key"],
         )
 
     @application.get("/health/live", tags=["Health"])
@@ -174,6 +205,7 @@ def create_app(
                 raise HTTPException(status_code=422, detail=f"patient_id={record.get('patient_id')}: {exc}") from exc
         return BatchResponse(count=len(predictions), predictions=predictions)
 
+    install_record_routes(application)
     return application
 
 

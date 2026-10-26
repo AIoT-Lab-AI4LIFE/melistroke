@@ -27,4 +27,4 @@ RUN chmod -R a+rX /app/data /app/configs /app/stroke_inference/artifacts
 ENV HF_HUB_OFFLINE=1
 USER nobody:nogroup
 EXPOSE 8000
-CMD ["uvicorn", "stroke_inference.api:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+CMD ["uvicorn", "stroke_inference.api:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-access-log"]

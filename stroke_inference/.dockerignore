@@ -10,6 +10,8 @@
 !data/stroke_prediction_standard_v2_1/icd_vocab.json
 **/__pycache__/
 **/*.pyc
+**/.env
+**/.env.*
 stroke_inference/ui/
 stroke_inference/tests/
 stroke_inference/examples/

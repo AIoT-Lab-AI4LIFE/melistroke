@@ -8,3 +8,4 @@ matplotlib
 torch
 transformers
 underthesea==9.5.0
+xgboost>=2.1,<4

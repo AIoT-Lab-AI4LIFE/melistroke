@@ -11,15 +11,28 @@
       <div><span class="eyebrow">THÔNG TIN BỆNH NHÂN</span><h2>Dữ liệu đầu vào</h2><p>Nhập lịch sử thăm khám hoặc tải file dữ liệu. Chỉ dùng các lần khám đã kết thúc trước thời điểm nhập viện cần dự đoán.</p></div>
       <span class="si-api-indicator" id="siApiIndicator" role="status">Đang kết nối…</span>
     </div>
+    <div class="si-record-block" id="siRecordBlock" hidden>
+      <h3>Hồ sơ bệnh nhân dùng chung</h3>
+      <div class="fieldGrid si-form-grid" id="siRecordFields">
+        <label class="field"><span>Tìm theo</span><select id="siRecordSearchMode"><option value="identifier">Mã định danh</option><option value="name">Tên bệnh nhân</option></select></label>
+        <label class="field"><span>Tên hoặc mã bệnh nhân</span><input id="siRecordSearch" autocomplete="off" placeholder="Ví dụ: MELI-DEMO-008"></label>
+        <button class="si-btn si-btn-light" id="siRecordFind" type="button">Tìm hồ sơ</button>
+        <label class="field"><span>Chọn bệnh nhân</span><select id="siRecordPatient"><option value="">Chưa chọn hồ sơ</option></select></label>
+        <label class="field"><span>Dữ liệu tại thời điểm dự đoán</span><select id="siRecordTimePolicy"><option value="source_as_of">Đã có tại nguồn</option><option value="system_as_of">Đã được hệ thống tiếp nhận</option></select></label>
+      </div>
+      <p class="si-help">Chọn bệnh nhân và thời điểm nhập viện cần dự đoán ngay phía trên, sau đó xem dữ liệu hoặc dự đoán từ hồ sơ. Chỉnh sửa form bên dưới chỉ thay đầu vào thử nghiệm, không sửa hồ sơ gốc.</p>
+      <div class="si-record-actions"><button class="si-btn si-btn-light" id="siRecordLoad" type="button">Xem dữ liệu hồ sơ</button><button class="si-btn si-btn-primary" id="siRecordPredict" type="button">Dự đoán từ hồ sơ</button></div>
+      <div id="siRecordStatus" class="si-status" role="status" aria-live="polite"></div>
+    </div>
     <div class="entryGrid si-entry-grid">
       <div class="si-history-form">
         <div class="inputGroup si-index-group">
           <div class="groupTitle"><span class="groupIcon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="4"></circle><path d="M4.5 21a7.5 7.5 0 0 1 15 0"></path></svg></span><b>Thông tin đánh giá</b></div>
           <div class="fieldGrid">
             <label class="field si-field"><span>Mã bệnh nhân <b>*</b></span><input id="siPatientId" autocomplete="off" placeholder="Ví dụ: BN-001" required></label>
-            <label class="field si-field"><span>Thời điểm nhập viện cần dự đoán <b>*</b></span><input id="siIndexTime" type="datetime-local" required></label>
+            <label class="field si-field" id="siIndexTimeField"><span>Thời điểm nhập viện cần dự đoán <b>*</b></span><input id="siIndexTime" type="datetime-local" required aria-describedby="siIndexTimeHint"><small class="si-time-hint" id="siIndexTimeHint">Nhập theo múi giờ thiết bị. Mốc này dùng chung cho hồ sơ và nhập tay.</small></label>
           </div>
-          <p class="si-help">Không nhập dữ liệu của đợt nhập viện đang dự đoán. Lịch sử được sử dụng gồm tối đa 50 lần khám gần nhất.</p>
+          <p class="si-help" id="siAssessmentHelp">Thời gian nhập theo múi giờ thiết bị. Không nhập dữ liệu của đợt nhập viện đang dự đoán. Lịch sử được sử dụng gồm tối đa 50 lần khám gần nhất.</p>
         </div>
         <div class="si-section-heading"><div><h3>Lịch sử thăm khám</h3><p>Mỗi lần khám tương ứng một đợt khám hoặc nhập viện đã kết thúc.</p></div><button class="si-btn si-btn-light" id="siAddVisit" type="button">+ Thêm lần khám</button></div>
         <div id="siVisits" class="si-visits"></div>
@@ -43,6 +56,7 @@
 
   <section class="results si-results" id="siResults" aria-label="Kết quả đánh giá">
     <div class="si-results-head"><div><span class="eyebrow">KẾT QUẢ ĐÁNH GIÁ</span><h2 id="siResultTitle">—</h2><p id="siResultMeta"></p></div><button class="si-btn si-btn-light" id="siCopyId" type="button">Sao chép mã đánh giá</button></div>
+    <div class="si-publication-bar" id="siPublicationBar" hidden><button class="si-btn si-btn-primary" id="siPublish" type="button">Lưu kết quả AI vào hồ sơ</button><span id="siPublishStatus" role="status" aria-live="polite">Kết quả chưa được công bố vào hồ sơ dùng chung.</span></div>
     <div class="si-summary-strip" id="siSummary"></div>
 
     <div class="topGrid si-overview-grid">

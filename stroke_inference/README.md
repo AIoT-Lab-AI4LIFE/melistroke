@@ -4,6 +4,83 @@ Module này chạy **HACED–PhoBERT scratch, internal admission v3, checkpoint 
 
 Mỗi assessment còn có ba phương pháp đối chiếu từ `src/risk_calculators`, xu hướng lab theo visit, thống kê phạm vi dữ liệu và giải thích dựa trên thử loại bỏ đầu vào. Assessment và job được lưu trong PostgreSQL; file upload không được giữ trên ổ đĩa sau khi parse. Checkpoint được mount read-only.
 
+## Liên thông Melidata: hồ sơ → dự đoán → bấm lưu
+
+Luồng mới dùng Melidata làm kho hồ sơ chung qua HTTP. Stroke giữ database nghiệp vụ cho input snapshot, model/assessment/job và publication intent; không truy cập thẳng DB Melidata. Bản kỹ thuật được lưu khi infer, kết quả dùng chung chỉ được công bố khi người dùng bấm **Lưu kết quả AI vào hồ sơ**.
+
+### Chạy cả hệ thống bằng Docker
+
+Từ repo root:
+
+```bash
+docker compose -f stroke_inference/compose.yaml -f stroke_inference/compose.shared.yaml up --build -d
+docker compose -f stroke_inference/compose.yaml -f stroke_inference/compose.shared.yaml --profile demo run --rm melidata-demo
+```
+
+Mở **http://localhost:8888**. Tìm mã `MELI-DEMO-008`, chọn bệnh nhân, nhập thời điểm `2024-01-15 09:00` nếu browser dùng giờ Việt Nam, để chế độ **Đã có tại nguồn**, bấm **Xem dữ liệu hồ sơ** rồi **Dự đoán từ hồ sơ**. Seed có 8 visit, đủ 15 lab/visit, note Việt, ICD, thuốc và clinical context, chỉ dùng dữ liệu giả lập. Lệnh seed có thể chạy lại không tạo trùng. Melidata/Swagger ở `http://localhost:3200/docs`.
+
+Mốc trên tương đương `2024-01-15T02:00:00Z`; datetime-local trên form dùng timezone của browser. `system_as_of` ở mốc lịch sử này sẽ không có dữ liệu vừa import hôm nay. Header/navigation/font chung của MELI được giữ trong template.
+
+### Dùng Melidata trên domain riêng
+
+```bash
+cp stroke_inference/.env.example stroke_inference/.env
+# Sửa MELIDATA_BASE_URL, MELIDATA_TENANT_ID và các biến deploy trong file .env.
+docker compose --env-file stroke_inference/.env -f stroke_inference/compose.yaml up --build -d
+```
+
+`MELIDATA_BASE_URL=https://melidata.example.com` là origin service, không kèm `/fhir/r4`. **Không ghép compose.shared.yaml** khi dùng domain riêng. FE tiếp tục gọi stroke cùng origin; chỉ backend cần URL Melidata. `STROKE_PUBLIC_BASE_URL` dùng cho reference tới snapshot lớn; `STROKE_INPUT_TIMEZONE` chỉ diễn giải thời gian thiếu timezone của assessment legacy khi công bố, không thay preprocessing/checkpoint.
+
+Cấu hình tối thiểu khi đổi môi trường:
+
+| Biến `.env` | Khi cần sửa |
+|---|---|
+| `MELIDATA_BASE_URL` | Đổi địa chỉ Melidata. Đây là biến duy nhất cần đổi nếu tenant và địa chỉ Stroke vẫn giữ nguyên. |
+| `STROKE_PUBLIC_BASE_URL` | Khi địa chỉ public của Stroke thay đổi; dùng domain mà client/service được cấp quyền có thể truy cập. |
+| `MELIDATA_TENANT_ID` | Khi Melidata dùng tenant khác `development`; đặt đúng cơ sở y tế được cấp quyền. |
+| `HACED_BIND_HOST`, `HACED_PORT` | Khi cần đổi cổng hoặc mở truy cập trực tiếp qua mạng. Giữ `127.0.0.1` nếu reverse proxy cùng host chuyển tiếp vào Stroke. |
+
+File `.env` local có thể dùng `MELIDATA_BASE_URL=http://melidata:3200` với stack shared và `STROKE_PUBLIC_BASE_URL=http://localhost:8888`. Git bỏ qua file `.env`; trên server khác tạo từ `.env.example`. Khi sửa `.env`, chạy lại Compose có `--env-file stroke_inference/.env` để cập nhật cấu hình container. Melidata production yêu cầu token người dùng từ FE cho thao tác công bố; `MELIDATA_ACCESS_TOKEN` không thay thế token người dùng này.
+
+Production truyền Bearer token người dùng có audience/quyền Melidata. FE tích hợp qua `window.getMeliAccessToken()` (async được hỗ trợ) hoặc `window.MELI_ACCESS_TOKEN`, tùy chọn `window.MELI_TENANT_ID`. Không có token cố định trong HTML. Cấu hình scopes/client policies và ranh giới auth ở [hướng dẫn Melidata](../melidata/docs/shared-records/IMPLEMENTATION.md#5-cấu-hình-domain-auth-và-quyền). Local override chạy development/auth-disabled; đây không phải cấu hình production.
+
+Docker tắt access log của Uvicorn và request log Nginx cho `/v1/` vì URL tìm kiếm có thể chứa tên/mã bệnh nhân; worker chỉ log job id/loại lỗi. Nếu đặt gateway phía ngoài, giữ cùng nguyên tắc không log query/body/token của API lâm sàng.
+
+### API chuyên biệt
+
+| API | Ý nghĩa |
+|---|---|
+| `GET /v1/melidata/status` | Cho FE biết đã bật liên thông |
+| `GET /v1/melidata/patients?identifier=...` hoặc `?name=...` | Search Patient qua Melidata |
+| `POST /v1/stroke/context` | Preview input đã adapter và context_digest/warnings |
+| `POST /v1/stroke/predict-from-record` | Lấy lại context, infer và lưu assessment nghiệp vụ |
+| `POST /v1/assessments/{id}/publish` | Người dùng chấp nhận công bố vào Melidata |
+| `GET /v1/assessments/{id}/input-snapshot` | Đọc snapshot qua quyền/tenant hiện tại |
+
+Body cho context và predict-from-record (thay id từ API tìm Patient):
+
+```json
+{
+  "patient_ref": "Patient/REPLACE_ID",
+  "index_time": "2024-01-15T09:00:00+07:00",
+  "time_policy": "source_as_of"
+}
+```
+
+FE có thể gửi thêm `expected_context_digest` nhận từ preview để từ chối bằng 409 nếu nguồn/mapping thay đổi. Predict hỗ trợ `Idempotency-Key`; dùng lại cùng key với intent khác trả 409. Nút dự đoán từ hồ sơ dùng dữ liệu Melidata; sửa form là đầu vào thử nghiệm cho nút **Phân tích dữ liệu**, không sửa hồ sơ nguồn.
+
+Publish chỉ nhận body sau; score lấy từ assessment đã lưu, không tin score do FE gửi:
+
+```json
+{"accepted": true}
+```
+
+Với assessment nhập tay/file chưa gắn hồ sơ, gửi thêm `patient_ref`; mã bệnh nhân phải khớp FHIR id hoặc identifier của Patient. FE chọn hồ sơ trước khi bấm lưu. Kết quả gồm `publication.status=published` và receipt. Nếu mất kết nối, bấm lại để retry intent đã lưu; kể cả Melidata đã commit cũng không tạo đôi. Retry pending phải do cùng actor, dùng token còn hiệu lực; không có worker giữ token để tự công bố.
+
+Melidata lưu model Device, input DocumentReference, score Observation, RiskAssessment theo horizon, các comparator tính được và Provenance do server tạo. Score checkpoint hiện tại chưa hiệu chuẩn, vì vậy RiskAssessment không gán probabilityDecimal; số thô nằm trong Observation. Không tạo chẩn đoán xác nhận. Snapshot/reference và toàn bộ payload có cấu trúc được lưu PostgreSQL, không ghi artifacts file.
+
+Adapter chỉ nhận lượt khám kết thúc trước index_time; Observation có thời gian trong visit; lab từ coding nội bộ/mapping đã duyệt và đơn vị chuẩn (có alias tương đương như s/sec, không tự đổi mmol/L). Thiếu/đơn vị sai bị bỏ qua và có warning. Note dùng text/plain tiếng Việt inline, không tự tải attachment URL. Patient cần birthDate đầy đủ; không có ICD không được xem là xác nhận bệnh âm tính.
+
 ## Chạy bằng Docker Compose
 
 Từ thư mục gốc repo:
@@ -11,14 +88,14 @@ Từ thư mục gốc repo:
 ```bash
 docker compose -f stroke_inference/compose.yaml up --build -d
 docker compose -f stroke_inference/compose.yaml ps
-curl http://localhost:8000/health/ready
+curl http://localhost:8888/health/ready
 ```
 
-Mở **`http://localhost:8000/`** để dùng giao diện. Trang cũng có tại `http://localhost:8000/MELIStroke.html`; các endpoint API vẫn ở `http://localhost:8000/v1/...` và Swagger tại `http://localhost:8000/docs`. Không cần chạy thêm web server cho HTML.
+Mở **`http://localhost:8888/`** để dùng giao diện. Trang cũng có tại `http://localhost:8888/MELIStroke.html`; các endpoint API vẫn ở `http://localhost:8888/v1/...` và Swagger tại `http://localhost:8888/docs`. Không cần chạy thêm web server cho HTML.
 
 Compose chạy PostgreSQL, API, worker xử lý upload/giải thích và Nginx phục vụ giao diện. Nginx chuyển tiếp `/v1`, `/health` và tài liệu API đến FastAPI trong mạng Docker. Dữ liệu PostgreSQL nằm trong named volume `stroke_postgres_data`, được giữ lại khi cập nhật container. Lần build đầu cần mạng để tải PhoBERT-v2; checkpoint được mount từ `results/haced/stroke_internal_admission_v3/HACED_Internal_Admission_PhoBERT_Scratch_5Fold/models` trên host. Nếu Compose cũ đang chạy, `up --build -d` sẽ thay API/web/worker nhưng **không xóa** cơ sở dữ liệu.
 
-Mặc định cổng web chỉ bind vào `127.0.0.1:8000`. Khi cần hệ thống khác truy cập qua mạng, cấu hình `HACED_BIND_HOST=0.0.0.0` và `HACED_PORT` theo môi trường, rồi trỏ menu của hệ thống đó đến URL trang. Các link sang sản phẩm MELI khác trong template vẫn là link tương đối; cần thay bằng URL thật khi kết nối điều hướng liên sản phẩm.
+Mặc định cổng web chỉ bind vào `127.0.0.1:8888`. Khi cần hệ thống khác truy cập qua mạng, cấu hình `HACED_BIND_HOST=0.0.0.0` và `HACED_PORT` theo môi trường, rồi trỏ menu của hệ thống đó đến URL trang. Các link sang sản phẩm MELI khác trong template vẫn là link tương đối; cần thay bằng URL thật khi kết nối điều hướng liên sản phẩm.
 
 UI dùng thiết kế [`assets/MELIStroke_Standalone.html`](assets/MELIStroke_Standalone.html) làm nguồn cho header, navigation, màu và font nhúng (Nunito Sans, Plus Jakarta Sans, Poppins). Builder ghép `ui/stroke_main.html`, `ui/stroke_integration.css`, `ui/stroke_integration.js` vào template và loại logic risk/chart giả lập. Form và kết quả sử dụng API thật; các script menu, tài khoản và kéo thả file của thiết kế được giữ lại. Font được nhúng nên không cần Google Fonts. Không sửa tay `ui/MELIStroke.html`, vì đây là file sinh tự động. Khi chuyển code sang server khác cần mang theo cả template trong `assets/`.
 
@@ -35,18 +112,18 @@ Lệnh này chỉ rebuild/recreate web, API và checkpoint đang phục vụ đ�
 Body mẫu có hai visit, lab thực theo visit và thông tin bổ sung cho các thang điểm: [`examples/assessment_multivisit.json`](examples/assessment_multivisit.json).
 
 ```bash
-curl -sS -X POST http://localhost:8000/v1/assessments \
+curl -sS -X POST http://localhost:8888/v1/assessments \
   -H 'Content-Type: application/json' \
   --data-binary @stroke_inference/examples/assessment_multivisit.json
 ```
 
-Response có `assessment_id`, `prediction.horizons[]`, `comparators[]`, `trends[]`, `data_summary` và `explanation.status`. Lấy lại kết quả qua `GET /v1/assessments/{assessment_id}`. `GET /v1/schema` cung cấp lab/horizon, nhãn tiếng Việt, trường form, cột CSV/XLSX và các khoảng tham chiếu trong catalog PostgreSQL. Tài liệu tương tác: `http://localhost:8000/docs`.
+Response có `assessment_id`, `prediction.horizons[]`, `comparators[]`, `trends[]`, `data_summary` và `explanation.status`. Lấy lại kết quả qua `GET /v1/assessments/{assessment_id}`. `GET /v1/schema` cung cấp lab/horizon, nhãn tiếng Việt, trường form, cột CSV/XLSX và các khoảng tham chiếu trong catalog PostgreSQL. Tài liệu tương tác: `http://localhost:8888/docs`.
 
 Gửi file JSON/CSV/XLSX:
 
 ```bash
 curl -sS -F file=@stroke_inference/examples/assessment_multivisit.json \
-  http://localhost:8000/v1/assessments/file
+  http://localhost:8888/v1/assessments/file
 ```
 
 API trả `job_id`; gọi `GET /v1/jobs/{job_id}` đến khi `status=completed`, rồi mở `assessment_ids[]` bằng API lấy assessment. JSON có thể chứa một object, mảng object hoặc `{ "records": [...] }`; JSONL cũng được hỗ trợ. CSV/XLSX dùng **một hàng cho một visit**, gộp các hàng theo `(patient_id,index_time)`. Các ô `diagnoses_icd`, `labs`, `clinical_context`, `omr`, `medications`, `notes_vi` nhận JSON. Có thể dùng `notes_vi_discharge` và `notes_vi_radiology` làm cột riêng. Các cột bắt buộc: `patient_id,index_time,admit_time,discharge_time,age,sex`. Các cột `notes` tiếng Anh cũ bị từ chối rõ ràng. Xem `GET /v1/schema` để biết toàn bộ cột. Lỗi parse/validation trả 422; file quá lớn hoặc quá nhiều assessment trả 413.
@@ -59,7 +136,7 @@ Trong giao diện `MELIStroke.html`, chọn một trong ba file ở mục **Tả
 
 ```bash
 curl -sS -F file=@stroke_inference/examples/mock_8_visits.csv \
-  http://localhost:8000/v1/assessments/file
+  http://localhost:8888/v1/assessments/file
 ```
 
 Thay `.csv` bằng `.xlsx` hoặc `.json` để thử hai định dạng còn lại. API trả một `job_id`; xem `GET /v1/jobs/{job_id}` để lấy `result_json.assessment_ids[0]`, rồi xem `GET /v1/assessments/{assessment_id}`. Nếu cần tạo lại cả ba file từ cùng nguồn, chạy `python stroke_inference/examples/generate_mock_8_visits.py` trong môi trường đã cài `openpyxl`.
@@ -67,7 +144,7 @@ Thay `.csv` bằng `.xlsx` hoặc `.json` để thử hai định dạng còn l�
 Yêu cầu giải thích cho một assessment đã có:
 
 ```bash
-curl -sS -X POST http://localhost:8000/v1/assessments/ASSESSMENT_ID/explanation
+curl -sS -X POST http://localhost:8888/v1/assessments/ASSESSMENT_ID/explanation
 ```
 
 Theo dõi `job_id` qua `GET /v1/jobs/{job_id}` và lấy kết quả cuối qua `GET /v1/assessments/{assessment_id}`. Giải thích trả chênh lệch điểm ở ba horizon khi bỏ nhóm ICD, lab, note, nhân khẩu học, thời gian và một số visit. PhoBERT dùng nhiều chunk mỗi visit; giao diện chỉ cho biết chunk nào được chú ý, **không** suy diễn mức đóng góp của token hoặc tác động nhân quả. Worker lưu kết quả vào PostgreSQL nên có thể mở lại.
@@ -109,7 +186,7 @@ docker compose -f stroke_inference/compose.yaml up --build -d
 
 Nếu đổi model/fold, phải tái tạo lab stats train-fold, đồng bộ vocab, tokenizer và config trước khi khởi động; loader kiểm tra trọng số đầy đủ. Các biến khác: `HACED_BIND_HOST`, `HACED_PORT`, `HACED_DEVICE`, `HACED_THRESHOLD`, `HACED_CORS_ORIGINS`, `HACED_MAX_UPLOAD_BYTES`, `HACED_MAX_BATCH_SIZE`, `STROKE_DB_USER`, `STROKE_DB_PASSWORD`, `STROKE_DB_NAME`. Hãy đổi mật khẩu DB khi deploy. API và PostgreSQL chỉ ở mạng Compose; Nginx là dịch vụ duy nhất publish cổng ra host.
 
-API chưa có xác thực người dùng. Nút tài khoản và các link liên sản phẩm được giữ từ template MELICARE; trang đăng nhập/dashboard thuộc hệ thống MELICARE và không nằm trong web image này. Các control đó không tự bổ sung xác thực cho API inference. Khi nối dữ liệu bệnh nhân thật, đặt cổng web sau cơ chế xác thực/phân quyền của MELI. Chỉ cần `HACED_CORS_ORIGINS` nếu một FE ở origin khác gọi API trực tiếp. Bản này chỉ dành cho thử nghiệm/shadow mode; chưa xác nhận hiệu chuẩn xác suất hay ngưỡng để tác động quyết định lâm sàng.
+Khi bật MELIDATA_BASE_URL, các API dữ liệu xác minh quyền/tenant qua Melidata; snapshot/trend/assessment đòi đủ quyền đọc nguồn. Publication đòi delegated human token. Khi để URL trống, chế độ standalone cũ vẫn không có đăng nhập, cần bảo vệ ở gateway. Trang đăng nhập/dashboard thuộc portal MELICARE, không nằm trong image này. `MELIDATA_ACCESS_TOKEN` tùy chọn chỉ dành cho backend read được bảo vệ riêng, không thay auth người dùng. Chỉ cần `HACED_CORS_ORIGINS` nếu FE khác origin gọi trực tiếp.
 
 ## Kiểm tra
 
