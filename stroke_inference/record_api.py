@@ -14,6 +14,7 @@ from .fhir_adapter import ADAPTER_VERSION, context_to_request
 from .publication import build_input_snapshot, build_publication
 from .melidata_client import MelidataError
 from .db import IdempotencyConflict
+from .review import ClinicianReview, normalize_review
 
 
 class FromRecord(BaseModel):
@@ -35,6 +36,7 @@ class PublishEvaluation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     accepted: Literal[True]
     patient_ref: str | None = Field(default=None, pattern=r"^Patient/[A-Za-z0-9.-]{1,64}$")
+    review: ClinicianReview | None = None
 
 
 def install_record_routes(app):
@@ -120,8 +122,12 @@ def install_record_routes(app):
         if not assessment.get("patient_ref") and str(assessment["patient_id"]) not in {patient["id"], *[i.get("value") for i in patient.get("identifier", [])]}:
             raise HTTPException(422, "Mã bệnh nhân nhập tay không khớp định danh hồ sơ được chọn")
         try:
-            payload = build_publication(assessment, store.get_assessment_input(str(assessment_id)), store.get_assessment_context(str(assessment_id)), patient_ref)
-            publication = store.prepare_publication(str(assessment_id), patient_ref, request.state.melidata_access["subject"], payload)
+            actor = request.state.melidata_access["subject"]
+            review = normalize_review(assessment, body.review, actor)
+            payload = build_publication(assessment, store.get_assessment_input(str(assessment_id)), store.get_assessment_context(str(assessment_id)), patient_ref, review=review)
+            publication = store.prepare_publication(str(assessment_id), patient_ref, actor, payload, review=review)
+        except IdempotencyConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         if publication["status"] != "published":

@@ -134,8 +134,10 @@
     const index = ++state.visitCounter;
     const node = document.createElement('article');
     node.className = 'si-visit';
-    node.innerHTML = '<div class="si-visit-head"><strong>Lần khám ' + index + '</strong><button class="si-remove-visit" type="button">Xóa lần khám</button></div>' +
-      '<div class="si-visit-body"><div class="inputGroups si-visit-groups">' +
+    node.innerHTML = '<div class="si-visit-head"><div><strong>Lần khám ' + index + '</strong><span class="si-visit-caption"></span></div><div class="si-visit-actions">' +
+      '<button class="si-toggle-visit" type="button" aria-expanded="true" aria-controls="siVisitBody' + index + '"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg><span>Thu gọn</span></button>' +
+      '<button class="si-remove-visit" type="button">Xóa lần khám</button></div></div>' +
+      '<div class="si-visit-body" id="siVisitBody' + index + '"><div class="inputGroups si-visit-groups">' +
       '<div class="inputGroup">' + groupTitle('person', 'Thông tin lần khám') + '<div class="fieldGrid si-form-grid">' +
       field('Mã lần khám', 'si-visit-id', 'text', 'visit-001') +
       field('Nhập viện *', 'si-admit', 'datetime-local') +
@@ -178,7 +180,20 @@
       contextFields.forEach((pair) => set('.si-context-' + pair[0], context[pair[0]] == null ? '' : String(context[pair[0]])));
       (data.labs || []).forEach((lab) => addLab(node, lab));
     }
+    updateVisitCaption(node);
     return node;
+  }
+  function updateVisitCaption(node) {
+    const admit = node.querySelector('.si-admit').value, discharge = node.querySelector('.si-discharge').value;
+    const id = node.querySelector('.si-visit-id').value.trim();
+    node.querySelector('.si-visit-caption').textContent = [id, admit && dateText(admit), discharge && 'đến ' + dateText(discharge)].filter(Boolean).join(' · ') || 'Chưa nhập thông tin lần khám';
+  }
+  function toggleVisit(node, expanded) {
+    const button = node.querySelector('.si-toggle-visit');
+    node.querySelector('.si-visit-body').hidden = !expanded;
+    node.classList.toggle('is-collapsed', !expanded);
+    button.setAttribute('aria-expanded', String(expanded));
+    button.querySelector('span').textContent = expanded ? 'Thu gọn' : 'Mở rộng';
   }
   function optionalNumber(node, cls) {
     const value = node.querySelector(cls).value.trim();
@@ -233,7 +248,10 @@
     const indexTime = readIndexTime();
     const visits = Array.from($('siVisits').querySelectorAll('.si-visit'));
     if (!visits.length) throw new Error('Cần ít nhất một visit.');
-    return { patient_id: patientId, index_time: indexTime, input_visits: visits.map((node, i) => collectVisit(node, i + 1)) };
+    return { patient_id: patientId, index_time: indexTime, input_visits: visits.map((node, i) => {
+      try { return collectVisit(node, i + 1); }
+      catch (error) { toggleVisit(node, true); node.scrollIntoView({ block: 'start', behavior: 'smooth' }); throw error; }
+    }) };
   }
   function localTime(value) {
     const date = new Date(value);
@@ -262,14 +280,23 @@
       $('siRecordFind').disabled = true;
       const query = $('siRecordSearch').value.trim();
       const result = await api('/v1/melidata/patients?' + new URLSearchParams({ [$('siRecordSearchMode').value]: query }));
-      $('siRecordPatient').innerHTML = '<option value="">Chọn bệnh nhân</option>' + (result.entry || []).map(e => {
+      $('siRecordPatient').innerHTML = '<option value="">Nhập hồ sơ mới bằng tay</option>' + (result.entry || []).map(e => {
         const p = e.resource, name = (p.name || []).map(n => n.text || (n.given || []).join(' ') + ' ' + (n.family || '')).join(', ');
-        return '<option value="' + esc(p.id) + '">' + esc(name + ' · ' + ((p.identifier || [])[0] || {}).value) + '</option>';
+        const identifier = ((p.identifier || [])[0] || {}).value || p.id;
+        return '<option value="' + esc(p.id) + '" data-identifier="' + esc(identifier) + '">' + esc(name + ' · ' + identifier) + '</option>';
       }).join('');
+      syncPatientSelection();
       state.recordPreview = null;
       status('siRecordStatus', 'Tìm thấy ' + (result.total || 0) + ' hồ sơ.', false);
     } catch (error) { status('siRecordStatus', error.message, true); }
     finally { $('siRecordFind').disabled = false; }
+  }
+  function syncPatientSelection() {
+    const select = $('siRecordPatient'), selected = !!select.value;
+    $('siPatientIdField').hidden = selected;
+    $('siPatientIdField').closest('.si-record-meta').hidden = selected && state.sharedEnabled;
+    if (selected) $('siPatientId').value = select.selectedOptions[0].dataset.identifier || select.value;
+    state.recordPreview = null;
   }
   async function loadRecord() {
     try {
@@ -292,19 +319,61 @@
       status('siRecordStatus', 'Đang lấy hồ sơ và dự đoán…', false);
       const result = await api('/v1/stroke/predict-from-record', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params) });
       renderAssessment(result);
-      status('siRecordStatus', 'Đã dự đoán. Chọn “Lưu kết quả AI vào hồ sơ” nếu muốn công bố.', false);
+      status('siRecordStatus', 'Đã dự đoán. Duyệt hoặc hiệu chỉnh kết quả trước khi lưu vào hồ sơ.', false);
     } catch (error) { timeline(1); status('siRecordStatus', error.message, true); }
     finally { $('siRecordPredict').disabled = false; }
   }
   async function publishAssessment() {
     if (!state.assessment) return;
     try {
+      const review = collectReview();
       $('siPublish').disabled = true;
+      setReviewDisabled(true);
       status('siPublishStatus', 'Đang lưu kết quả vào hồ sơ…', false);
       const patientRef = state.assessment.patient_ref || ($('siRecordPatient').value ? 'Patient/' + $('siRecordPatient').value : null);
-      const result = await api('/v1/assessments/' + encodeURIComponent(state.assessment.assessment_id) + '/publish', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ accepted: true, patient_ref: patientRef }) });
+      const result = await api('/v1/assessments/' + encodeURIComponent(state.assessment.assessment_id) + '/publish', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ accepted: true, patient_ref: patientRef, review: review }) });
       renderAssessment(result);
-    } catch (error) { status('siPublishStatus', error.message + ' Có thể thử lại để kiểm tra hoặc hoàn tất lần lưu này.', true); $('siPublish').disabled = false; }
+    } catch (error) {
+      try {
+        const fresh = await api('/v1/assessments/' + encodeURIComponent(state.assessment.assessment_id));
+        state.assessment = fresh;
+        if (fresh.review || fresh.publication && fresh.publication.publication_id) renderReview();
+        else setReviewDisabled(false);
+      } catch (_) { setReviewDisabled(false); }
+      const published = state.assessment.publication && state.assessment.publication.status === 'published';
+      $('siPublish').disabled = !!published;
+      status('siPublishStatus', published ? 'Kết quả đã được lưu vào hồ sơ.' : error.message + ' Có thể thử lại để kiểm tra hoặc hoàn tất lần lưu này.', !published);
+    }
+  }
+  function setReviewDisabled(disabled) {
+    $('siReviewPanel').querySelectorAll('input, textarea, #siResetReview').forEach(node => { node.disabled = disabled; });
+  }
+  function renderReview() {
+    const data = state.assessment, review = data.review;
+    const locked = !!(data.publication && data.publication.publication_id);
+    $('siReviewHorizons').innerHTML = data.prediction.horizons.map(h => {
+      const approved = review ? review.horizons.find(item => item.label === h.label) : null;
+      return '<tr><td>Trong ' + esc(h.horizon_days) + ' ngày<small>Đến ' + esc(dateText(h.end_time)) + '</small></td>' +
+        '<td>' + esc(scoreText(h.probability)) + '</td><td><input class="si-reviewed-score" data-label="' + esc(h.label) + '" type="number" min="0" max="1" step="any" required aria-label="Điểm sau duyệt trong ' + esc(h.horizon_days) + ' ngày" value="' + esc(approved ? approved.score : h.probability) + '"></td></tr>';
+    }).join('');
+    $('siReviewNote').value = review ? review.note : '';
+    setReviewDisabled(locked);
+    $('siReviewMeta').textContent = review ? (review.modified ? 'Đã hiệu chỉnh' : 'Đã duyệt') + ' bởi ' + review.reviewed_by + ' · ' + dateText(review.reviewed_at) + (data.publication.status === 'published' ? '.' : '. Nội dung đã chốt; thử lưu lại để hoàn tất.') :
+      locked ? 'Lần lưu đã được chốt với kết quả AI gốc.' : 'Các biểu đồ và phần giải thích bên dưới luôn mô tả kết quả AI gốc. Điểm sau duyệt được lưu riêng cùng nhận định.';
+  }
+  function collectReview() {
+    // A legacy publication has no separate review; preserve its existing intent on retry.
+    if (state.assessment.publication && state.assessment.publication.publication_id && !state.assessment.review) return null;
+    const horizons = Array.from($('siReviewHorizons').querySelectorAll('input')).map(input => {
+      if (!input.checkValidity() || !Number.isFinite(Number(input.value))) {
+        input.focus(); input.reportValidity(); throw new Error('Điểm sau duyệt phải nằm trong khoảng 0 đến 1.');
+      }
+      return { label: input.dataset.label, score: Number(input.value) };
+    });
+    const note = $('siReviewNote').value.trim();
+    const modified = horizons.some((h, i) => h.score !== state.assessment.prediction.horizons[i].probability);
+    if (modified && !note) { $('siReviewNote').focus(); throw new Error('Cần ghi nhận xét hoặc lý do khi hiệu chỉnh điểm AI.'); }
+    return { horizons: horizons, note: note };
   }
   function resultSummary(data) {
     const s = data.data_summary;
@@ -448,7 +517,8 @@
     $('siPublicationBar').hidden = !state.sharedEnabled;
     const published = data.publication && data.publication.status === 'published';
     $('siPublish').disabled = !!published;
-    status('siPublishStatus', published ? 'Đã lưu kết quả AI vào hồ sơ dùng chung.' : 'Kết quả chưa được công bố vào hồ sơ dùng chung.', false);
+    status('siPublishStatus', published ? 'Đã lưu kết quả đã duyệt vào hồ sơ.' : 'Duyệt kết quả rồi chọn lưu vào hồ sơ.', false);
+    renderReview();
     $('siResults').classList.add('show');
     $('siResultTitle').textContent = 'Bệnh nhân ' + data.patient_id;
     $('siResultMeta').textContent = 'Dự đoán tại ' + dateText(data.index_time) + ' · Mã đánh giá ' + data.assessment_id;
@@ -492,7 +562,7 @@
       const queued = await api('/v1/assessments/file', { method: 'POST', body: body });
       const job = await waitJob(queued.job_id, (progress) => {
         const result = progress.result_json || {};
-        status('siUploadStatus', 'Đang xử lý ' + (result.processed || 0) + '/' + queued.total + ' bệnh nhân. Job ' + queued.job_id, false);
+        status('siUploadStatus', 'Đang xử lý ' + (result.processed || 0) + '/' + queued.total + ' bệnh nhân…', false);
       });
       const result = job.result_json || {}, ids = result.assessment_ids || [], errors = result.errors || [];
       status('siUploadStatus', 'Hoàn thành: ' + ids.length + ' đánh giá; ' + errors.length + ' lỗi.', errors.length > 0);
@@ -526,23 +596,35 @@
     $('siRecordFind').addEventListener('click', findRecords);
     $('siRecordLoad').addEventListener('click', loadRecord);
     $('siRecordPredict').addEventListener('click', predictRecord);
+    $('siRecordPatient').addEventListener('change', syncPatientSelection);
     $('siPublish').addEventListener('click', publishAssessment);
     $('siSchemaLink').href = API_BASE + '/v1/schema';
     $('siAddVisit').addEventListener('click', () => addVisit());
+    $('siResetReview').addEventListener('click', () => { renderReview(); });
     $('siVisits').addEventListener('click', (event) => {
       const target = event.target.closest('button');
       if (!target) return;
       if (target.classList.contains('si-add-lab')) addLab(target.closest('.si-visit'));
       if (target.classList.contains('si-remove-lab')) target.closest('.si-lab-row').remove();
       if (target.classList.contains('si-remove-visit')) target.closest('.si-visit').remove();
+      if (target.classList.contains('si-toggle-visit')) toggleVisit(target.closest('.si-visit'), target.getAttribute('aria-expanded') !== 'true');
     });
     $('siVisits').addEventListener('change', (event) => {
+      updateVisitCaption(event.target.closest('.si-visit'));
       if (!event.target.classList.contains('si-lab-name')) return;
       const lab = (state.schema && state.schema.labs || []).find((item) => item.name === event.target.value);
       event.target.closest('.si-lab-row').querySelector('.si-lab-unit').value = lab ? lab.unit : '';
     });
     $('siAnalyze').addEventListener('click', analyze);
     $('siChooseFile').addEventListener('click', () => $('siFile').click());
+    $('siChooseFile').addEventListener('dragover', event => { event.preventDefault(); $('siChooseFile').classList.add('is-dragover'); });
+    $('siChooseFile').addEventListener('dragleave', () => $('siChooseFile').classList.remove('is-dragover'));
+    $('siChooseFile').addEventListener('drop', event => {
+      event.preventDefault(); $('siChooseFile').classList.remove('is-dragover');
+      if (!event.dataTransfer.files.length) return;
+      $('siFile').files = event.dataTransfer.files;
+      $('siFile').dispatchEvent(new Event('change'));
+    });
     $('siFile').addEventListener('change', () => {
       const file = $('siFile').files[0]; $('siUpload').disabled = !file;
       status('siUploadStatus', file ? 'Đã chọn ' + file.name : '', false);
@@ -579,13 +661,11 @@
     addVisit();
     try {
       const integration = await api('/v1/melidata/status');
-      state.sharedEnabled = !!integration.enabled; $('siRecordBlock').hidden = !state.sharedEnabled;
-      if (state.sharedEnabled) {
-        // One time control is shared with manual input; keep it beside record actions.
-        $('siRecordFields').appendChild($('siIndexTimeField'));
-        $('siAssessmentHelp').textContent = 'Nhập tay sử dụng thời điểm dự đoán đã chọn trong khối hồ sơ phía trên. Chỉ nhập các lần khám đã kết thúc trước mốc đó; tối đa 50 lần khám được model sử dụng.';
-      }
-    } catch (_) { $('siRecordBlock').hidden = true; }
+      state.sharedEnabled = !!integration.enabled;
+      $('siRecordSource').hidden = !state.sharedEnabled;
+      $('siRecordControls').hidden = !state.sharedEnabled;
+      if (state.sharedEnabled) $('siRecordFields').appendChild($('siIndexTimeField'));
+    } catch (_) { $('siRecordSource').hidden = true; $('siRecordControls').hidden = true; }
   }
   document.addEventListener('DOMContentLoaded', init);
 })();

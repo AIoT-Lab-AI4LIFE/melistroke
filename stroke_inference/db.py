@@ -11,6 +11,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from .request_context import current_tenant
+from .review import review_intent
 
 
 MIGRATIONS = Path(__file__).parent / "migrations"
@@ -170,7 +171,8 @@ class Storage:
                        a.result_json, a.explanation_json, a.created_at,
                        m.checkpoint_sha256, m.checkpoint_name, m.config_sha256,
                        m.vocab_sha256, m.lab_stats_sha256, m.metadata AS model_metadata,
-                       p.status AS publication_status, p.id AS publication_id, p.result_json AS publication_result
+                       p.status AS publication_status, p.id AS publication_id, p.result_json AS publication_result,
+                       p.review_json AS clinician_review
                 FROM assessments a JOIN model_versions m ON m.id = a.model_version_id
                 LEFT JOIN publications p ON p.assessment_id=a.id AND p.tenant_id=a.tenant_id
                 WHERE a.id = %s AND a.tenant_id=%s
@@ -189,6 +191,7 @@ class Storage:
             "requested_by": row["requested_by"],
             "context_summary": {key: row["context_json"].get(key) for key in ("context_digest", "time_policy", "warnings")} if row["context_json"] else None,
             "publication": {"status": row["publication_status"] or "unpublished", "publication_id": str(row["publication_id"]) if row["publication_id"] else None, "result": row["publication_result"]},
+            "review": row["clinician_review"],
             "created_at": row["created_at"].isoformat(),
             "model": {
                 "checkpoint_sha256": row["checkpoint_sha256"],
@@ -307,14 +310,16 @@ class Storage:
             row = conn.execute("SELECT id FROM assessments WHERE tenant_id=%s AND idempotency_key=%s", (self.tenant_id, key)).fetchone()
         return self.get_assessment(str(row["id"])) if row else None
 
-    def prepare_publication(self, assessment_id: str, patient_ref: str, actor: str, payload: dict) -> dict:
+    def prepare_publication(self, assessment_id: str, patient_ref: str, actor: str, payload: dict, review: dict | None = None) -> dict:
         with self._connect() as conn:
             if not conn.execute("SELECT id FROM assessments WHERE tenant_id=%s AND id=%s", (self.tenant_id, UUID(assessment_id))).fetchone():
                 raise ValueError("Assessment không tồn tại trong tenant")
-            conn.execute("INSERT INTO publications(id,tenant_id,assessment_id,patient_ref,requested_by,payload_json) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT(tenant_id,assessment_id) DO NOTHING", (UUID(payload["publication_id"]), self.tenant_id, UUID(assessment_id), patient_ref, actor, Jsonb(payload)))
+            conn.execute("INSERT INTO publications(id,tenant_id,assessment_id,patient_ref,requested_by,payload_json,review_json) VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(tenant_id,assessment_id) DO NOTHING", (UUID(payload["publication_id"]), self.tenant_id, UUID(assessment_id), patient_ref, actor, Jsonb(payload), Jsonb(review) if review is not None else None))
             row = conn.execute("SELECT * FROM publications WHERE tenant_id=%s AND assessment_id=%s", (self.tenant_id, UUID(assessment_id))).fetchone()
             if row["patient_ref"] != patient_ref or (row["status"] != "published" and row["requested_by"] != actor):
                 raise ValueError("Đánh giá đã được gắn với bệnh nhân hoặc quyết định lưu khác")
+            if review_intent(row["review_json"]) != review_intent(review):
+                raise IdempotencyConflict("Nội dung duyệt đã được chốt cho lần lưu này. Hãy tải lại đánh giá và thử lưu với nội dung đã chốt")
             return {**row, "id": str(row["id"])}
 
     def finish_publication(self, publication_id: str, result: dict | None, error_code: str | None = None) -> None:

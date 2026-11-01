@@ -1,5 +1,8 @@
 """Opt-in HTTP + two real PostgreSQL databases; never uses a production tenant."""
 import os
+import base64
+import copy
+import json
 from uuid import uuid4
 
 import pytest
@@ -107,3 +110,48 @@ def test_shared_record_prediction_and_recoverable_publication(connected, monkeyp
     assert provenances["total"] == 1
     assert all("/_history/" in t["reference"] for t in provenances["entry"][0]["resource"]["target"])
     assert api.post(endpoint, json={"accepted": True}).json()["publication"]["status"] == "published"
+
+
+def test_clinician_edits_are_durable_and_retries_cannot_change_the_approved_result(connected, monkeypatch):
+    api, remote, storage, patient, _ = connected
+    response = api.post("/v1/stroke/predict-from-record", json={"patient_ref": patient, "index_time": INDEX_TIME})
+    assert response.status_code == 201, response.text
+    original = response.json()
+    endpoint = f'/v1/assessments/{original["assessment_id"]}/publish'
+    review = {"horizons": [{"label": h["label"], "score": h["probability"]} for h in original["prediction"]["horizons"]], "note": "Nhận định giả lập: điều chỉnh theo hồ sơ."}
+    review["horizons"][0]["score"] = 0.82
+    assert api.post(endpoint, json={"accepted": True, "review": {**review, "note": " "}}).status_code == 422
+    assert api.post(endpoint, json={"accepted": True, "review": {**review, "horizons": review["horizons"][:-1]}}).status_code == 422
+    publish = MelidataClient.publish
+    lost_response = [True]
+
+    def committed_then_lost(self, payload):
+        receipt = publish(self, payload)
+        if lost_response[0]:
+            lost_response[0] = False
+            raise MelidataError(502, "simulated-lost-response", "Synthetic transport failure")
+        return receipt
+
+    monkeypatch.setattr(MelidataClient, "publish", committed_then_lost)
+    assert api.post(endpoint, json={"accepted": True, "review": review}).status_code == 502
+    stored = storage.get_assessment(original["assessment_id"])
+    assert stored["review"]["horizons"][0]["score"] == 0.82
+    assert stored["review"]["reviewed_by"] == "local-user"
+    assert stored["prediction"] == original["prediction"]
+    changed = copy.deepcopy(review)
+    changed["horizons"][0]["score"] = 0.22
+    assert api.post(endpoint, json={"accepted": True, "review": changed}).status_code == 409
+    saved = api.post(endpoint, json={"accepted": True, "review": review})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["publication"]["status"] == "published"
+    assert saved.json()["review"] == stored["review"]
+    assert remote.request("GET", f"/fhir/r4/RiskAssessment?patient={patient}")["total"] == 1
+    label = original["prediction"]["horizons"][0]["label"]
+    observations = remote.request("GET", f"/fhir/r4/Observation?patient={patient}&code={label}-model-score,{label}-reviewed-score&_count=100")["entry"]
+    scores = {c["code"]: e["resource"] for e in observations for c in e["resource"]["code"].get("coding", [])}
+    assert scores[label + "-model-score"]["valueQuantity"]["value"] == 0.1
+    assert scores[label + "-reviewed-score"]["valueQuantity"]["value"] == 0.82
+    documents = remote.request("GET", f"/fhir/r4/DocumentReference?patient={patient}&_count=100")["entry"]
+    document = next(e["resource"] for e in documents if any(c.get("code") == "ai-clinician-review" for c in e["resource"].get("type", {}).get("coding", [])))
+    content = json.loads(base64.b64decode(document["content"][0]["attachment"]["data"]))
+    assert content["review"] == stored["review"]

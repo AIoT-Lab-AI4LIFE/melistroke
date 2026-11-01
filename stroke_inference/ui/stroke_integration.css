@@ -1,7 +1,22 @@
 /* Task-specific layout only; typography, header and shared components come from
    MELIStroke_Standalone.html. Match its final readable type and color tokens. */
 .si-entry{margin-top:2px}
-.si-history-form,.si-upload-side,.si-visit,.si-result-grid>*{min-width:0}
+.si-history-form,.si-visit,.si-result-grid>*{min-width:0}
+.si-workflow{display:grid;grid-template-columns:minmax(0,1fr) minmax(310px,380px);align-items:center;gap:28px;margin:2px 0 22px}
+body#mcTypography .si-workflow .timeline{margin:0!important;padding:0!important;min-width:0}
+body#mcTypography .si-workflow .timelineLine{left:16.66%!important;right:16.66%!important}
+body#mcTypography .si-workflow .timelineStep b{font-size:16px!important}
+body#mcTypography .si-workflow .timelineStep>span{font-size:13px!important}
+.si-upload-toolbar{min-width:0;padding:14px 16px;border:1px solid var(--read-line,#d8e3eb);border-radius:14px;background:#fff}
+.si-file-actions{display:flex;gap:10px}.si-file-actions>.si-btn{flex:1;min-width:0}
+body#mcTypography .si-file-actions>.si-btn{font-size:15px!important;padding:9px 12px!important;min-height:44px!important}
+.si-file-trigger.is-dragover{outline:3px solid #128ac340;background:#dff2fc}
+.si-file-caption{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--read-secondary);margin-top:9px}
+.si-file-caption a{color:#096f9e;text-decoration:underline;text-underline-offset:3px}
+.si-upload-toolbar .si-status{font-size:13px;margin-top:8px}
+body#mcTypography .si-entry-grid{grid-template-columns:minmax(0,1fr)!important}
+.si-entry-grid .si-section-heading{margin-top:0}
+body#mcTypography [hidden]{display:none!important}
 .si-field{display:block;min-width:0}
 .si-field>span{display:block;margin-bottom:8px;color:var(--read-secondary,#435f73);font-size:16px;font-weight:700;line-height:1.45}
 .si-field>span b{color:var(--read-red,#aa3545)}
@@ -21,12 +36,17 @@ body#mcTypography .si-help{font-size:14px!important;margin:12px 0 0}
 .si-btn-primary{background:var(--suite-yellow,#ffd45c);color:var(--read-ink,#173c54);border:1px solid #e5b83e}.si-btn-primary:hover{background:#ffce44}.si-btn:disabled{opacity:.65;cursor:not-allowed}
 .si-field .si-time-hint{display:block;margin-top:8px;font-weight:400;color:var(--read-secondary,#435f73);font-size:13px;line-height:1.5}
 .si-field input[aria-invalid="true"]{border-color:var(--read-red,#aa3545)!important;box-shadow:0 0 0 2px #aa354520}
-.si-index-group .fieldGrid>.field:only-child{grid-column:1/-1}
 .si-visits{display:grid;gap:18px}
 .si-visit{border:1px solid var(--read-line,#d8e3eb);border-radius:16px;background:#fff;overflow:hidden}
 .si-visit-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;background:linear-gradient(105deg,#fbfdff,#f3faff);border-bottom:1px solid var(--read-divider,#e8eef3)}
 .si-visit-head strong{color:var(--read-ink);font-size:17px;font-weight:800}
-.si-visit-head button{border:1px solid #efd7dc;border-radius:9px;background:#fff7f8;color:var(--read-red);padding:6px 11px;font-weight:700}
+.si-visit-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.si-visit-head button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:38px;border:1px solid #efd7dc;border-radius:9px;background:#fff7f8;color:var(--read-red);padding:6px 11px;font-weight:700;cursor:pointer}
+.si-visit-head .si-toggle-visit{background:#fff;color:#126d9b;border-color:#c5e4f3}
+.si-toggle-visit svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;transition:transform .15s}
+.si-toggle-visit[aria-expanded="false"] svg{transform:rotate(180deg)}
+.si-visit.is-collapsed .si-visit-head{border-bottom:0}
+.si-visit-caption{display:block;margin-top:4px;color:var(--read-secondary);font-size:13px;font-weight:400}
 .si-visit-body{padding:18px}
 body#mcTypography .si-visit-groups{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:16px!important;align-items:start!important}
 .si-visit-groups .inputGroup{min-width:0}
@@ -49,10 +69,9 @@ body#mcTypography.suite-clinical .si-visit summary>b{font-size:22px!important;li
 .si-entry-actions{gap:12px;flex-wrap:wrap;align-items:center}.si-entry-actions>span{flex:0 0 100%;text-align:center;font-size:14px;color:var(--read-secondary)}
 .si-action-icon{width:21px;height:21px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linejoin:round}
 #siAnalyze{display:inline-flex;align-items:center;justify-content:center;gap:10px}
-.si-upload-side{align-self:start}.si-upload-help a{color:#096f9e;text-decoration:underline;text-underline-offset:3px}
-.si-upload-side .si-btn{width:100%;margin-top:12px}.si-status{padding:0;overflow-wrap:anywhere}.si-status:empty{display:none}.si-status.error,#siManualStatus.error{color:var(--read-red)}
-.si-upload-side .si-status{margin-top:12px}
+.si-status{padding:0;overflow-wrap:anywhere}.si-status:empty{display:none}.si-status.error,#siManualStatus.error{color:var(--read-red)}
 .si-import-results{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;overflow-wrap:anywhere}.si-import-results:empty{display:none}
+.si-upload-toolbar .si-import-results{max-height:140px;overflow-y:auto}
 .si-import-results button{border:1px solid #c5e4f3;background:#f1f9fe;color:#126d9b;padding:8px 11px;border-radius:9px}
 .si-import-results span{color:var(--read-red);font-size:14px}
 .si-results{scroll-margin-top:170px}
@@ -82,6 +101,22 @@ body#mcTypography .si-result-grid{align-items:start!important;margin-top:22px!im
 .si-record-block{margin:0 20px 20px;padding:18px;border:1px solid #d8e4ed;border-radius:12px;background:#f6fafc}
 .si-record-block h3{margin:0 0 14px}.si-record-actions,.si-publication-bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
 .si-record-block .si-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
+.si-record-meta{margin-top:16px}.si-record-meta:has(#siPatientIdField[hidden]){grid-template-columns:minmax(0,1fr)}
+.si-record-meta>.field:only-child{grid-column:1/-1}
+.si-record-actions{margin-top:14px}
+.si-review-panel{margin:0 0 22px;padding:20px;border:1px solid #c5dfe9;border-radius:16px;background:#f6fbfe}
+.si-review-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+.si-review-heading h3{margin:0}.si-review-heading p{margin:7px 0 16px;font-size:14px;line-height:1.55;color:var(--read-secondary)}
+.si-review-table-wrap{overflow-x:auto}.si-review-table{width:100%;border-collapse:collapse;text-align:left}
+.si-review-table th,.si-review-table td{padding:12px;border-bottom:1px solid var(--read-line,#d8e3eb);font-size:15px}
+.si-review-table th{font-weight:700;color:var(--read-secondary)}.si-review-table td:first-child{font-weight:700;color:var(--read-ink)}
+.si-review-table td small{display:block;font-size:12px;color:var(--read-secondary);font-weight:400;margin-top:4px}
+.si-review-table input{width:100%;max-width:180px;min-width:100px;min-height:44px;border:1px solid var(--read-control,#b8cad7);border-radius:9px;padding:8px 10px;color:var(--read-text);background:#fff;font:inherit}
+.si-review-table input:disabled,.si-review-note textarea:disabled{background:#eef3f6;color:var(--read-secondary)}
+.si-review-note{margin-top:16px}.si-review-note>span small{font-size:13px;font-weight:400}
+.si-review-panel .si-publication-bar{margin:16px 0 0;background:#fff}
 .si-publication-bar{padding:14px 18px;margin-bottom:16px;background:#f1f7fc;border:1px solid #dce7ee;border-radius:12px}
 .si-publication-bar span{font-size:12px;color:#536d80}.si-record-block[hidden],.si-publication-bar[hidden]{display:none}
 @media(max-width:760px){.si-record-block .si-form-grid{grid-template-columns:1fr}}
+@media(max-width:1000px){.si-workflow{grid-template-columns:minmax(0,1fr);gap:18px}.si-upload-toolbar{max-width:none}.si-file-actions{justify-content:flex-end}.si-file-actions>.si-btn{flex:0 1 200px}.si-file-caption{justify-content:flex-end}}
+@media(max-width:600px){.si-workflow{gap:16px}.si-visit-head{align-items:flex-start;flex-wrap:wrap;padding:12px}.si-visit-actions{margin-left:auto}.si-visit-head button{font-size:13px;padding:6px 9px}.si-review-heading{flex-direction:column;gap:0}.si-review-heading .si-btn{margin-bottom:12px}.si-review-panel{padding:14px}.si-review-table th,.si-review-table td{padding:10px 6px;font-size:13px}.si-file-actions>.si-btn{flex:1}.si-file-caption{justify-content:space-between}.si-review-table td small{font-size:11px}}

@@ -69,11 +69,35 @@ Body cho context và predict-from-record (thay id từ API tìm Patient):
 
 FE có thể gửi thêm `expected_context_digest` nhận từ preview để từ chối bằng 409 nếu nguồn/mapping thay đổi. Predict hỗ trợ `Idempotency-Key`; dùng lại cùng key với intent khác trả 409. Nút dự đoán từ hồ sơ dùng dữ liệu Melidata; sửa form là đầu vào thử nghiệm cho nút **Phân tích dữ liệu**, không sửa hồ sơ nguồn.
 
-Publish chỉ nhận body sau; score lấy từ assessment đã lưu, không tin score do FE gửi:
+Publish chấp nhận kết quả AI gốc hoặc phần duyệt của bác sĩ. Body cũ vẫn dùng được để lưu nguyên kết quả AI:
 
 ```json
 {"accepted": true}
 ```
+
+Giao diện có vùng **Duyệt kết quả trước khi lưu**: sửa điểm từng horizon trong khoảng 0–1 và nhập nhận định. Khi đổi điểm, phải ghi lý do. Ví dụ với checkpoint hiện tại có ba horizon:
+
+```json
+{
+  "accepted": true,
+  "review": {
+    "horizons": [
+      {"label": "stroke_7d", "score": 0.12},
+      {"label": "stroke_30d", "score": 0.28},
+      {"label": "stroke_90d", "score": 0.46}
+    ],
+    "note": "Ví dụ giả lập: bác sĩ hiệu chỉnh điểm sau khi xem xét hồ sơ."
+  }
+}
+```
+
+`review.horizons` phải có đúng toàn bộ label của `prediction.horizons`, mỗi label một lần. Backend kiểm tra điểm hữu hạn trong 0–1, lấy horizon/ngày/ngưỡng và điểm AI gốc từ assessment, lấy người duyệt từ phiên truy cập. Giá trị đã duyệt là điểm nhận định; không tự coi là xác suất đã hiệu chuẩn. Các thang điểm đối chiếu và phần giải thích vẫn dựa trên dữ liệu/model gốc.
+
+Database Stroke lưu review tại `publications.review_json`, gồm điểm AI gốc, điểm sau duyệt, nhận định, người và thời điểm duyệt. `assessments.result_json` và `assessment_horizons` giữ đầu ra model gốc. `GET /v1/assessments/{id}` trả thêm `review` (`null` nếu chưa có).
+
+Khi công bố, Melidata nhận Observation `*-model-score` cho điểm AI gốc; Observation `*-reviewed-score` cho điểm sau duyệt, dẫn xuất từ điểm gốc và DocumentReference `ai-clinician-review`. RiskAssessment dùng nội dung đã duyệt, có nhận định và basis tới các kết quả liên quan. DocumentReference chứa JSON review cùng đầu ra AI, định danh người duyệt và thời điểm duyệt; Provenance vẫn do Melidata tạo. Dùng các resource/profile đã có và policy publisher hiện tại.
+
+Review được chốt cùng publication intent ngay lần bấm lưu đầu tiên. Retry phải giữ nguyên nội dung; đổi điểm/nhận định sau khi đã chốt trả `409`. Giao diện khóa phần duyệt sau khi chốt và cho phép thử lưu lại nếu mất kết nối. Muốn có nhận định mới sau khi đã lưu thì tạo đánh giá mới; luồng sửa resource đã công bố chưa có trong màn hình này.
 
 Với assessment nhập tay/file chưa gắn hồ sơ, gửi thêm `patient_ref`; mã bệnh nhân phải khớp FHIR id hoặc identifier của Patient. FE chọn hồ sơ trước khi bấm lưu. Kết quả gồm `publication.status=published` và receipt. Nếu mất kết nối, bấm lại để retry intent đã lưu; kể cả Melidata đã commit cũng không tạo đôi. Retry pending phải do cùng actor, dùng token còn hiệu lực; không có worker giữ token để tự công bố.
 
@@ -98,6 +122,16 @@ Compose chạy PostgreSQL, API, worker xử lý upload/giải thích và Nginx p
 Mặc định cổng web chỉ bind vào `127.0.0.1:8888`. Khi cần hệ thống khác truy cập qua mạng, cấu hình `HACED_BIND_HOST=0.0.0.0` và `HACED_PORT` theo môi trường, rồi trỏ menu của hệ thống đó đến URL trang. Các link sang sản phẩm MELI khác trong template vẫn là link tương đối; cần thay bằng URL thật khi kết nối điều hướng liên sản phẩm.
 
 UI dùng thiết kế [`assets/MELIStroke_Standalone.html`](assets/MELIStroke_Standalone.html) làm nguồn cho header, navigation, màu và font nhúng (Nunito Sans, Plus Jakarta Sans, Poppins). Builder ghép `ui/stroke_main.html`, `ui/stroke_integration.css`, `ui/stroke_integration.js` vào template và loại logic risk/chart giả lập. Form và kết quả sử dụng API thật; các script menu, tài khoản và kéo thả file của thiết kế được giữ lại. Font được nhúng nên không cần Google Fonts. Không sửa tay `ui/MELIStroke.html`, vì đây là file sinh tự động. Khi chuyển code sang server khác cần mang theo cả template trong `assets/`.
+
+Khối tải/phân tích file nằm gọn bên phải ba bước đánh giá trên desktop; màn hình nhỏ tự xếp xuống dưới. Lịch sử thăm khám dùng toàn bộ chiều ngang. Mã bệnh nhân/thời điểm dự đoán nằm trong **Hồ sơ bệnh nhân**; khi chọn hồ sơ đã có, mã được lấy từ lựa chọn và ẩn ô nhập mã riêng. Mỗi lần khám có button mũi tên **Thu gọn/Mở rộng** bên cạnh **Xóa lần khám**, hỗ trợ bàn phím và giữ nguyên dữ liệu khi đóng.
+
+Để cập nhật bản giao diện và phần duyệt trên server Stroke, chạy tại thư mục gốc repo:
+
+```bash
+docker compose --env-file stroke_inference/.env -f stroke_inference/compose.yaml up -d --build --wait
+```
+
+API/worker tự áp dụng migration `003_clinician_review.sql` khi khởi động, thêm cột nullable cho review và tương thích publication cũ. Đây là thay đổi phía Stroke; service Melidata tiếp tục nhận bundle qua endpoint publication hiện có.
 
 Để cập nhật riêng giao diện trên hệ thống đang chạy:
 
