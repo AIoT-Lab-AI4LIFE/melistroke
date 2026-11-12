@@ -5,6 +5,8 @@ scipy
 pyyaml
 tqdm
 matplotlib
+httpx>=0.27,<1
+pydantic>=2,<3
 torch
 transformers
 underthesea==9.5.0

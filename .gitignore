@@ -114,6 +114,11 @@ mimic-iv/
 *.7z
 tests/*
 !tests/test_bachmai_analysis.py
+!tests/test_bachmai_qwen_pilot.py
+!tests/test_bachmai_v2.py
+!tests/fixtures/
+tests/fixtures/*
+!tests/fixtures/bachmai_qwen_pilot.json
 tmp/
 .env
 TEE4EHR/

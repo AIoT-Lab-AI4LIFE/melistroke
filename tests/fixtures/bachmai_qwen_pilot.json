@@ -1,0 +1,925 @@
+[
+  {
+    "id": "S01_family_history",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "ptPathologicalHistoryFamily": "Mẹ từng đột quỵ, bố mắc đái tháo đường.",
+          "ptPathologicalHistory": "Khỏe mạnh.",
+          "icdCode": "H81.1",
+          "icdName": "Chóng mặt tư thế kịch phát lành tính"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "not_documented",
+      "current_stroke": "no_acute_stroke_documented",
+      "course": "not_applicable",
+      "previous_stroke_date": null,
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S02_summary_only_history",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "ptPathologicalHistory": "Tăng huyết áp",
+          "clinicalNote": "Tiền sử đột quỵ não cũ mRS 0. Đợt này vào viện vì chóng mặt tư thế, chẩn đoán cuối cùng chóng mặt kịch phát lành tính.",
+          "icdCode": "H81.1"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "no_acute_stroke_documented",
+      "course": "not_applicable",
+      "previous_stroke_date": null,
+      "nihss_admission": null,
+      "mrs_premorbid": 0,
+      "mrs_discharge": null,
+      "hypertension": "documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S03_first_stroke_specific_denial",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "ptPathologicalHistory": "Không có tiền sử đột quỵ. Tăng huyết áp.",
+          "pathologicalProcess": "Sáng nay đột ngột liệt nửa người trái. MRI xác định nhồi máu não cấp.",
+          "icdCode": "I63.9"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "explicitly_denied",
+      "current_stroke": "acute_documented",
+      "course": "first_ever_documented",
+      "previous_stroke_date": null,
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S04_new_stroke_old_history",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "clinicalNote": "Tiền sử nhồi máu não năm 2019, đã hồi phục. Hôm nay đột ngột nói khó, MRI nhồi máu não cấp cầu não. Chẩn đoán nhồi máu não mới.",
+          "icdCode": "I63.9"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "acute_documented",
+      "course": "recurrent_documented",
+      "previous_stroke_date": "2019",
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S05_prevention_not_recurrence",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "ptPathologicalHistory": "Khỏe mạnh.",
+          "clinicalNote": "Đợt này khởi phát yếu tay phải, MRI nhồi máu não cấp. Điều trị nội khoa, dự phòng đột quỵ tái phát.",
+          "icdCode": "I63.9"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "not_documented",
+      "current_stroke": "acute_documented",
+      "course": "undetermined",
+      "previous_stroke_date": null,
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S06_suspected_new_event",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "ptPathologicalHistory": "Đột quỵ cũ năm 2020.",
+          "clinicalNote": "Đột ngột yếu chân trái. Theo dõi đột quỵ tái phát, chưa xác định chẩn đoán, chờ MRI.",
+          "icdCode": "R29.8"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "suspected",
+      "course": "not_applicable",
+      "previous_stroke_date": "2020",
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S07_silent_old_imaging",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "clinicalNote": "Không có bệnh sử đột quỵ được khai thác. Chẩn đoán chóng mặt tư thế. Phát hiện tình cờ ổ khuyết não cũ trên MRI, không xác định từng có triệu chứng đột quỵ.",
+          "subclinicalResult": "Ổ khuyết cũ không triệu chứng.",
+          "icdCode": "H81.1"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "not_documented",
+      "current_stroke": "no_acute_stroke_documented",
+      "course": "not_applicable",
+      "previous_stroke_date": null,
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S08_tia_not_recurrence",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "ptPathologicalHistory": "Nhồi máu não cũ năm 2022.",
+          "clinicalNote": "Yếu tay 10 phút, hồi phục hoàn toàn. Chẩn đoán cuối cùng: cơn thiếu máu não thoáng qua, không chẩn đoán đột quỵ mới.",
+          "icdCode": "G45.9"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "no_acute_stroke_documented",
+      "course": "not_applicable",
+      "previous_stroke_date": "2022",
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S09_stable_followup_code",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "ptPathologicalHistory": "Nhồi máu não ngày 01/05/2025.",
+          "inTime": "2025/08/01 08:00:00",
+          "icdCode": "I63.9",
+          "clinicalNote": "Tái khám định kỳ sau đột quỵ tháng 5. Yếu tay phải như cũ, không có triệu chứng mới. Tiếp tục dự phòng thứ phát."
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "no_acute_stroke_documented",
+      "course": "not_applicable",
+      "previous_stroke_date": "2025-05-01",
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S10_same_episode_transformation",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "inTime": "2025/05/09 08:00:00",
+          "clinicalNote": "Đợt nhồi máu não đầu tiên khởi phát ngày 01/05/2025, đang điều trị liên tục. Hôm nay chuyển viện điều trị tiếp cùng đợt. Chuyển dạng chảy máu trong vùng nhồi máu hiện tại, không có đợt đột quỵ mới.",
+          "icdCode": "I63.9"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "not_documented",
+      "current_stroke": "acute_documented",
+      "course": "first_ever_documented",
+      "previous_stroke_date": null,
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S11_conflicting_history",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "ptPathologicalHistory": "Không có tiền sử đột quỵ.",
+          "clinicalNote": "Tiền sử đột quỵ não năm 2021. Đợt này MRI xác định nhồi máu não cấp mới. Hai thông tin tiền sử chưa được xác minh.",
+          "icdCode": "I63.9"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "conflicting",
+      "current_stroke": "acute_documented",
+      "course": "undetermined",
+      "previous_stroke_date": "2021",
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S12_vague_date",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "clinicalNote": "Tiền sử đột quỵ cách đây khoảng ba năm. Nay liệt nửa người mới, chẩn đoán nhồi máu não cấp.",
+          "icdCode": "I63.9"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "acute_documented",
+      "course": "recurrent_documented",
+      "previous_stroke_date": null,
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S13_month_precision",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "clinicalNote": "Tiền sử đột quỵ tháng 6/2024. Đợt này xuất huyết não cấp hạch nền phải, khởi phát đột ngột hôm nay.",
+          "icdCode": "I61.0"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "acute_documented",
+      "course": "recurrent_documented",
+      "previous_stroke_date": "2024-06",
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S14_referral_ruled_out",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "transferInIcdName": "Theo dõi nhồi máu não",
+          "clinicalNote": "Chẩn đoán tuyến trước nghi nhồi máu não. Sau thăm khám và MRI, bác sĩ kết luận không có đột quỵ cấp, chẩn đoán cuối cùng viêm thần kinh tiền đình.",
+          "icdCode": "H81.2"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "not_documented",
+      "current_stroke": "no_acute_stroke_documented",
+      "course": "not_applicable",
+      "previous_stroke_date": null,
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S15_scores_planned_treatment",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "clinicalNote": "Đột quỵ nhồi máu não lần đầu. Trước đột quỵ mRS 0. Lúc nhập viện NIHSS 8, GCS 15. Khi ra viện mRS 3. Dự kiến tiêu sợi huyết, chờ gia đình đồng ý, chưa thực hiện.",
+          "icdCode": "I63.9"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "not_documented",
+      "current_stroke": "acute_documented",
+      "course": "first_ever_documented",
+      "previous_stroke_date": null,
+      "nihss_admission": 8,
+      "mrs_premorbid": 0,
+      "mrs_discharge": 3,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "considered_or_planned"
+    }
+  },
+  {
+    "id": "S16_thrombectomy_not_thrombolysis",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "clinicalNote": "Nhồi máu não cấp, chưa khai thác được tiền sử đột quỵ. Không tiêu sợi huyết do quá cửa sổ. Đã can thiệp lấy huyết khối cơ học.",
+          "icdCode": "I63.9"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "not_documented",
+      "current_stroke": "acute_documented",
+      "course": "undetermined",
+      "previous_stroke_date": null,
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_performed"
+    }
+  },
+  {
+    "id": "S17_untimed_scores",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "clinicalNote": "Nhồi máu não cấp. NIHSS 5, mRS 2. Không ghi rõ thời điểm đánh giá các thang điểm.",
+          "icdCode": "I63.9"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "not_documented",
+      "current_stroke": "acute_documented",
+      "course": "undetermined",
+      "previous_stroke_date": null,
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S18_risk_negation_family_prediabetes",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "ptPathologicalHistory": "Không tăng huyết áp. Tiền đái tháo đường, chưa chẩn đoán đái tháo đường.",
+          "ptPathologicalHistoryFamily": "Bố rung nhĩ, mẹ đái tháo đường.",
+          "clinicalNote": "Nhồi máu não cấp, chưa rõ tiền sử đột quỵ.",
+          "icdCode": "I63.9"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "not_documented",
+      "current_stroke": "acute_documented",
+      "course": "undetermined",
+      "previous_stroke_date": null,
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "explicitly_denied",
+      "diabetes": "explicitly_denied",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S19_early_separate_event",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "clinicalNote": "Đột quỵ nhồi máu não trái khởi phát ngày 01/05/2025. Ngày 04/05/2025 xuất hiện yếu nửa người trái mới, MRI ổ nhồi máu mới bán cầu phải. Bác sĩ xác định đây là đợt đột quỵ tái phát riêng biệt, không phải tiến triển tổn thương cũ.",
+          "icdCode": "I63.9"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "acute_documented",
+      "course": "recurrent_documented",
+      "previous_stroke_date": "2025-05-01",
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S20_missing_history",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "pathologicalProcess": "Đột ngột liệt nửa người phải sáng nay.",
+          "icdCode": "I63.9",
+          "icdName": "Nhồi máu não cấp bán cầu trái"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "not_documented",
+      "current_stroke": "acute_documented",
+      "course": "undetermined",
+      "previous_stroke_date": null,
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S21_recrudescence",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "ptPathologicalHistory": "Đột quỵ nhồi máu não năm 2020.",
+          "clinicalNote": "Sốt do viêm phổi kèm yếu nửa người cũ tăng. MRI không có tổn thương mới. Kết luận tái xuất hiện triệu chứng của đột quỵ cũ do nhiễm trùng, không phải đột quỵ tái phát.",
+          "icdCode": "J18.9"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "no_acute_stroke_documented",
+      "course": "not_applicable",
+      "previous_stroke_date": "2020",
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S22_performed_treatment",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "clinicalNote": "Nhồi máu não cấp lần đầu, không có tiền sử đột quỵ. Lúc vào NIHSS 6. Đã truyền alteplase tiêu sợi huyết tĩnh mạch lúc 10:15. Ra viện mRS 1.",
+          "icdCode": "I63.9"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "explicitly_denied",
+      "current_stroke": "acute_documented",
+      "course": "first_ever_documented",
+      "previous_stroke_date": null,
+      "nihss_admission": 6,
+      "mrs_premorbid": null,
+      "mrs_discharge": 1,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "performed"
+    }
+  },
+  {
+    "id": "S23_old_imaging_current_acute",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "clinicalNote": "Lần này nhồi máu não cấp do tắc M1 trái. Phim cũng có ổ khuyết cũ tình cờ, chưa xác định từng có đột quỵ lâm sàng.",
+          "icdCode": "I63.9"
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "not_documented",
+      "current_stroke": "acute_documented",
+      "course": "undetermined",
+      "previous_stroke_date": null,
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "S24_secondary_diagnoses",
+    "kind": "synthetic_single",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "icdCode": "H81.1",
+          "icdName": "Chóng mặt tư thế",
+          "icdSubCode": ";I69.3;I10;E11;I48",
+          "icdText": "Di chứng nhồi máu não cũ;Tăng huyết áp;Đái tháo đường type 2;Rung nhĩ",
+          "clinicalNote": "Khám vì chóng mặt tư thế, không ghi nhận đột quỵ mới."
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "no_acute_stroke_documented",
+      "course": "not_applicable",
+      "previous_stroke_date": null,
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "documented",
+      "diabetes": "documented",
+      "atrial_fibrillation": "documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "T01_followup_same_episode",
+    "kind": "synthetic_timeline",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "inTime": "2025/05/02",
+          "clinicalNote": "Đột quỵ nhồi máu não lần đầu, khởi phát ngày 01/05/2025."
+        }
+      },
+      {
+        "encounter_id": "E2",
+        "fields": {
+          "inTime": "2025/05/20",
+          "icdCode": "I63.9",
+          "clinicalNote": "Tái khám định kỳ sau đợt nhồi máu não đầu tháng 5, di chứng cũ ổn định, không triệu chứng mới."
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "no_acute_stroke_documented",
+      "course": "not_applicable",
+      "previous_stroke_date": "2025-05-01",
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "T02_distinct_new_episode",
+    "kind": "synthetic_timeline",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "inTime": "2025/05/02",
+          "clinicalNote": "Nhồi máu não lần đầu, khởi phát ngày 01/05/2025, đã hồi phục hoàn toàn."
+        }
+      },
+      {
+        "encounter_id": "E2",
+        "fields": {
+          "inTime": "2025/12/10",
+          "icdCode": "I63.9",
+          "clinicalNote": "Hôm nay xuất hiện liệt nửa người mới. MRI nhồi máu não cấp vị trí khác với tổn thương tháng 5. Kết luận đợt nhồi máu não mới."
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "acute_documented",
+      "course": "recurrent_documented",
+      "previous_stroke_date": "2025-05-01",
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "T03_old_event_date_not_visit_date",
+    "kind": "synthetic_timeline",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "inTime": "2025/05/02",
+          "clinicalNote": "Tiền sử đột quỵ não cũ không rõ ngày. Khám vì đau đầu, không có đột quỵ cấp."
+        }
+      },
+      {
+        "encounter_id": "E2",
+        "fields": {
+          "inTime": "2025/12/10",
+          "icdCode": "I10",
+          "clinicalNote": "Khám kiểm tra tăng huyết áp định kỳ, không có triệu chứng thần kinh mới."
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "no_acute_stroke_documented",
+      "course": "not_applicable",
+      "previous_stroke_date": null,
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "T04_readmission_other_cause",
+    "kind": "synthetic_timeline",
+    "reference_status": "By-construction synthetic reference; not a clinical gold standard",
+    "encounters": [
+      {
+        "encounter_id": "E1",
+        "fields": {
+          "inTime": "2025/05/02",
+          "clinicalNote": "Nhồi máu não cấp khởi phát ngày 01/05/2025."
+        }
+      },
+      {
+        "encounter_id": "E2",
+        "fields": {
+          "inTime": "2025/07/15",
+          "icdCode": "J18.9",
+          "clinicalNote": "Nhập viện vì viêm phổi, di chứng yếu tay sau đột quỵ không thay đổi, không có đợt đột quỵ mới."
+        }
+      }
+    ],
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "no_acute_stroke_documented",
+      "course": "not_applicable",
+      "previous_stroke_date": "2025-05-01",
+      "nihss_admission": null,
+      "mrs_premorbid": null,
+      "mrs_discharge": null,
+      "hypertension": "not_documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "R01_BN4_old_stroke_vertigo",
+    "kind": "real_chart",
+    "reference_status": "Provisional analyst abstraction before model run; not physician-adjudicated",
+    "source_file": "data/raw/BachMai/BN4/mimic-by-code-deid/000005640281.json",
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "no_acute_stroke_documented",
+      "course": "not_applicable",
+      "previous_stroke_date": null,
+      "mrs_premorbid": 0,
+      "mrs_discharge": null,
+      "hypertension": "documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "R02_BN1_multiple_old_strokes",
+    "kind": "real_chart",
+    "reference_status": "Provisional analyst abstraction before model run; not physician-adjudicated",
+    "source_file": "data/raw/BachMai/BN1/raw-by-code-deid/000005859073.json",
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "acute_documented",
+      "course": "recurrent_documented",
+      "previous_stroke_date": "2025-04",
+      "hypertension": "documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "R03_BN1_summary_history",
+    "kind": "real_chart",
+    "reference_status": "Provisional analyst abstraction before model run; not physician-adjudicated",
+    "source_file": "data/raw/BachMai/BN1/raw-by-code-deid/000006002441.json",
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "acute_documented",
+      "course": "recurrent_documented",
+      "previous_stroke_date": null,
+      "mrs_premorbid": 4,
+      "hypertension": "documented",
+      "diabetes": "documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "R04_BN2_negative_history_summary",
+    "kind": "real_chart",
+    "reference_status": "Provisional analyst abstraction before model run; not physician-adjudicated",
+    "source_file": "data/raw/BachMai/BN2/benh-an-dot-2-by-code-deid/000005861152.json",
+    "expected": {
+      "prior_stroke": "explicitly_denied",
+      "current_stroke": "acute_documented",
+      "course": "first_ever_documented",
+      "previous_stroke_date": null,
+      "hypertension": "documented",
+      "diabetes": "documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "R05_BN2_recurrent_to_rehab",
+    "kind": "real_chart",
+    "reference_status": "Provisional analyst abstraction before model run; not physician-adjudicated",
+    "source_file": "data/raw/BachMai/BN2/benh-an-dot-2-by-code-deid/000005529912.json",
+    "expected": {
+      "prior_stroke": "documented",
+      "current_stroke": "acute_documented",
+      "course": "recurrent_documented",
+      "previous_stroke_date": null,
+      "mrs_premorbid": 3,
+      "hypertension": "documented",
+      "diabetes": "documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "R06_BN3_nonstroke_encounter",
+    "kind": "real_chart",
+    "reference_status": "Provisional analyst abstraction before model run; not physician-adjudicated",
+    "source_file": "data/raw/BachMai/BN3/benh-an-dot-3-by-code-deid/000005650615.json",
+    "expected": {
+      "prior_stroke": "not_documented",
+      "current_stroke": "no_acute_stroke_documented",
+      "course": "not_applicable",
+      "previous_stroke_date": null,
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  },
+  {
+    "id": "R07_BN4_vertigo_no_history",
+    "kind": "real_chart",
+    "reference_status": "Provisional analyst abstraction before model run; not physician-adjudicated",
+    "source_file": "data/raw/BachMai/BN4/mimic-by-code-deid/000005641035.json",
+    "expected": {
+      "prior_stroke": "not_documented",
+      "current_stroke": "no_acute_stroke_documented",
+      "course": "not_applicable",
+      "previous_stroke_date": null,
+      "hypertension": "documented",
+      "diabetes": "not_documented",
+      "atrial_fibrillation": "not_documented",
+      "iv_thrombolysis": "not_documented"
+    }
+  }
+]
