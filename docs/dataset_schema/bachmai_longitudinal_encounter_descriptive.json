@@ -1,0 +1,466 @@
+{
+  "schema_guidance": {
+    "purpose": "Mẫu cấu trúc đích: một JSON cho một lượt khám hoặc đợt điều trị, dùng ghép lịch sử bệnh nhân để phân tích và xây dựng bài toán dự báo đột quỵ. Mọi giá trị trong file này là MÔ TẢ trường, không phải dữ liệu bệnh nhân hay JSON Schema dùng để validate. Khối hướng dẫn này có thể đặt ở cấp tài liệu/gói xuất thay vì lặp trong từng bản ghi thực tế.",
+    "record_granularity": "Một encounter có thể là ngoại trú, cấp cứu hoặc nội trú; chuyển khoa trong cùng đợt không tự tạo encounter hay biến cố đột quỵ mới. Các encounter của cùng bệnh nhân phải liên kết được bằng patient_id ổn định.",
+    "core_priority": "Ưu tiên bắt buộc: schema_version, record_metadata, patient_id, patient_id_namespace, encounter_id, loại lượt điều trị, thời gian bắt đầu nếu biết, và trạng thái thu thập từng modality. Xuất các chẩn đoán, văn bản, xét nghiệm, phép đo và mốc thời gian thực có; trường chưa thu được để thiếu có lý do. Không cần có đủ mọi modality mới gửi được một lượt điều trị.",
+    "clinical_data_priority": "Để dự báo theo thời gian đáng tin cậy, ưu tiên bổ sung thời điểm thông tin có sẵn, toàn bộ lịch sử các lượt điều trị trong phạm vi thu thập, bằng chứng xác định đợt đột quỵ mới và thông tin theo dõi. Thiếu các trường này phải được ghi rõ; không tự suy ra hoặc tạo giá trị thay thế.",
+    "time_format": "Các trường kết thúc bằng _time dùng ISO 8601 có múi giờ khi biết đủ thời gian, ví dụ dạng YYYY-MM-DDTHH:mm:ss+07:00. Khi chỉ biết ngày/tháng/năm, giữ đúng mức chính xác và khai báo precision; không tự thêm giờ 00:00 để coi là thời điểm chính xác. Dữ liệu thực tế dùng null khi không biết.",
+    "availability_semantics": "event_time hoặc measurement_time là lúc sự việc xảy ra/đo; recorded_time là lúc nhập hệ thống; available_time là lúc đúng phiên bản dữ liệu đó lần đầu có thể được bác sĩ/hệ thống sử dụng. Khi không có available_time, để null; không mặc định bằng thời gian đo, vào viện hoặc ra viện.",
+    "versioning_semantics": "Giữ ID bản ghi ổn định và version cho ghi chú, kết quả, chẩn đoán được sửa. Không gắn available_time của bản đầu cho nội dung bản sửa sau; ưu tiên cung cấp lịch sử phiên bản để dựng lại thông tin biết được tại từng mốc dự báo.",
+    "missingness_semantics": "Trường đơn không biết dùng null; danh sách không có phần tử dùng []. capture_status và data_quality.missing_fields giải thích chưa đo, không ghi nhận, không được xuất hoặc chưa rõ. Không dùng chuỗi rỗng, dấu '-', số 0 hoặc false thay dữ liệu thiếu. [] không tự chứng minh không có bệnh hoặc không có biến cố.",
+    "capture_status_values": "Mỗi modality dùng complete | partial | not_collected | not_exported | unknown. complete chỉ nghĩa đã xuất đủ những gì nguồn ghi nhận trong phạm vi được khai báo, không nghĩa đã khảo sát đầy đủ tình trạng lâm sàng.",
+    "repeat_measurements": "Giữ từng phép đo, xét nghiệm, lần dùng thuốc và ghi chú với thời gian riêng; không chỉ gửi trung bình, trung vị, giá trị cuối hoặc chuỗi nhiều kết quả ghép trong một ô. Nếu nguồn chỉ có số tổng hợp, khai báo aggregation và số lần đo thay vì giả làm phép đo đơn.",
+    "coding_and_units": "Giữ mã và tên gốc cùng hệ mã/phiên bản. Mã chuẩn quốc tế là phần bổ sung nếu có ánh xạ được kiểm chứng, không bắt buộc để xuất dữ liệu. Giữ giá trị và đơn vị gốc; không suy đoán đơn vị hay ép giá trị vào khoảng bình thường.",
+    "provenance_semantics": "Các source_note_ids hoặc source_record_ids tham chiếu ID thật trong gói dữ liệu để truy vết. Phân biệt dữ liệu EHR có cấu trúc, ghi nhận của bác sĩ, trích xuất văn bản và suy dẫn tính toán. Bản sao cùng nội dung không phải bằng chứng độc lập.",
+    "prediction_contract": "Đây là dữ liệu nguồn theo encounter, không phải một mẫu huấn luyện cố định. Mốc dự báo tại vào viện, sau một số giờ hoặc sau ra viện sẽ được định nghĩa riêng; chỉ những phiên bản thông tin đã có sẵn trước mốc được chọn mới được dùng làm input. Chẩn đoán cuối, kết quả ra viện và ghi chú hoàn thành muộn phải được lọc theo thời gian có sẵn.",
+    "outcome_contract": "outcomes và follow_up dùng để xác định biến cố và mức quan sát, không được đưa nguyên khối vào input của cùng mẫu dự báo. Nhãn theo các horizon như 7/30/90/180/365 ngày được sinh sau khi thống nhất định nghĩa biến cố và theo dõi; không yêu cầu bệnh viện tự gán các nhãn này. Tiền sử của lượt sau chỉ dùng bằng chứng đã thực sự có sẵn trước mốc dự báo lượt sau.",
+    "population_contract": "Đề nghị xuất các lượt điều trị trong quần thể nghiên cứu đã thống nhất, gồm cả lượt không đột quỵ; không chỉ chọn người có đột quỵ trong tương lai hoặc chỉ người quay lại viện. Nếu là mẫu chọn lọc, mô tả rõ tiêu chí và mức thiếu lịch sử. Không tự coi lịch sử được xuất là toàn bộ lịch sử suốt đời.",
+    "haced_alignment": "Kế thừa các khối đã dùng với MIMIC-IV: demographics, diagnoses, laboratory_results, clinical_notes và thời gian giữa các lượt. Bổ sung sinh hiệu, thuốc, thủ thuật, hình ảnh, đánh giá thần kinh, hành vi/chức năng và theo dõi. Giữ dữ liệu mức sự kiện; vocabulary, chuẩn hóa số, missing mask, tóm tắt theo lượt và giới hạn độ dài chuỗi được tạo ở bước xây dataset, không yêu cầu bệnh viện xuất vector riêng của một mô hình. Không ép dân tộc Việt Nam sang nhóm race của MIMIC-IV."
+  },
+  "schema_version": "String — phiên bản hợp đồng dữ liệu được hai bên thống nhất, ví dụ phiên bản 1.0; thay đổi ngữ nghĩa trường phải đổi phiên bản.",
+  "record_metadata": {
+    "source_record_id": "String — ID ổn định của bản ghi encounter ở hệ thống nguồn, đã giả danh nếu cần; dùng đối soát khi xuất lại.",
+    "record_version": "String hoặc integer — phiên bản của bản ghi xuất; không tạo encounter mới khi chỉ cập nhật hồ sơ cũ.",
+    "operation": "String — upsert | delete; nếu xuất cập nhật tăng dần, khai báo rõ thao tác và bản ghi bị thay thế/xóa.",
+    "facility_id": "String — mã cơ sở điều trị, tách khỏi tên khoa; cần nhất quán giữa các đợt xuất.",
+    "source_system": "String — tên/mã hệ thống nguồn như HIS, EMR hoặc kho tích hợp; dữ liệu từng modality giữ nguồn chi tiết nếu khác.",
+    "export_batch_id": "String — mã đợt trích xuất để đối soát nguồn; không dùng thay ID bệnh nhân hoặc encounter.",
+    "exported_time": "Datetime — thời điểm tạo gói xuất; không dùng thay thời điểm dữ liệu có sẵn cho bác sĩ.",
+    "source_updated_time": "Datetime hoặc null — thời điểm hệ thống nguồn cập nhật bản ghi encounter gần nhất.",
+    "selection_criteria": "String — tiêu chí chọn hồ sơ của gói xuất: khoảng thời gian, khoa, bệnh, loại khám, có chọn người tái khám hay không.",
+    "deidentification": {
+      "policy_id": "String — tên/phiên bản quy trình khử định danh; không xuất khóa đảo ngược hoặc thông tin nhận dạng trực tiếp.",
+      "patient_linkage_preserved": "Boolean hoặc null — ID giả danh có giữ được cùng một bệnh nhân qua mọi lượt và mọi đợt xuất hay không.",
+      "within_patient_intervals_preserved": "Boolean hoặc null — khoảng thời gian giữa các dữ liệu của cùng bệnh nhân có được bảo toàn sau khử định danh hay không.",
+      "cross_patient_calendar_preserved": "Boolean hoặc null — lịch ngày giữa các bệnh nhân có còn so sánh trực tiếp được hay đã dịch ngày riêng từng người.",
+      "date_shift_policy": "String hoặc null — không dịch ngày, dịch đồng nhất toàn bộ mốc của từng bệnh nhân, hoặc chính sách khác; không cung cấp độ dịch bí mật.",
+      "text_deidentified": "Boolean hoặc null — văn bản tự do đã được loại thông tin nhận dạng nhưng giữ nội dung lâm sàng hay chưa."
+    }
+  },
+  "patient_id": "String — ID bệnh nhân giả danh ổn định, dùng chung cho nội trú, ngoại trú, cấp cứu và các lần xuất; không dùng tên, số điện thoại, CCCD hoặc mã thay đổi theo lượt.",
+  "patient_id_namespace": "String — phạm vi định danh bệnh nhân, ví dụ hệ thống bệnh viện; tránh ghép nhầm cùng mã ở hai cơ sở. Liên kết liên viện chỉ dùng khi có cơ chế xác minh.",
+  "encounter": {
+    "encounter_id": "String — ID duy nhất của lượt khám/đợt điều trị; giữ nguyên khi bổ sung kết quả hoặc sửa hồ sơ.",
+    "parent_encounter_id": "String hoặc null — lượt/đợt cha nếu cấp cứu chuyển nội trú hoặc hệ thống tách nhiều lượt trong cùng hành trình; không gộp chỉ dựa vào khoảng cách ngày.",
+    "encounter_type": "String — outpatient | emergency | inpatient | day_care | rehabilitation | telehealth | other | unknown.",
+    "encounter_status": "String — planned | in_progress | completed | cancelled | entered_in_error | unknown.",
+    "admit_time": "Datetime hoặc ngày hoặc null — thời điểm bắt đầu lượt khám/tiếp nhận; với nội trú là vào viện. Giữ mức chính xác thực có.",
+    "admit_time_precision": "String — second | minute | hour | day | month | year | unknown.",
+    "discharge_time": "Datetime hoặc ngày hoặc null — thời điểm kết thúc/ra viện; null nếu còn điều trị hoặc không biết, không thay bằng ngày xuất dữ liệu.",
+    "discharge_time_precision": "String — second | minute | hour | day | month | year | unknown.",
+    "admission_type": "String hoặc null — cấp cứu, theo hẹn, chuyển viện hoặc loại tiếp nhận theo danh mục nguồn.",
+    "admission_department": "String hoặc null — khoa/phòng tiếp nhận ban đầu.",
+    "chief_complaint": "String hoặc null — lý do khám/vào viện nguyên văn đã khử định danh; không thay bằng chẩn đoán cuối.",
+    "chief_complaint_available_time": "Datetime hoặc null — lúc nội dung lý do khám được hệ thống ghi nhận và có thể sử dụng.",
+    "referral": {
+      "referred_from_facility_id": "String hoặc null — mã nơi chuyển đến trước đợt này, không chứa địa chỉ cá nhân.",
+      "referral_diagnosis_text": "String hoặc null — chẩn đoán/nghi ngờ từ nơi chuyển, tách khỏi chẩn đoán xác nhận tại cơ sở hiện tại.",
+      "related_prior_encounter_id": "String hoặc null — ID lượt trước nếu có liên kết xác minh; không suy đoán từ tên bệnh.",
+      "available_time": "Datetime hoặc null — lúc thông tin chuyển viện thực sự có sẵn ở cơ sở tiếp nhận."
+    },
+    "care_locations": [
+      {
+        "location_record_id": "String — ID lần lưu/chuyển khoa, ổn định trong nguồn.",
+        "department_code": "String hoặc null — mã khoa/phòng; giữ thêm mã ICU hoặc trung tâm nếu có.",
+        "department_name": "String hoặc null — tên khoa/phòng.",
+        "start_time": "Datetime hoặc null — thời điểm vào khoa/khu điều trị.",
+        "end_time": "Datetime hoặc null — thời điểm rời khoa/khu điều trị.",
+        "available_time": "Datetime hoặc null — lúc bản ghi chuyển khoa này có sẵn trong hệ thống."
+      }
+    ]
+  },
+  "modalities": {
+    "demographics": {
+      "capture_status": "String — trạng thái xuất dữ liệu nhân khẩu học theo schema_guidance.capture_status_values.",
+      "age_at_encounter_years": "Number hoặc null — tuổi tại thời điểm bắt đầu encounter, do nguồn xác minh; không cần xuất ngày sinh đầy đủ.",
+      "age_precision": "String — exact | year_only | age_band | top_coded | unknown; khai báo nếu tuổi bị làm tròn/che ngưỡng.",
+      "age_band": "String hoặc null — nhóm tuổi gốc nếu chỉ được phép xuất nhóm; không bịa tuổi đơn lẻ từ nhóm.",
+      "recorded_sex": "String — male | female | other | unknown theo trường giới tính thực có; không suy ra từ tên hoặc bệnh.",
+      "ethnicity_code": "String hoặc null — mã dân tộc theo danh mục nguồn; không tự ánh xạ thành nhóm race nước ngoài.",
+      "ethnicity_name": "String hoặc null — tên dân tộc tương ứng mã nguồn.",
+      "residence_province_code": "String hoặc null — mã tỉnh/thành ở mức được phép chia sẻ; không xuất địa chỉ nhà chi tiết.",
+      "occupation_code": "String hoặc null — mã nghề nghiệp theo danh mục nguồn.",
+      "occupation_name": "String hoặc null — mô tả nghề nghiệp; giữ chưa rõ nếu không được ghi nhận.",
+      "marital_status": "String hoặc null — tình trạng hôn nhân theo nguồn nếu thực có.",
+      "insurance_category": "String hoặc null — nhóm bảo hiểm/chi trả, không xuất số thẻ bảo hiểm.",
+      "as_of_time": "Datetime hoặc ngày hoặc null — thời điểm bộ thông tin nhân khẩu học này có hiệu lực; các thuộc tính có thể thay đổi qua từng lượt.",
+      "available_time": "Datetime hoặc null — lúc phiên bản thông tin này có thể được sử dụng."
+    },
+    "diagnoses": {
+      "capture_status": "String — trạng thái xuất chẩn đoán; phân biệt chưa có kết luận với không được xuất.",
+      "records": [
+        {
+          "record_id": "String — ID chẩn đoán nguồn ổn định, dùng để truy vết và cập nhật.",
+          "record_version": "String hoặc integer — phiên bản chẩn đoán khi có sửa.",
+          "code_system": "String — ICD-10 | ICD-9-CM | SNOMED-CT | local | other; giữ đúng hệ nguồn.",
+          "code_system_version": "String hoặc null — phiên bản/bản mở rộng của hệ mã nếu biết.",
+          "code": "String hoặc null — mã bệnh gốc, giữ dấu chấm và nội dung gốc khi xuất; không yêu cầu suy mã từ văn bản.",
+          "display": "String hoặc null — tên chẩn đoán nguyên văn tương ứng.",
+          "diagnosis_stage": "String — referral | admission | working | discharge | outpatient | problem_list | billing | other | unknown.",
+          "rank": "Integer hoặc null — thứ tự chẩn đoán theo nguồn, không tự hiểu mọi mã đứng đầu là biến cố đột quỵ xác nhận.",
+          "verification_status": "String — confirmed | suspected | ruled_out | uncertain | unknown; không đồng nhất nghi ngờ với xác nhận.",
+          "clinical_status": "String — active | historical | resolved | sequela | unknown; tách bệnh hiện tại với di chứng/tiền sử.",
+          "present_on_admission": "String — yes | no | unknown | not_applicable theo thông tin được ghi rõ.",
+          "onset_time": "Datetime hoặc ngày hoặc null — lúc bệnh được ghi nhận bắt đầu nếu nguồn có, không mặc định bằng ngày vào viện hoặc ngày gán mã.",
+          "onset_time_precision": "String — second | minute | hour | day | month | year | unknown.",
+          "recorded_time": "Datetime hoặc null — lúc nhập/gán chẩn đoán vào hệ thống.",
+          "available_time": "Datetime hoặc null — lúc đúng phiên bản chẩn đoán này có thể được sử dụng; đặc biệt quan trọng với mã ra viện/billing được bổ sung muộn.",
+          "record_origin": "String — structured_ehr | clinician_documented | text_extraction | derived | unknown; không trình bày kết quả trích xuất như xác nhận của bác sĩ.",
+          "source_note_ids": ["String — ID ghi chú nguồn hỗ trợ chẩn đoán nếu có; dữ liệu thực tế dùng [] khi không có liên kết."]
+        }
+      ]
+    },
+    "clinical_history": {
+      "capture_status": "String — trạng thái xuất tiền sử, kể cả tiền sử âm tính được hỏi rõ nếu có.",
+      "records": [
+        {
+          "record_id": "String — ID bản ghi tiền sử/khẳng định bệnh.",
+          "record_version": "String hoặc integer — phiên bản tiền sử nếu có chỉnh sửa; giữ mốc có sẵn riêng cho từng phiên bản.",
+          "subject": "String — patient | family; tiền sử gia đình không gán thành bệnh của người bệnh.",
+          "family_relationship": "String hoặc null — quan hệ với người bệnh nếu subject=family.",
+          "condition_code_system": "String hoặc null — hệ mã bệnh của tiền sử nếu có.",
+          "condition_code": "String hoặc null — mã bệnh gốc, không bắt buộc suy mã khi chỉ có văn bản.",
+          "condition_name": "String — tên tình trạng; ưu tiên đột quỵ/TIA trước đó, tăng huyết áp, đái tháo đường, rối loạn lipid, rung nhĩ, suy tim, bệnh mạch vành, bệnh thận và bệnh mạch máu.",
+          "assertion_status": "String — documented_present | explicitly_absent | suspected | conflicting | unknown; không ghi nhận không tương đương phủ định.",
+          "clinical_status": "String — active | historical | resolved | sequela | unknown.",
+          "onset_time": "Datetime hoặc ngày hoặc null — mốc bắt đầu tình trạng theo nguồn.",
+          "onset_time_precision": "String — second | minute | hour | day | month | year | unknown.",
+          "related_stroke_episode_id": "String hoặc null — liên kết biến cố đột quỵ cũ đã xác định, nếu có; không yêu cầu tự tạo khi không rõ.",
+          "history_text": "String hoặc null — nội dung tiền sử gốc đã khử định danh, giữ mốc tương đối nếu chưa xác định được ngày.",
+          "recorded_time": "Datetime hoặc null — lúc hỏi/nhập tiền sử này.",
+          "available_time": "Datetime hoặc null — lúc thông tin tiền sử này được biết trong hệ thống; một bệnh xảy ra lâu trước nhưng được biết muộn vẫn phải giữ mốc biết muộn.",
+          "record_origin": "String — structured_ehr | clinician_documented | patient_reported | family_reported | text_extraction | derived | unknown.",
+          "source_note_ids": ["String — ID đoạn/ghi chú nguồn nếu có."]
+        }
+      ]
+    },
+    "vital_signs_and_anthropometrics": {
+      "capture_status": "String — trạng thái xuất sinh hiệu và nhân trắc.",
+      "records": [
+        {
+          "record_id": "String — ID phép đo nguồn.",
+          "record_version": "String hoặc integer — phiên bản phép đo nếu nguồn có chỉnh sửa; giữ available_time riêng cho đúng phiên bản.",
+          "observation_group_id": "String hoặc null — nhóm các phép đo cùng lần, ví dụ huyết áp tâm thu/tâm trương và tư thế.",
+          "name": "String — systolic_bp | diastolic_bp | heart_rate | respiratory_rate | temperature | spo2 | weight | height | bmi | other.",
+          "local_code": "String hoặc null — mã phép đo trong hệ thống nguồn.",
+          "value": "Number hoặc null — giá trị đo/tính thực có; không điền 0 khi thiếu.",
+          "unit": "String hoặc null — đơn vị rõ ràng, ví dụ mmHg, /min, Cel, %, kg, cm, kg/m2. SpO2 dạng tỷ lệ 0–1 phải có đơn vị/quy ước riêng, không âm thầm coi như phần trăm.",
+          "measurement_time": "Datetime hoặc ngày hoặc null — lúc thực hiện phép đo.",
+          "time_precision": "String — second | minute | hour | day | month | year | unknown.",
+          "recorded_time": "Datetime hoặc null — lúc nhập phép đo.",
+          "available_time": "Datetime hoặc null — lúc đúng kết quả này có thể được sử dụng.",
+          "measurement_context": "String hoặc null — tư thế, tay đo, khí phòng/thở oxy, thiết bị hoặc bối cảnh có liên quan nếu nguồn có.",
+          "value_origin": "String — measured | calculated | patient_reported | aggregate | unknown; BMI tính toán cần có nguồn chiều cao/cân nặng.",
+          "aggregation": "String hoặc null — chỉ khai báo khi nguồn chỉ cung cấp số tổng hợp; không giả làm phép đo đơn.",
+          "quality_flag": "String hoặc null — cờ lỗi, ngoài khoảng hoặc ghi nhận không chắc chắn của nguồn; giữ giá trị gốc để kiểm tra.",
+          "source_record_ids": ["String — ID phép đo/thông tin làm nguồn nếu giá trị được tính toán."]
+        }
+      ]
+    },
+    "laboratory_results": {
+      "capture_status": "String — trạng thái xuất toàn bộ kết quả xét nghiệm trong phạm vi encounter.",
+      "records": [
+        {
+          "record_id": "String — ID kết quả xét nghiệm nguồn.",
+          "record_version": "String hoặc integer — phiên bản kết quả, giữ lịch sử preliminary/final/corrected nếu có.",
+          "order_id": "String hoặc null — ID chỉ định xét nghiệm để liên kết với mẫu và kết quả.",
+          "specimen_id": "String hoặc null — ID mẫu bệnh phẩm; các xét nghiệm cùng mẫu giữ cùng mã.",
+          "local_code": "String — mã xét nghiệm trong LIS/danh mục bệnh viện.",
+          "local_name": "String — tên xét nghiệm gốc.",
+          "standard_code": "String hoặc null — mã chuẩn như LOINC nếu có ánh xạ được xác minh.",
+          "standard_code_system": "String hoặc null — hệ mã của standard_code.",
+          "analyte_name": "String hoặc null — tên chuẩn hóa nếu có; ưu tiên glucose, hba1c, creatinine, blood_urea_nitrogen, total_cholesterol, ldl_c, hdl_c, triglycerides, pt, inr, aptt, hemoglobin, platelet_count, white_blood_cells, c_reactive_protein. Cho phép xét nghiệm khác. Urea giữ tên urea riêng, không đổi tên thành blood_urea_nitrogen nếu chưa chuyển đổi hợp lệ.",
+          "value_numeric": "Number hoặc null — phần số có thể biểu diễn chính xác từ kết quả nguồn.",
+          "value_text": "String hoặc null — giá trị gốc đầy đủ, kể cả kết quả định tính, '<', '>', khoảng đo hoặc ghi chú vượt ngưỡng.",
+          "comparator": "String hoặc null — < | <= | > | >= | = khi kết quả bị giới hạn bởi ngưỡng; không bỏ dấu rồi xem là phép đo chính xác.",
+          "unit": "String hoặc null — đơn vị gốc được LIS ghi nhận; không suy từ tên xét nghiệm hoặc khoảng giá trị.",
+          "reference_low": "Number hoặc null — cận dưới tham chiếu đúng xét nghiệm/đơn vị/nhóm bệnh nhân tại nguồn.",
+          "reference_high": "Number hoặc null — cận trên tham chiếu tương ứng.",
+          "abnormal_flag": "String hoặc null — cờ bất thường từ nguồn; không yêu cầu suy lại theo khoảng chung.",
+          "specimen_type": "String hoặc null — loại bệnh phẩm nếu có.",
+          "ordered_time": "Datetime hoặc null — thời điểm chỉ định.",
+          "specimen_collected_time": "Datetime hoặc ngày hoặc null — lúc lấy mẫu; giữ riêng với lúc có kết quả.",
+          "measurement_time": "Datetime hoặc ngày hoặc null — lúc xét nghiệm/đo được thực hiện nếu hệ thống có.",
+          "time_precision": "String — mức chính xác thời gian lấy mẫu/đo: second | minute | hour | day | month | year | unknown.",
+          "recorded_time": "Datetime hoặc null — lúc nhập/lưu kết quả này vào LIS.",
+          "available_time": "Datetime hoặc null — lúc đúng phiên bản kết quả này được công bố để bác sĩ có thể sử dụng.",
+          "result_status": "String — preliminary | final | corrected | cancelled | invalid | unknown.",
+          "source_system": "String hoặc null — LIS/thiết bị/hệ thống nguồn cụ thể.",
+          "comments": "String hoặc null — nhận xét về mẫu/kết quả đã khử định danh."
+        }
+      ]
+    },
+    "medications": {
+      "capture_status": "String — trạng thái xuất đơn thuốc, thuốc trước vào viện và/hoặc lần dùng thực tế; khai báo rõ phạm vi có sẵn.",
+      "records": [
+        {
+          "record_id": "String — ID đơn/lần dùng thuốc nguồn; không dùng tên thuốc làm ID duy nhất.",
+          "record_version": "String hoặc integer — phiên bản khi đơn/lần dùng được sửa.",
+          "order_id": "String hoặc null — ID y lệnh gốc để liên kết các lần cấp/dùng.",
+          "medication_context": "String — home_medication | inpatient_order | administration | discharge_prescription | other | unknown; phân biệt kê đơn với đã dùng.",
+          "local_drug_code": "String hoặc null — mã thuốc bệnh viện.",
+          "drug_name": "String — tên thuốc gốc theo nguồn.",
+          "active_ingredient": "String hoặc null — hoạt chất nếu nguồn có danh mục.",
+          "standard_code": "String hoặc null — mã ATC/RxNorm/hệ chuẩn khác nếu có ánh xạ được xác minh.",
+          "standard_code_system": "String hoặc null — hệ mã của standard_code.",
+          "dose": "Number hoặc null — liều của đúng lần kê/dùng đang mô tả.",
+          "dose_unit": "String hoặc null — đơn vị liều, giữ rõ mg, g, IU hoặc đơn vị nguồn.",
+          "route": "String hoặc null — đường dùng.",
+          "frequency_text": "String hoặc null — tần suất/lịch dùng gốc; không tự biến thành số lần/ngày khi chưa rõ.",
+          "status": "String — planned | ordered | active | administered | not_given | held | stopped | completed | unknown.",
+          "ordered_time": "Datetime hoặc null — lúc ra y lệnh/kê đơn.",
+          "intended_start_time": "Datetime hoặc ngày hoặc null — thời điểm dự kiến bắt đầu; không thay cho lúc đã dùng.",
+          "intended_start_time_precision": "String — second | minute | hour | day | month | year | unknown.",
+          "administration_time": "Datetime hoặc ngày hoặc null — lúc thực sự dùng thuốc nếu có bản ghi dùng thuốc.",
+          "administration_time_precision": "String — second | minute | hour | day | month | year | unknown.",
+          "end_time": "Datetime hoặc ngày hoặc null — lúc ngừng/kết thúc nếu biết.",
+          "recorded_time": "Datetime hoặc null — lúc nhập bản ghi thuốc.",
+          "available_time": "Datetime hoặc null — lúc đúng phiên bản thông tin này có thể được sử dụng.",
+          "source_note_ids": ["String — ID ghi chú đối chiếu nếu thuốc chỉ được mô tả trong văn bản."]
+        }
+      ]
+    },
+    "procedures_and_interventions": {
+      "capture_status": "String — trạng thái xuất thủ thuật, can thiệp và điều trị phục hồi chức năng.",
+      "records": [
+        {
+          "record_id": "String — ID lần chỉ định/thực hiện can thiệp nguồn.",
+          "record_version": "String hoặc integer — phiên bản nếu trạng thái can thiệp/tường trình được sửa.",
+          "local_code": "String hoặc null — mã dịch vụ/thủ thuật nguồn.",
+          "procedure_name": "String — tên gốc, gồm tiêu sợi huyết, lấy huyết khối, phẫu thuật hoặc buổi phục hồi chức năng nếu có.",
+          "standard_code": "String hoặc null — mã chuẩn nếu có ánh xạ xác minh.",
+          "standard_code_system": "String hoặc null — hệ mã tương ứng.",
+          "status": "String — planned | ordered | performed | not_performed | contraindicated | cancelled | unknown; ghi rõ kế hoạch và đã thực hiện.",
+          "indication_text": "String hoặc null — chỉ định/bối cảnh được ghi nhận.",
+          "nonperformance_reason": "String hoặc null — lý do không thực hiện/chống chỉ định nếu được ghi rõ.",
+          "performing_facility_id": "String hoặc null — cơ sở thực hiện; phân biệt điều trị tại bệnh viện hiện tại với đã thực hiện ở nơi chuyển đến.",
+          "ordered_time": "Datetime hoặc null — thời điểm chỉ định.",
+          "start_time": "Datetime hoặc ngày hoặc null — thời điểm thực hiện bắt đầu; không dùng giờ lập kế hoạch thay giờ thực hiện.",
+          "end_time": "Datetime hoặc ngày hoặc null — thời điểm kết thúc.",
+          "time_precision": "String — second | minute | hour | day | month | year | unknown.",
+          "recorded_time": "Datetime hoặc null — lúc nhập bản ghi.",
+          "available_time": "Datetime hoặc null — lúc thông tin thực hiện/kế hoạch này có thể được sử dụng.",
+          "source_note_ids": ["String — ID tường trình/ghi chú nguồn hỗ trợ trạng thái can thiệp."]
+        }
+      ]
+    },
+    "imaging": {
+      "capture_status": "String — trạng thái xuất báo cáo hình ảnh; ảnh gốc là phần mở rộng khi được phép và có khả năng cung cấp.",
+      "records": [
+        {
+          "record_id": "String — ID lần chụp/siêu âm nguồn.",
+          "report_id": "String hoặc null — ID báo cáo để đối chiếu với clinical_notes nếu cùng báo cáo; không coi hai bản sao là hai bằng chứng độc lập.",
+          "report_version": "String hoặc integer — phiên bản báo cáo hình ảnh.",
+          "modality": "String — CT | CTA | CT_perfusion | MRI | MRA | ultrasound | echocardiography | other.",
+          "body_region": "String hoặc null — vùng khảo sát.",
+          "ordered_time": "Datetime hoặc null — thời điểm chỉ định.",
+          "acquisition_time": "Datetime hoặc ngày hoặc null — lúc thực hiện chụp/khảo sát, không phải lúc công bố báo cáo.",
+          "time_precision": "String — second | minute | hour | day | month | year | unknown.",
+          "recorded_time": "Datetime hoặc null — lúc nhập báo cáo.",
+          "available_time": "Datetime hoặc null — lúc đúng phiên bản kết quả/báo cáo được công bố.",
+          "report_status": "String — preliminary | final | corrected | cancelled | unknown.",
+          "findings_text": "String hoặc null — mô tả hình ảnh nguyên văn đã khử định danh, bảo toàn nội dung về tổn thương cấp/cũ, vị trí, mạch máu và xuất huyết.",
+          "impression_text": "String hoặc null — kết luận báo cáo nguyên văn.",
+          "structured_findings": [
+            {
+              "name": "String — tên phát hiện/điểm số có cấu trúc thực có, ví dụ vị trí tổn thương, bên, tắc mạch, ASPECTS, thể tích máu tụ; không yêu cầu IT suy diễn từ ảnh.",
+              "value_text": "String hoặc null — giá trị được báo cáo, giữ cả không chắc chắn/không có nếu ghi rõ.",
+              "value_numeric": "Number hoặc null — giá trị số nếu được báo cáo.",
+              "unit": "String hoặc null — đơn vị của giá trị số nếu có."
+            }
+          ],
+          "deidentified_asset_ids": ["String — ID tài nguyên ảnh/DICOM đã khử định danh trong kho chia sẻ được phép; không nhúng thông tin đăng nhập hoặc đường dẫn chứa định danh cá nhân."]
+        }
+      ]
+    },
+    "electrocardiography": {
+      "capture_status": "String — phần mở rộng lý tưởng: trạng thái xuất ECG/Holter hoặc mô tả nhịp, có thể chưa thu được trong giai đoạn đầu.",
+      "records": [
+        {
+          "record_id": "String — ID ECG/Holter nguồn.",
+          "record_version": "String hoặc integer — phiên bản báo cáo/nhận định nếu có sửa.",
+          "exam_type": "String — ecg_12_lead | holter | telemetry | other | unknown.",
+          "measurement_time": "Datetime hoặc ngày hoặc null — thời điểm đo/bắt đầu ghi.",
+          "measurement_time_precision": "String — second | minute | hour | day | month | year | unknown.",
+          "end_time": "Datetime hoặc null — thời điểm kết thúc nếu là ghi liên tục.",
+          "recorded_time": "Datetime hoặc null — thời điểm ghi kết quả.",
+          "available_time": "Datetime hoặc null — lúc kết quả/phiên bản nhận định có thể được sử dụng.",
+          "rhythm_interpretation": "String hoặc null — mô tả nhịp nguyên bản, gồm rung nhĩ nếu được ghi nhận; không suy từ tần số tim đơn lẻ.",
+          "heart_rate_bpm": "Number hoặc null — nhịp tim đo trên bản ghi nếu có.",
+          "report_text": "String hoặc null — kết luận/báo cáo đã khử định danh.",
+          "deidentified_asset_ids": ["String — ID dữ liệu sóng/ảnh ECG đã khử định danh nếu được cung cấp; [] nếu không có."]
+        }
+      ]
+    },
+    "neurological_assessments": {
+      "capture_status": "String — trạng thái xuất đánh giá thần kinh và các thang điểm thực sự được thực hiện.",
+      "records": [
+        {
+          "record_id": "String — ID lần đánh giá nguồn.",
+          "record_version": "String hoặc integer — phiên bản đánh giá nếu điểm số hoặc nội dung được sửa.",
+          "instrument": "String — NIHSS | GCS | mRS | Barthel | other; không tự quy đổi giữa thang điểm.",
+          "instrument_version": "String hoặc null — phiên bản/bản dịch thang đo nếu biết.",
+          "assessment_time": "Datetime hoặc ngày hoặc null — lúc đánh giá/khám.",
+          "time_precision": "String — second | minute | hour | day | month | year | unknown.",
+          "timepoint": "String — premorbid | admission | pre_treatment | post_treatment | discharge | follow_up | unknown theo ghi nhận nguồn, không suy từ vị trí câu trong tổng kết.",
+          "reference_stroke_episode_id": "String hoặc null — đợt đột quỵ mà đánh giá này liên quan nếu biết.",
+          "total_score": "Number hoặc null — tổng điểm được ghi rõ; không dựng tổng điểm từ mô tả thiếu thành phần.",
+          "components": [
+            {
+              "item_code": "String — mã thành phần theo đúng công cụ nếu nguồn có.",
+              "item_name": "String hoặc null — tên thành phần.",
+              "score": "Number hoặc null — điểm thành phần thực có; null nếu chưa được đánh giá."
+            }
+          ],
+          "exam_text": "String hoặc null — khám thần kinh gốc, gồm triệu chứng, bên, diễn biến và dấu âm tính nếu có.",
+          "recorded_time": "Datetime hoặc null — lúc nhập đánh giá.",
+          "available_time": "Datetime hoặc null — lúc đúng đánh giá này có thể được sử dụng.",
+          "source_note_ids": ["String — ID ghi chú chứa điểm số/thời điểm nếu không có bảng điểm riêng."]
+        }
+      ]
+    },
+    "lifestyle_and_function": {
+      "capture_status": "String — phần mở rộng cho phân tích yếu tố nguy cơ, chức năng và questionnaire; chỉ xuất nội dung thực sự được hỏi/đánh giá.",
+      "records": [
+        {
+          "record_id": "String — ID lần hỏi/đánh giá nguồn.",
+          "record_version": "String hoặc integer — phiên bản câu trả lời/đánh giá nếu có sửa.",
+          "assessment_name": "String — smoking | alcohol | physical_activity | activities_of_daily_living | living_arrangement | quality_of_life | depression | fatigue | other.",
+          "status_or_response": "String hoặc null — câu trả lời/phân loại gốc; hút thuốc phân biệt hiện hút, đã bỏ, chưa từng và chưa rõ, không gộp thiếu thành không hút.",
+          "quantity": "Number hoặc null — lượng hoặc điểm được ghi nhận nếu có.",
+          "unit": "String hoặc null — đơn vị, ví dụ pack_year hoặc số đơn vị rượu theo định nghĩa công cụ; không tự quy đổi khi chưa biết quy ước.",
+          "instrument_name": "String hoặc null — công cụ chuẩn hóa nếu thực sự được dùng; không gọi mô tả triệu chứng là kết quả questionnaire.",
+          "instrument_version": "String hoặc null — phiên bản/ngôn ngữ công cụ.",
+          "item_responses": [
+            {
+              "item_code": "String — mã câu hỏi gốc nếu thu thập bằng questionnaire.",
+              "response": "String, number, boolean hoặc null — câu trả lời đúng kiểu dữ liệu của công cụ; không điền câu chưa hỏi."
+            }
+          ],
+          "assessment_time": "Datetime hoặc ngày hoặc null — thời điểm hỏi/đánh giá.",
+          "assessment_time_precision": "String — second | minute | hour | day | month | year | unknown.",
+          "reference_period": "String hoặc null — giai đoạn mà câu trả lời mô tả, ví dụ trước đột quỵ hoặc 7 ngày qua.",
+          "recorded_time": "Datetime hoặc null — lúc nhập dữ liệu.",
+          "available_time": "Datetime hoặc null — lúc thông tin có thể được sử dụng.",
+          "source_note_ids": ["String — ID ghi chú/phiếu đánh giá nguồn nếu có."]
+        }
+      ]
+    },
+    "clinical_notes": {
+      "capture_status": "String — trạng thái xuất văn bản lâm sàng nguyên gốc; ưu tiên giữ đầy đủ bản tiếng Việt và các phiên bản theo thời gian.",
+      "records": [
+        {
+          "record_id": "String — ID ghi chú nguồn, dùng chung khi bản ghi khác tham chiếu ghi chú này.",
+          "record_version": "String hoặc integer — phiên bản nội dung; ưu tiên giữ cả bản đầu và bản sửa nếu có.",
+          "supersedes_version": "String, integer hoặc null — phiên bản được bản này thay thế; không xóa lịch sử nếu còn có thể xuất.",
+          "note_type": "String — triage | admission | history | progress | nursing | consultation | procedure | radiology | discharge | follow_up | other.",
+          "department_code": "String hoặc null — khoa/phòng tạo ghi chú.",
+          "language": "String — mã ngôn ngữ văn bản, ví dụ vi; giữ bản gốc thay vì bắt buộc dịch.",
+          "clinical_time": "Datetime hoặc ngày hoặc null — thời điểm khám/sự kiện được ghi chú mô tả.",
+          "clinical_time_precision": "String — second | minute | hour | day | month | year | unknown.",
+          "authored_time": "Datetime hoặc null — lúc soạn/nhập ghi chú.",
+          "signed_time": "Datetime hoặc null — lúc ký/hoàn tất; không tự coi là thời điểm khám.",
+          "available_time": "Datetime hoặc null — lúc đúng nội dung phiên bản này lần đầu có thể được đọc/sử dụng, kể cả nếu trước thời điểm ký.",
+          "status": "String — draft | preliminary | signed | amended | entered_in_error | unknown.",
+          "text": "String — toàn văn đã khử định danh, giữ bệnh sử, khám, diễn biến, kết quả, mốc thời gian, kế hoạch và kết luận theo nội dung nguồn; không chỉ xuất một bản tóm tắt do AI tạo.",
+          "copied_from_record_ids": ["String — ID ghi chú được sao chép nếu hệ thống có thông tin; không yêu cầu suy đoán."]
+        }
+      ]
+    }
+  },
+  "outcomes": {
+    "capture_status": "String — trạng thái xuất dữ liệu biến cố/kết cục. Khối này phục vụ xác định nhãn và phân tích; không phải các feature được sử dụng tự do ở mọi mốc dự báo.",
+    "stroke_episodes": [
+      {
+        "stroke_episode_id": "String hoặc null — mã một biến cố lâm sàng đột quỵ, ổn định qua chuyển khoa/chuyển viện/phục hồi chức năng. Nếu chưa có registry/mã biến cố, để null, không tạo biến cố mới chỉ từ một encounter mới.",
+        "record_version": "String hoặc integer — phiên bản kết luận biến cố; nếu kết luận hoặc phân loại được sửa, giữ lịch sử và available_time tương ứng.",
+        "linked_encounter_ids": ["String — các encounter đã được xác minh liên quan cùng biến cố; một biến cố có thể đi qua nhiều lượt điều trị."],
+        "event_class": "String — acute_stroke | tia | old_stroke_or_sequela | stroke_mimic | traumatic_intracranial_hemorrhage | other | uncertain theo kết luận thực có; định nghĩa target cuối sẽ được thống nhất riêng.",
+        "stroke_subtype": "String — ischemic | intracerebral_hemorrhage | subarachnoid_hemorrhage | other_nontraumatic_hemorrhage | unspecified | not_applicable | unknown; không tự gộp mọi xuất huyết nội sọ thành cùng một target.",
+        "verification_status": "String — confirmed | suspected | ruled_out | uncertain | unknown.",
+        "etiology_classification": "String hoặc null — tên hệ phân loại nguyên nhân được bác sĩ sử dụng nếu có, ví dụ TOAST; không yêu cầu đội CNTT tự phân loại từ ghi chú.",
+        "etiology_category": "String hoặc null — mã/tên nhóm nguyên nhân theo đúng kết luận và hệ phân loại nguồn.",
+        "relationship_to_previous_episode": "String — first_ever_documented | distinct_recurrent_episode | continuation_of_previous_episode | progression | hemorrhagic_transformation | uncertain | not_applicable; không suy tiên phát từ việc không thấy tiền sử.",
+        "previous_stroke_episode_id": "String hoặc null — biến cố trước đã được xác minh nếu có.",
+        "present_on_arrival": "String — yes | no | unknown; phân biệt đột quỵ trước/vào viện với xảy ra trong viện.",
+        "symptom_onset_time": "Datetime, ngày hoặc null — khởi phát triệu chứng của biến cố này nếu biết; không thay bằng ngày nhập viện.",
+        "onset_time_precision": "String — second | minute | hour | day | month | year | unknown.",
+        "onset_time_lower_bound": "Datetime, ngày hoặc null — cận sớm của khoảng khởi phát nếu chỉ biết một khoảng; không tự gán điểm giữa.",
+        "onset_time_upper_bound": "Datetime, ngày hoặc null — cận muộn tương ứng, cùng quy ước thời gian với cận sớm.",
+        "last_known_well_time": "Datetime hoặc null — lần cuối được biết không có triệu chứng của đợt này, nếu được ghi rõ.",
+        "symptom_discovery_time": "Datetime hoặc null — lúc phát hiện triệu chứng, đặc biệt với wake-up stroke; giữ riêng với thời điểm khởi phát.",
+        "first_medical_contact_time": "Datetime hoặc null — lần tiếp xúc y tế đầu cho biến cố này nếu biết.",
+        "diagnosis_confirmed_time": "Datetime hoặc null — lúc chẩn đoán được xác nhận, không đồng nhất với lúc bắt đầu biến cố.",
+        "onset_evidence_text": "String hoặc null — nguyên văn chứng cứ về thời gian khởi phát, gồm cả thời gian tương đối nếu chưa quy được ngày.",
+        "ascertainment_source": "String — treating_clinician | stroke_registry | external_verified_record | diagnosis_code_only | patient_report | text_extraction | unknown; mã ICD đơn thuần không mặc nhiên là nhãn gold.",
+        "clinical_adjudication_status": "String — reviewed | pending | not_available; không yêu cầu đội CNTT tự đưa ra kết luận lâm sàng mới.",
+        "adjudicated_time": "Datetime hoặc null — thời điểm thẩm định nếu đã có.",
+        "recorded_time": "Datetime hoặc null — lúc đăng ký/cập nhật kết luận biến cố.",
+        "available_time": "Datetime hoặc null — lúc phiên bản kết luận biến cố này thực sự có sẵn.",
+        "supporting_diagnosis_ids": ["String — ID chẩn đoán nguồn hỗ trợ."],
+        "supporting_imaging_ids": ["String — ID kết quả hình ảnh hỗ trợ."],
+        "supporting_note_ids": ["String — ID ghi chú nguồn hỗ trợ diễn biến, khởi phát và phân biệt đợt mới/cũ."]
+      }
+    ],
+    "encounter_disposition": {
+      "disposition": "String — home | transferred | rehabilitation | left_against_advice | poor_prognosis_requested_discharge | death_in_hospital | other | unknown; giữ xin về nặng/chuyển viện riêng với tử vong.",
+      "destination_facility_id": "String hoặc null — mã nơi chuyển nếu biết.",
+      "treatment_result_text": "String hoặc null — mô tả kết quả điều trị gốc, không tự chuyển thành sống/tử vong sau ra viện.",
+      "recorded_time": "Datetime hoặc null — lúc nhập tình trạng kết thúc điều trị.",
+      "available_time": "Datetime hoặc null — lúc tình trạng này được công bố/có thể sử dụng; là thông tin sau mốc với bài toán dự báo lúc vào viện."
+    },
+    "death": {
+      "vital_status": "String — alive_confirmed | dead_confirmed | unknown; sống xác nhận chỉ có ý nghĩa tại mốc xác minh, không kéo dài mặc định đến cuối nghiên cứu.",
+      "death_time": "Datetime, ngày hoặc null — ngày/giờ tử vong xác minh được; không gán tử vong từ xin về nặng.",
+      "death_time_precision": "String — second | minute | hour | day | month | year | unknown.",
+      "verification_source": "String hoặc null — bệnh viện, liên kết tử vong, hồ sơ ngoài viện hoặc liên hệ theo dõi đã xác minh.",
+      "last_verified_alive_time": "Datetime hoặc ngày hoặc null — mốc gần nhất xác nhận còn sống, không tương đương xác nhận không đột quỵ.",
+      "available_time": "Datetime hoặc null — lúc thông tin sống/tử vong này có sẵn."
+    }
+  },
+  "observation_context": {
+    "export_window_start_time": "Datetime hoặc ngày hoặc null — đầu khoảng thời gian mà hệ thống được yêu cầu trích xuất; không mặc định là bắt đầu quan sát bệnh nhân suốt đời.",
+    "export_window_end_time": "Datetime hoặc ngày hoặc null — cuối khoảng thời gian trích xuất; không tự coi bệnh nhân không có biến cố đến mốc này.",
+    "patient_history_export_completeness": "String — all_available_encounters_in_window | selected_encounters | unknown; mô tả mức đầy đủ của lịch sử được cung cấp, không chỉ encounter hiện tại.",
+    "patient_last_observed_contact_time": "Datetime hoặc ngày hoặc null — lần tiếp xúc gần nhất được xác minh trong hệ thống nguồn theo phạm vi tra cứu; không đồng nghĩa bệnh nhân không đột quỵ hoặc còn sống đến cuối gói xuất.",
+    "encounter_types_in_scope": ["String — các loại lượt thực sự được trích xuất, như inpatient, outpatient, emergency, rehabilitation; không khai báo các loại chưa có nguồn."],
+    "outside_facility_events_covered": "String — yes_verified | partially | no | unknown; khai báo có thu được biến cố ở nơi khác hay chỉ hồ sơ tại cơ sở này.",
+    "outcome_surveillance_type": "String — hospital_contacts_only | active_follow_up | registry_linkage | combined | unknown; chỉ nhìn thấy lần đến viện không chứng minh theo dõi liên tục.",
+    "follow_up_assessments": [
+      {
+        "record_id": "String — ID lần xác minh theo dõi.",
+        "assessment_time": "Datetime hoặc ngày hoặc null — lúc thực hiện liên hệ/đánh giá.",
+        "assessment_time_precision": "String — second | minute | hour | day | month | year | unknown.",
+        "method": "String — in_person | telephone | registry_linkage | external_record | other | unknown.",
+        "contact_status": "String — completed | no_response | lost_to_follow_up | unknown.",
+        "period_start_time": "Datetime hoặc ngày hoặc null — đầu khoảng mà lần xác minh này thực sự hỏi/bao phủ biến cố.",
+        "period_end_time": "Datetime hoặc ngày hoặc null — cuối khoảng xác minh; không điền theo ngày nghiên cứu nếu chưa kiểm tra được.",
+        "stroke_during_period": "String — confirmed_event | explicitly_no_event | uncertain | not_assessed; explicitly_no_event chỉ dùng khi có nguồn xác minh cho khoảng này.",
+        "verified_stroke_episode_ids": ["String — các biến cố xác minh trong khoảng theo dõi nếu có."],
+        "vital_status_at_assessment": "String — alive | dead | unknown.",
+        "evidence_text": "String hoặc null — thông tin xác minh thực có, đã khử định danh.",
+        "recorded_time": "Datetime hoặc null — lúc nhập dữ liệu theo dõi.",
+        "available_time": "Datetime hoặc null — lúc kết quả xác minh này có thể được sử dụng."
+      }
+    ]
+  },
+  "data_quality": {
+    "record_completeness": "String — complete | partial | unknown theo phạm vi xuất đã khai báo; không dùng để khẳng định bệnh án phản ánh toàn bộ diễn biến thực tế.",
+    "missing_fields": [
+      {
+        "field_path": "String — vị trí trường thiếu theo JSON Pointer, dùng chỉ số phần tử khi là danh sách.",
+        "reason": "String — not_recorded | not_measured | not_assessed | not_applicable | not_exported | redacted | source_unavailable | unknown.",
+        "details": "String hoặc null — giải thích ngắn để phân biệt không có dữ liệu với kết quả âm tính."
+      }
+    ],
+    "conflicts": [
+      {
+        "field_path": "String — vị trí trường có dữ liệu mâu thuẫn.",
+        "source_record_ids": ["String — các bản ghi nguồn chứa giá trị không thống nhất."],
+        "description": "String — mô tả mâu thuẫn; không tự chọn một giá trị để che xung đột.",
+        "resolution_status": "String — unresolved | source_corrected | clinician_reviewed.",
+        "resolution_available_time": "Datetime hoặc null — lúc cách giải quyết mâu thuẫn thực sự có sẵn."
+      }
+    ]
+  }
+}
