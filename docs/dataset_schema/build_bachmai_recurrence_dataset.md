@@ -168,4 +168,4 @@ Phiên bản **2.2.3** đã thêm các kiểm soát ngữ nghĩa:
 
 **260 test passed** cho builder và hồi quy pipeline phân tích; Ruff check và format check đạt. Các test bao gồm phản ví dụ lâm sàng, thời gian, rò rỉ input, cache hỏng/thiếu, CLI và tính toàn vẹn đầu ra. Test phần mềm không phải đo độ chính xác lâm sàng.
 
-Kết quả full và đối chiếu bản v1 xem [kết quả build](../../results/bachmai_recurrence_v2_2_3/release_report_vi.md); các kiểm tra chi tiết ở [audit summary](../../results/bachmai_recurrence_v2_2_3/quality_audit/summary.json). Dùng `v2_2_3` làm bản dữ liệu hiện hành; giữ v1 và các bản ứng viên v2 để đối chiếu, không trộn mẫu giữa các phiên bản.
+Kết quả full và đối chiếu bản v1 xem [kết quả build](../../results/bachmai_recurrence_v2_2_3/release_report_vi.md); các kiểm tra chi tiết ở [audit summary](../../results/bachmai_recurrence_v2_2_3/quality_audit/summary.json). Dùng `v2_2_3` làm bản dữ liệu hiện hành; các bản v1 và ứng viên v2 đã được xóa theo yêu cầu; bảng đối chiếu và hồ sơ audit lịch sử vẫn được lưu.

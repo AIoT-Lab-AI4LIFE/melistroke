@@ -1,0 +1,23 @@
+dataset: data/clean/bachmai_recurrence/v2_2_3
+output: results/bachmai_current_diagnosis_v3
+seed: 20261116
+outer_folds: 5
+inner_folds: 3
+selection_metric: average_precision
+pretrained_model: demdecuong/vihealthbert-base-syllable
+model_revision: 419317680eaa513e6cc786f55dd9316d5e446e9a
+max_length: 256
+embedding_batch_size: 16
+max_word_features: 40000
+max_char_features: 30000
+threads: 4
+bootstrap_iterations: 500
+mlp_max_iter: 300
+mlp_tolerance: 0.001
+models:
+  demographics_lr: {C: [0.1, 1.0, 10.0]}
+  word_tfidf_lr: {C: [0.1, 1.0, 10.0]}
+  word_char_svm: {C: [0.01, 0.1, 1.0]}
+  word_char_demographics_lr: {C: [0.1, 1.0, 10.0]}
+  vihealthbert_lr: {C: [0.01, 0.1, 1.0]}
+  vihealthbert_mlp: {alpha: [0.001, 0.1], hidden_layer_sizes: [[64], [128]]}
