@@ -34,12 +34,16 @@ def sha(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def load(root: Path):
+def load(root: Path, *, max_files_per_source: int | None = None, retain_source_records: bool = False):
+    if max_files_per_source is not None and max_files_per_source < 1:
+        raise ValueError("max_files_per_source must be positive")
     records, inventory, manifest = [], [], []
     for batch, folder in SOURCES:
         paths = sorted((root / batch / folder).glob("*.json"))
         if not paths:
             raise FileNotFoundError(f"No deidentified JSON: {root / batch / folder}")
+        if max_files_per_source is not None:
+            paths = paths[:max_files_per_source]
         count = 0
         for path in paths:
             raw = path.read_bytes()
@@ -61,6 +65,10 @@ def load(root: Path):
         by_code[clean_text(item["record"].get("treatmentCode"))].append(item)
     for row in canonical:
         items = by_code[row["treatmentCode"]]
+        if retain_source_records:
+            # Opt-in for encounter-local modelling snapshots; never export these
+            # dictionaries directly (they contain source identifiers).
+            row["_source_records"] = items
         row["_versions"] = []
         seen = set()
         for item in items:

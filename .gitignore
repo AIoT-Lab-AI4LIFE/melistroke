@@ -116,6 +116,8 @@ tests/*
 !tests/test_bachmai_analysis.py
 !tests/test_bachmai_qwen_pilot.py
 !tests/test_bachmai_v2.py
+!tests/test_bachmai_recurrence.py
+!tests/test_bachmai_recurrence_v2.py
 !tests/fixtures/
 tests/fixtures/*
 !tests/fixtures/bachmai_qwen_pilot.json

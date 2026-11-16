@@ -109,7 +109,7 @@ def dated_reference(t, m):
     return (years[-1], "year") if years else (None, "unknown")
 
 
-def extract(record):
+def extract(record, *, evidence_segments=None):
     row = derive_encounter(record)  # reuse range/unit checks, NOT legacy history labels
     if row["negative_length_of_stay"]:row["discharge_time"]=None
     legacy={"prior_stroke_group","prior_stroke_basis","prior_stroke_explicit_negative","broad_negative_history",
@@ -118,7 +118,7 @@ def extract(record):
             "acute_support_wording","acute_followup_conflict","condition_information_count"}
     for key in list(row):
         if key in legacy or key.startswith(("history_","history_code_","exam_")):row.pop(key)
-    ss = segments(record)
+    ss = segments(record) if evidence_segments is None else evidence_segments
     for s in ss: s["_folded"] = folded(s["text"])
     evidence = []
     def cite(variable, value, s, rule, timing="unspecified"):
