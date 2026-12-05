@@ -1,0 +1,30 @@
+dataset: data/clean/bachmai_recurrence/v2_2_3
+previous_run: results/bachmai_haced_internal_v4
+comparison_base: results/bachmai_haced_internal_v4
+cache: data/clean/bachmai_task2_features/v3_lazy
+output: results/bachmai_haced_task2_v5
+seed: 20261116
+seeds: [20261116, 20261117, 20261118]
+outer_folds: 5
+inner_folds: 3
+modalities: [multimodal, structured]
+models: [haced-original-binary]
+ablations: []
+pretrained_model: demdecuong/vihealthbert-base-syllable
+model_revision: 419317680eaa513e6cc786f55dd9316d5e446e9a
+note_dim: 768
+max_length: 256
+embedding_batch_size: 16
+max_codes: 24
+hidden_sizes: [32, 64]
+epochs: 12
+batch_size: 32
+learning_rate: 0.001
+weight_decay: 0.001
+dropout: 0.2
+original_history_slots: 12
+workers: 3
+threads: 1
+device: cuda
+gpu_memory_fraction: 0.04
+bootstrap_iterations: 1000

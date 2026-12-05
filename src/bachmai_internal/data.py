@@ -100,6 +100,61 @@ def save_json(path, obj):
     os.replace(tmp, path)
 
 
+def project_visit(m):
+    """Project encounter-local clinical values and narrative to model inputs."""
+    numbers = {}
+    concepts = set()
+    descriptions = {}
+    texts = []
+    seen = set()
+    age = m["demographics"].get("age_at_encounter_years")
+    if age is not None:
+        numbers["age_at_encounter_years"] = float(age)
+    for block in ("vital_signs_and_anthropometrics", "neurological_assessments"):
+        for r in m[block]["records"]:
+            if r.get("name") in NUMERIC and isinstance(r.get("value"), (int, float)):
+                numbers.setdefault(r["name"], set()).add(float(r["value"]))
+    for k, v in list(numbers.items()):
+        if isinstance(v, set):
+            numbers[k] = next(iter(v)) if len(v) == 1 else None
+    for r in m["diagnoses"]["records"]:
+        for code in r.get("codes", []):
+            c = code.upper().strip().split(".")[0][:3]
+            if c:
+                concepts.add(c)
+            if c and len(r.get("codes", [])) == 1 and r.get("display_text"):
+                descriptions[c] = r["display_text"]
+    for block in (
+        "clinical_notes",
+        "clinical_history",
+        "imaging",
+        "laboratory_results",
+        "electrocardiography",
+    ):
+        for r in m[block]["records"]:
+            text = (r.get("text") or r.get("report_text") or "").strip()
+            if text and text not in seen:
+                texts.append(text)
+                seen.add(text)
+    states = {}
+    for block in (
+        "lifestyle_and_function",
+        "medications",
+        "procedures_and_interventions",
+    ):
+        for r in m[block]["records"]:
+            if r.get("name") in STATUS_NAMES:
+                states.setdefault(r["name"], set()).add(r.get("status", "Unknown"))
+    return {
+        "codes": sorted(concepts),
+        "numbers": numbers,
+        "sex": m["demographics"].get("recorded_sex", "unknown"),
+        "states": {k: sorted(v) for k, v in states.items()},
+        "text": "\n".join(texts),
+        "descriptions": descriptions,
+    }
+
+
 def source_data(root):
     root = Path(root)
     manifest = json.loads((root / "dataset_manifest.json").read_text())
@@ -124,64 +179,7 @@ def source_data(root):
     }
     ids = sorted(needed)
     pos = {e: i for i, e in enumerate(ids)}
-    visits = []
-    for eid in ids:
-        m = views[eid]["modalities"]
-        numbers = {}
-        concepts = set()
-        descriptions = {}
-        texts = []
-        seen = set()
-        age = m["demographics"].get("age_at_encounter_years")
-        if age is not None:
-            numbers["age_at_encounter_years"] = float(age)
-        for block in ("vital_signs_and_anthropometrics", "neurological_assessments"):
-            for r in m[block]["records"]:
-                if r.get("name") in NUMERIC and isinstance(
-                    r.get("value"), (int, float)
-                ):
-                    numbers.setdefault(r["name"], set()).add(float(r["value"]))
-        for k, v in list(numbers.items()):
-            if isinstance(v, set):
-                numbers[k] = next(iter(v)) if len(v) == 1 else None
-        for r in m["diagnoses"]["records"]:
-            for code in r.get("codes", []):
-                c = code.upper().strip().split(".")[0][:3]
-                if c:
-                    concepts.add(c)
-                if c and len(r.get("codes", [])) == 1 and r.get("display_text"):
-                    descriptions[c] = r["display_text"]
-        for block in (
-            "clinical_notes",
-            "clinical_history",
-            "imaging",
-            "laboratory_results",
-            "electrocardiography",
-        ):
-            for r in m[block]["records"]:
-                text = (r.get("text") or r.get("report_text") or "").strip()
-                if text and text not in seen:
-                    texts.append(text)
-                    seen.add(text)
-        states = {}
-        for block in (
-            "lifestyle_and_function",
-            "medications",
-            "procedures_and_interventions",
-        ):
-            for r in m[block]["records"]:
-                if r.get("name") in STATUS_NAMES:
-                    states.setdefault(r["name"], set()).add(r.get("status", "Unknown"))
-        visits.append(
-            {
-                "codes": sorted(concepts),
-                "numbers": numbers,
-                "sex": m["demographics"].get("recorded_sex", "unknown"),
-                "states": {k: sorted(v) for k, v in states.items()},
-                "text": "\n".join(texts),
-                "descriptions": descriptions,
-            }
-        )
+    visits = [project_visit(views[eid]["modalities"]) for eid in ids]
     sequences = []
     times = []
     innovation_masks = []

@@ -121,6 +121,8 @@ tests/*
 !tests/test_bachmai_diagnosis.py
 !tests/test_bachmai_history_prediction.py
 !tests/test_bachmai_internal.py
+!tests/test_bachmai_task3.py
+!tests/test_bachmai_task3_experiment.py
 !tests/fixtures/
 tests/fixtures/*
 !tests/fixtures/bachmai_qwen_pilot.json

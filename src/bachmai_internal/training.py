@@ -14,6 +14,7 @@ from torch.nn import functional as F
 from src.bachmai_internal.data import FoldFeatures
 from src.bachmai_internal.models import build_model
 from src.bachmai_internal.native import prepare_native
+from src.bachmai_internal.original import ORIGINAL_BINARY
 
 
 def minibatch(features, indices, mode, device):
@@ -92,7 +93,7 @@ def fit(f, name, mode, train, test, param, cfg, seed, *, tune=False):
             "history": [],
         }
     device = "cuda" if torch.cuda.is_available() and cfg["device"] == "cuda" else "cpu"
-    model = build_model(name, f, cfg, param["hidden"]).to(device)
+    model = build_model(name, f, cfg, param["hidden"], mode=mode).to(device)
     # Native classifier outputs differ; only this isolated task head is initialized.
     positive = float(f.y[train].mean())
     bias = np.log(positive / (1 - positive))
@@ -143,7 +144,8 @@ def fit(f, name, mode, train, test, param, cfg, seed, *, tune=False):
     epochs = cfg["epochs"] if tune else param["epochs"]
     lam = (
         cfg["prediction_weight"]
-        if (name.startswith("haced") or name == "shared-backbone")
+        if name != ORIGINAL_BINARY
+        and (name.startswith("haced") or name == "shared-backbone")
         else 0.0
     )
     if name == "haced-no-prediction":
@@ -159,13 +161,12 @@ def fit(f, name, mode, train, test, param, cfg, seed, *, tune=False):
             b["pair_normalizer"] = pair_normalizer
             optimizer.zero_grad(set_to_none=True)
             output = model(b)
-            loss = (
-                F.binary_cross_entropy_with_logits(
-                    output["logits"],
-                    torch.as_tensor(f.y[ii], dtype=torch.float32, device=device),
-                )
-                + lam * output["prediction_loss"]
+            loss = F.binary_cross_entropy_with_logits(
+                output["logits"],
+                torch.as_tensor(f.y[ii], dtype=torch.float32, device=device),
             )
+            if name != ORIGINAL_BINARY:
+                loss = loss + lam * output["prediction_loss"]
             if not torch.isfinite(loss):
                 raise ValueError("Nonfinite supervised loss")
             loss.backward()

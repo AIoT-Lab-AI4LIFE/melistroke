@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+from html import escape
 from pathlib import Path
 
 import joblib
@@ -27,6 +29,7 @@ from tools.run_bachmai_diagnosis import metrics, patient_bootstrap
 
 NAMES = {
     "haced-internal": "HACED-internal",
+    "haced-original-binary": "Original HACED (binary adaptation)",
     "last_lr": "Last-visit logistic regression",
     "last_mean_lr": "Last + mean logistic regression",
     "gru": "GRU",
@@ -103,32 +106,125 @@ def paired_difference(frame, reference, other, iterations, seed):
     }
 
 
-def render(root):
-    root = Path(root)
-    run = json.loads((root / "run_identity.json").read_text())
-    cfg = run["config"]
+def audited_jobs(root, run):
     audit = json.loads((root / "audit/validation.json").read_text())
     status = json.loads((root / "status.json").read_text())
     if (
         audit["status"] != "passed"
         or audit["run_id"] != run["run_id"]
         or status["status"] != "complete"
+        or status["run_id"] != run["run_id"]
         or status.get("failures")
     ):
         raise ValueError("Independent audit must pass first")
     hashes = json.loads((root / "audit/checkpoint_hashes.json").read_text())
-    for relative, checksum in hashes.items():
-        if (
-            relative.startswith("restricted/jobs/")
-            and digest(root / relative) != checksum
-        ):
+    jobs = sorted((root / "restricted/jobs").glob("*.joblib"))
+    if len(jobs) != audit["model_fold_jobs"] or len(jobs) != status["jobs_completed"]:
+        raise ValueError("Available final checkpoints do not match the audit")
+    for job in jobs:
+        if digest(job) != hashes.get(job.relative_to(root).as_posix()):
             raise ValueError("A final checkpoint changed after independent audit")
+    return audit, jobs
+
+
+def check_comparison_protocol(root, run, base, baseline):
+    # Compute resources and model-specific settings can differ. These settings
+    # define the shared data, tuning, fitting and evaluation protocol.
+    protocol = (
+        "dataset",
+        "cache",
+        "seed",
+        "seeds",
+        "outer_folds",
+        "inner_folds",
+        "modalities",
+        "pretrained_model",
+        "model_revision",
+        "note_dim",
+        "max_length",
+        "max_codes",
+        "hidden_sizes",
+        "epochs",
+        "batch_size",
+        "learning_rate",
+        "weight_decay",
+        "dropout",
+        "bootstrap_iterations",
+    )
+    if run["dataset_manifest"] != baseline["dataset_manifest"] or any(
+        run["config"][key] != baseline["config"][key] for key in protocol
+    ):
+        raise ValueError("Reference and new model use different benchmark protocols")
+    if run["packages"] != baseline["packages"] or run["python"] != baseline["python"]:
+        raise ValueError("Reference and new model use different package versions")
+    if digest(root / "input_summary.json") != digest(base / "input_summary.json"):
+        raise ValueError(
+            "Reference and new model use different input histories or embeddings"
+        )
+    if digest(root / "restricted/fold_assignments.csv") != digest(
+        base / "restricted/fold_assignments.csv"
+    ):
+        raise ValueError(
+            "Reference and new model use different patient or sample folds"
+        )
+
+
+def render(root):
+    root = Path(root)
+    run = json.loads((root / "run_identity.json").read_text())
+    cfg = run["config"]
+    audit, jobs = audited_jobs(root, run)
+    diagnostics_root = root
+    comparison_html = ""
+    baseline = None
+    if cfg.get("comparison_base"):
+        base = Path(cfg["comparison_base"])
+        baseline = json.loads((base / "run_identity.json").read_text())
+        check_comparison_protocol(root, run, base, baseline)
+        baseline_audit, baseline_jobs = audited_jobs(base, baseline)
+        baseline_cfg = baseline["config"]
+        if set(cfg["models"] + cfg["ablations"]) & set(
+            baseline_cfg["models"] + baseline_cfg["ablations"]
+        ):
+            raise ValueError("Comparison runs contain duplicate models")
+        cfg = {
+            **baseline_cfg,
+            **cfg,
+            "models": baseline_cfg["models"] + cfg["models"],
+            "ablations": baseline_cfg["ablations"] + cfg["ablations"],
+        }
+        jobs = baseline_jobs + jobs
+        diagnostics_root = base
+        baseline_report = escape(os.path.relpath(base / "report.html", root))
+        comparison_html = (
+            "<h2>Original HACED binary adaptation</h2><p>The original HiTANet structured encoder, "
+            "chronic GRU, acute residual and recency pooling feed the original patient gate. "
+            "A single learned task embedding takes the horizon slot. The MLP sees the gated "
+            "mixture and both individual stream summaries and emits one binary logit. "
+            "The structured encoder contextualizes visits over the entire eligible history. "
+            "The first visit retains the original residual against the initial state. The historical "
+            "stream is disabled as in the original stroke configuration.</p>"
+            f"<p>All histories use {cfg['original_history_slots']} fixed positional slots with padding "
+            "masked. Recency is measured from the final historical completion. Fold-fitted structured "
+            "values and observation masks come from the shared benchmark. The original attention "
+            "pooling reads cached ViHealthBERT segment vectors with its original dot-product scores. "
+            "Missing notes yield a zero additive update. Training uses natural-prevalence BCE alone. "
+            "Architecture and auxiliary objectives "
+            "differ from HACED-internal. The multimodal no-prefix-loss control also uses BCE.</p>"
+            f"<p>The {baseline_audit['model_fold_jobs']} prior model/fold results were read from "
+            f'<a href="{baseline_report}">the independently audited reference run</a>. Checkpoint '
+            "checksums, dataset manifest, input cache, fold assignments and common protocol were "
+            "verified before combining both runs. The original-HACED adaptation was newly fitted "
+            f"in {audit['model_fold_jobs']} jobs. "
+            '<a href="haced_original_paired_ap.csv">Paired comparisons for original HACED</a>.</p>'
+        )
+
     data = joblib.load(root / "restricted/worker_inputs.joblib")["data"]
     records = []
     folds = []
     seed_records = []
     selected = []
-    for path in sorted((root / "restricted/jobs").glob("*.joblib")):
+    for path in jobs:
         obj = joblib.load(path)
         name = obj["model"]
         mode = obj["mode"]
@@ -357,6 +453,33 @@ def render(root):
                 }
             )
     pd.DataFrame(differences).to_csv(root / "paired_ap_differences.csv", index=False)
+    if baseline:
+        original_comparisons = []
+        for mode, g in oof.groupby("mode"):
+            reference = "haced-original-binary"
+            for other in [
+                "haced-internal",
+                "last_lr",
+                "last_mean_lr",
+                "kedgn",
+                "haced-no-prediction",
+            ]:
+                if other in set(g.model):
+                    original_comparisons.append(
+                        {
+                            "mode": mode,
+                            **paired_difference(
+                                g,
+                                reference,
+                                other,
+                                cfg["bootstrap_iterations"],
+                                cfg["seed"],
+                            ),
+                        }
+                    )
+        pd.DataFrame(original_comparisons).to_csv(
+            root / "haced_original_paired_ap.csv", index=False
+        )
     modality_differences = []
     for name in cfg["models"]:
         paired_modes = oof[oof.model.eq(name)].copy()
@@ -393,8 +516,8 @@ def render(root):
             )
     pd.DataFrame(calibration_rows).to_csv(root / "calibration_bins.csv", index=False)
     diagnostics_html = ""
-    if (root / "audit/gate_interventions.csv").exists():
-        intervention = pd.read_csv(root / "audit/gate_interventions.csv")
+    if (diagnostics_root / "audit/gate_interventions.csv").exists():
+        intervention = pd.read_csv(diagnostics_root / "audit/gate_interventions.csv")
         intervention = intervention.groupby(["mode", "intervention"], as_index=False)[
             [
                 "samples",
@@ -411,7 +534,7 @@ def render(root):
             / intervention.available.clip(lower=1)
         )
         intervention.to_csv(root / "gate_intervention_summary.csv", index=False)
-        ref = pd.read_csv(root / "audit/reference_prediction.csv")
+        ref = pd.read_csv(diagnostics_root / "audit/reference_prediction.csv")
         refsummary = ref.groupby("mode", as_index=False)[
             ["model", "train_mean", "previous_visit", "carry_forward"]
         ].mean()
@@ -456,12 +579,18 @@ def render(root):
             )
         plt.close(fig)
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
-    colors = ["#175a79", "#b66b35", "#64923d", "#9b509e"]
+    curves = {
+        "haced-internal": "#175a79",
+        "haced-original-binary": "#b34151",
+        "last_lr": "#b66b35",
+        "last_mean_lr": "#64923d",
+        "gru": "#9b509e",
+    }
     for mode, ax in zip(cfg["modalities"], axes, strict=True):
-        for name, color in zip(
-            ["haced-internal", "last_lr", "last_mean_lr", "gru"], colors, strict=True
-        ):
+        for name, color in curves.items():
             g = oof[(oof["mode"] == mode) & (oof.model == name)]
+            if g.empty:
+                continue
             precision, recall, _ = precision_recall_curve(g.label, g.probability)
             ax.step(recall, precision, where="post", color=color, label=NAMES[name])
         ax.axhline(float(data["y"].mean()), ls="--", c="grey", label="Prevalence")
@@ -493,6 +622,15 @@ def render(root):
     def html_table(frame):
         return frame.to_html(
             index=False, float_format=lambda x: f"{x:.3f}", border=0, escape=True
+        )
+
+    if baseline:
+        focused = pd.DataFrame(original_comparisons).drop(columns=["note", "reference"])
+        focused["comparator"] = focused.comparator.map(NAMES)
+        comparison_html += (
+            "<p>Paired pooled AP differences below are original HACED minus each comparator. "
+            "Intervals use patient-cluster resampling of the fitted OOF predictions.</p>"
+            + html_table(focused)
         )
 
     main = summary[summary.model.isin(cfg["models"])].copy()
@@ -608,7 +746,8 @@ def render(root):
 <p>Frozen revision-pinned Vietnamese encoder: {cfg["pretrained_model"]}, {cfg["model_revision"]}. All text tokens are encoded in independent segments without truncation. Segment means are kept separately; structured queries attend to these segment vectors with segment token mass. This is segment-level attention, not a reproduction of original token-level Clinical-Longformer attention. A full-width fixed orthogonal rotation preserves the 768-dimensional note representation. Distinct source texts within a historical encounter are deduplicated; mixed investigation text is not fabricated into numerical laboratory or ECG series. Structured-only KEDGN retains semantic variable-description embeddings but receives no patient clinical notes.</p>
 <p>Sequences are ordered by completion of historical encounters. {reorder} samples needed reordering relative to source order. Prefix innovation is unavailable for the first record and where the preceding completed record overlaps the next record's start; {pairs} sample-level historical pairs qualify. {single} samples contain only one historical encounter. ICD-10 three-character categories use the {cfg["max_codes"]} most frequent train categories plus OTHER; numerical/status variables entirely absent in train are excluded. Missing numeric values are centered at zero with explicit masks; their absence is not a normal clinical measurement. Non-ICD statuses are explicitly documented categories, not inferred absence.</p>
 <h2>HACED-internal formulation</h2><p>A visit-local shared multimodal encoder produces h_t. A causal GRU produces c_t from historical h_1:t and inter-completion gaps. A predictor from c_(t-1) and the historical gap predicts a fixed content reference u_t (frozen text representation plus train-scaled observed structured content). Innovation is a learned projection of the observed-coordinate residual u_t - stop_gradient(predicted_u_t). A masked Huber prediction objective trains this reference predictor; classification cannot directly train it through the residual branch. Actual missing coordinates are masked. Repeated historical pairs are inverse-frequency weighted within training. The state summary is layer-normalized after pooling; innovations are layer-normalized per visit before recency pooling. Pooled innovation scale can still vary with history, so the gate is not a calibrated attribution. A single linear head reads only the patient-conditioned mixture. With no valid innovation the state gate is exactly one. This operationalizes historical representation innovation, not clinically proven acute disease or causal decomposition.</p>
-<p>Loss = natural-prevalence binary cross-entropy + {cfg["prediction_weight"]} × prefix prediction loss for HACED-family and matched shared controls. The no-prediction ablation sets the second weight to zero. The detached reference prevents a direct classification gradient into the reference head through the residual; shared encoder/state parameters still receive classification gradients. No multi-horizon monotonicity, horizon prior, counterfactual aging, hard-negative ranking or event-time loss is used. The shared, generic dual, recent and ordinary-residual controls adjust hidden width to approximate the trainable-parameter budget of HACED at the requested grid size. The parameter count table makes remaining differences visible.</p>
+<p>Loss = natural-prevalence binary cross-entropy + {cfg["prediction_weight"]} × prefix prediction loss for HACED-internal and its matched controls. The no-prediction ablation sets the second weight to zero. The detached reference prevents a direct classification gradient into the reference head through the residual; shared encoder/state parameters still receive classification gradients. No multi-horizon monotonicity, horizon prior, counterfactual aging, hard-negative ranking or event-time loss is used. The shared, generic dual, recent and ordinary-residual controls adjust hidden width to approximate the trainable-parameter budget of HACED at the requested grid size. The parameter count table makes remaining differences visible.</p>
+{comparison_html}
 <h2>Baseline adaptations and parity</h2><p>Standalone repository LSTM, HiTANet, ODE-GAT, GT-BEHRT, KEDGN, ETHOS and CARER encoder cores, and the TFT temporal core are reused without modifying their files. Native ODE-GAT, GT-BEHRT and KEDGN use clinically typed structures and train-fitted views. ETHOS uses the native causal LM with a label-free clinical-token adapter, two train-only prefix-LM epochs, then a binary head; this is supervised task adaptation, not the published zero-shot setup. AdaCare and RETAIN are explicitly inspired adaptations, not official paper reproductions. Additional matched architecture controls are retrained. Source-specific external validity cannot be established by architecture changes.</p>
 <h2>Main comparisons</h2><img src="figures/model_comparison_multimodal.svg" alt="Multimodal model average precision"><img src="figures/model_comparison_structured.svg" alt="Structured-only model average precision"><div class="table">{html_table(main[columns])}</div>
 <p>Prevalence reference for AP: {data["y"].mean():.4f}. Out-of-fold training-prevalence-only Brier reference: {summary.prior_brier.iloc[0]:.4f}. A low Brier score should be assessed against this rare-outcome reference, not interpreted alone as clinical accuracy.</p>
@@ -618,8 +757,8 @@ def render(root):
 <h2>Paired modality comparisons</h2><p>AP difference is multimodal minus structured-only for each prespecified main method, using the same patient-cluster resamples and samples. These are exploratory comparisons without multiplicity correction. A negative point estimate alone does not establish that notes are harmful.</p><div class="table">{html_table(pd.DataFrame(modality_differences))}</div>
 {diagnostics_html}
 <h2>Subgroups and calibration</h2><p><a href="subgroup_metrics.csv">All source and history-length subgroup metrics</a>; <a href="calibration_bins.csv">reliability bins</a>. Calibration intercept and slope in the comparison tables are joint diagnostic fits on held-out OOF predictions, for evaluation only; they do not recalibrate reported predictions. Recall at inner FPR 10% uses a threshold chosen from inner negatives, with the achieved outer FPR reported separately. Sources are used only for audit strata, not predictors. Strong delivery/label imbalance and few recurrent patients limit source-held-out evaluation. Three-seed ensembles and inner calibration do not resolve selection bias, label uncertainty, or source shift. Patients can contribute samples to more than one source stratum, so subgroup patient counts are not additive.</p><div class="table">{html_table(composition_table)}</div>
-<h2>Held-out gate summaries</h2><p>Gate values are means across the three seed-specific predictions, then summarized over samples. State weight is forced to one when no valid historical innovation exists.</p><div class="table">{html_table(gate_table)}</div>
-<h2>Verification and artifacts</h2><p>Independent verification: {audit["model_fold_jobs"]} model/fold jobs, {audit["final_models_replayed"]} final model replays, {audit["inner_fit_checks"]} inner-fit identity/preprocessing/OOF checks and {audit["neural_training_traces_verified"]} neural training traces. <a href="audit/validation.json">Audit</a> · <a href="model_summary.csv">Summary</a> · <a href="fold_metrics.csv">Fold scores</a> · <a href="selected_parameters.csv">Selected parameters and calibration</a> · <a href="paired_ap_differences.csv">Paired differences</a>. Patient-level scores/checkpoints remain restricted.</p>
+<h2>Held-out HACED-internal gate summaries</h2><p>Gate values are means across the three seed-specific predictions, then summarized over samples. State weight is forced to one when no valid historical innovation exists.</p><div class="table">{html_table(gate_table)}</div>
+<h2>Verification and artifacts</h2><p>Independent verification for this run covered {audit["model_fold_jobs"]} model/fold jobs, {audit["final_models_replayed"]} final model replays, {audit["inner_fit_checks"]} inner-fit checks ({audit.get("inner_models_replayed", 0)} prediction replays) and {audit["neural_training_traces_verified"]} neural training traces. <a href="audit/validation.json">Audit</a> · <a href="model_summary.csv">Summary</a> · <a href="fold_metrics.csv">Fold scores</a> · <a href="selected_parameters.csv">Selected parameters and calibration</a> · <a href="paired_ap_differences.csv">Paired differences</a>. Patient-level scores/checkpoints remain restricted.</p>
 {migration_html}
 </body></html>"""
     (root / "report.html").write_text(report)
@@ -633,6 +772,8 @@ def render(root):
             "patients": len(set(data["groups"])),
             "positive": int(data["y"].sum()),
             "model_fold_jobs": len(fold),
+            "new_model_fold_jobs": audit["model_fold_jobs"],
+            "comparison_base_run_id": baseline["run_id"] if baseline else None,
             "clinical_validation": "pending",
         },
     )
@@ -664,6 +805,13 @@ def render(root):
             for d in differences
             if d["mode"] == mode and d["comparator"] == best.model
         )
+        if baseline:
+            original = part[part.model.eq("haced-original-binary")].iloc[0]
+            vi.append(
+                f"Original HACED ({mode}) dùng BCE: AP fold {original.fold_ap_mean:.4f} "
+                f"(SD {original.fold_ap_sd:.4f}), AP pooled {original.average_precision:.4f}, "
+                f"AUROC {original.auroc:.4f}, F1 {original.f1:.4f}."
+            )
         vi.extend(
             [
                 "",

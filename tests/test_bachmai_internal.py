@@ -15,7 +15,9 @@ from src.bachmai_internal.data import (
 )
 from src.bachmai_internal.models import HACEDInternal, VisitFusion, build_model
 from src.bachmai_internal.native import prepare_native
+from src.bachmai_internal.original import ORIGINAL_BINARY
 from src.bachmai_internal.training import minibatch
+from src.haced.model import HACEDModel
 
 
 @pytest.fixture
@@ -80,6 +82,129 @@ def test_training_only_unique_encounter_preprocessing(fixture):
         and np.array_equal(a.mean, b.mean)
         and np.array_equal(a.std, b.std)
     )
+
+
+@pytest.mark.parametrize("mode", ["structured", "multimodal"])
+@pytest.mark.parametrize("horizons", [(0,), (30, 90)])
+def test_original_adapter_matches_legacy_readout(fixture, mode, horizons, monkeypatch):
+    from src.bachmai_task3.experiment_training import model_for
+
+    data, cache, meta, cfg = fixture
+    cfg = {**cfg, "original_history_slots": 3}
+    features = FoldFeatures(data, cache, meta, [0, 1], cfg)
+    if len(horizons) == 1:
+        adapter = build_model(ORIGINAL_BINARY, features, cfg, 32, mode=mode).eval()
+    else:
+        task_cfg = {**cfg, "horizons_days": horizons, "mode": mode}
+        adapter = model_for("haced", features, task_cfg, 32).eval()
+    original = HACEDModel(
+        num_icd_codes=features.code_dim,
+        num_lab_items=features.num_dim,
+        demo_input_dim=0,
+        num_classes=len(horizons),
+        horizon_days=list(horizons),
+        hidden_dim=32,
+        max_visits=3,
+        use_notes=False,
+        hist_feature_dim=0,
+        use_historical_stream=False,
+        note_contrastive_weight=0,
+        temporal_age_weight=0,
+        historical_cf_weight=0,
+        pair_ranking_weight=0,
+        gate_prior_weight=0,
+        decorrelation_weight=0,
+        smoothness_weight=0,
+    )
+    original.struct_enc.load_state_dict(adapter.struct_enc.state_dict())
+    original.evidence.load_state_dict(adapter.evidence.state_dict())
+    original.visit_struct_proj.load_state_dict(adapter.visit_proj.state_dict())
+    original.bce_head[0].load_state_dict(adapter.head_hidden[0].state_dict())
+    original.bce_head[3].load_state_dict(adapter.head.state_dict())
+    with torch.no_grad():
+        original.target_embedding.weight.copy_(adapter.target_query)
+
+    batch = features.batch([0, 1, 2, 3], mode)
+    last_times = torch.tensor([[10.0], [0.0], [8.0], [4.0]])
+    intervals = (last_times - batch["times"]).masked_fill(~batch["mask"], 0)
+    legacy_batch = {
+        "icd_seq": batch["values"][..., : features.code_dim],
+        "lab_seq": batch["values"][..., features.code_dim :],
+        "lab_mask": batch["observed"][..., features.code_dim :],
+        "time_intervals": intervals.unsqueeze(-1),
+        "visit_mask": batch["mask"],
+        "demo": torch.empty((4, 0)),
+        "has_any_note": batch["chunk_mask"].any((1, 2)),
+    }
+    if mode == "multimodal":
+        original.use_notes = True
+        original.note_attn_pool = deepcopy(adapter.note_pool)
+        original.note_proj = deepcopy(adapter.note_proj)
+        legacy_batch["note_mask"] = batch["chunk_mask"].unsqueeze(-1)
+        legacy_batch["note_ids"] = torch.zeros_like(
+            legacy_batch["note_mask"], dtype=torch.long
+        )
+        monkeypatch.setattr(original, "_encode_visit_notes", lambda *_: batch["chunks"])
+    original.eval()
+    with torch.no_grad():
+        actual = adapter(batch)
+        expected = original(legacy_batch)
+    assert torch.allclose(actual["logits"], expected["logits"].squeeze(-1), atol=1e-6)
+    assert torch.allclose(
+        actual["gate"], expected["stream_gate"][..., 0].squeeze(-1), atol=1e-6
+    )
+    assert expected["aux_loss_terms"] == {}
+    assert (
+        expected["z_acute"][1].norm() > 0
+    )  # Original residual includes the first visit.
+
+
+def test_original_binary_ignores_padding_and_target_fields(fixture):
+    data, cache, meta, cfg = fixture
+    cfg = {**cfg, "original_history_slots": 3}
+    features = FoldFeatures(data, cache, meta, [0, 1], cfg)
+    model = build_model(ORIGINAL_BINARY, features, cfg, 32, mode="multimodal").eval()
+    alone = features.batch([1], "multimodal")
+    mixed = features.batch([0, 1], "multimodal")
+    with torch.no_grad():
+        clean = model(mixed)["logits"][1]
+        mixed["values"][1, 1:] = 100
+        mixed["times"][1, 1:] = 900
+        mixed["chunks"][1, 1:] = -100
+        mixed["chunk_mask"][1, 1:] = True
+        mixed["index_time"] = torch.tensor([120, 10000])
+        mixed["targets"] = torch.tensor([1, 0])
+        mixed["hard_negative"] = torch.tensor([0, 1])
+        assert torch.allclose(model(mixed)["logits"][1], clean, atol=1e-6)
+        assert torch.allclose(model(alone)["logits"][0], clean, atol=1e-6)
+
+
+def test_original_binary_masks_note_projection_bias_and_rejects_truncation(fixture):
+    data, cache, meta, cfg = fixture
+    cfg = {**cfg, "original_history_slots": 3}
+    features = FoldFeatures(data, cache, meta, [0, 1], cfg)
+    multimodal = build_model(
+        ORIGINAL_BINARY, features, cfg, 32, mode="multimodal"
+    ).eval()
+    structured = build_model(
+        ORIGINAL_BINARY, features, cfg, 32, mode="structured"
+    ).eval()
+    structured.load_state_dict(
+        {key: multimodal.state_dict()[key] for key in structured.state_dict()}
+    )
+    batch = features.batch([0, 1], "multimodal")
+    batch["chunk_mask"].zero_()
+    with torch.no_grad():
+        multimodal.note_proj[0].bias.fill_(9)
+        assert torch.equal(multimodal(batch)["logits"], structured(batch)["logits"])
+    with pytest.raises(ValueError, match="truncate input"):
+        build_model(
+            ORIGINAL_BINARY,
+            features,
+            {**cfg, "original_history_slots": 2},
+            32,
+            mode="structured",
+        )
 
 
 def test_prefix_invariance_and_first_visit_mask(fixture):

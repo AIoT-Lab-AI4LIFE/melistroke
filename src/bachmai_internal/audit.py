@@ -14,6 +14,7 @@ from sklearn.metrics import average_precision_score
 from src.bachmai_internal.data import save_json, source_data
 from src.bachmai_internal.experiment import signature
 from src.bachmai_internal.models import build_model
+from src.bachmai_internal.original import ORIGINAL_BINARY
 from src.bachmai_internal.training import (
     baseline_features,
     calibrate,
@@ -216,6 +217,7 @@ def audit(out, partial=False, limit=None):
     audited_jobs = set()
     final_replays = 0
     inner_checks = 0
+    inner_replays = 0
     training_traces = 0
     hashes = {}
     rows = []
@@ -256,6 +258,7 @@ def audit(out, partial=False, limit=None):
         checkcal = calibrate(selected["inner_logits"], y[train])
         if checkcal != obj["calibration"]:
             raise ValueError("Calibration reconstruction mismatch")
+        inner_features = {}
         for pi, trial in enumerate(obj["trials"]):
             pieces = np.full(len(train), np.nan)
             aps = []
@@ -280,10 +283,25 @@ def audit(out, partial=False, limit=None):
                     raise ValueError("Inner split mismatch")
                 # Independently recompute train-only transforms; native view code
                 # is label-free and is fitted using this same training subset.
-                if pi == 0:
-                    f = prepare(data, cache, meta, tr0, cfg, name)
-                    if signature(f) != saved["preprocessor"]:
-                        raise ValueError("Inner preprocessing population mismatch")
+                if k not in inner_features:
+                    inner_features[k] = prepare(data, cache, meta, tr0, cfg, name)
+                f = inner_features[k]
+                if signature(f) != saved["preprocessor"]:
+                    raise ValueError("Inner preprocessing population mismatch")
+                if name == ORIGINAL_BINARY:
+                    model = build_model(
+                        name, f, cfg, trial["param"]["hidden"], mode=mode
+                    ).to(device)
+                    model.load_state_dict(saved["state"], strict=True)
+                    logits, gates, _ = infer(model, f, va0, mode, cfg, device)
+                    if not np.allclose(
+                        logits, saved["logit"], rtol=1e-4, atol=2e-5
+                    ) or not np.allclose(gates, saved["gate"], rtol=1e-4, atol=2e-5):
+                        raise ValueError(
+                            "Original HACED inner prediction replay mismatch"
+                        )
+                    inner_replays += 1
+                    del model
                 pieces[va] = saved["logit"]
                 aps.append(float(average_precision_score(y[va0], saved["logit"])))
                 inner_checks += 1
@@ -292,6 +310,7 @@ def audit(out, partial=False, limit=None):
                 np.mean(aps), trial["inner_average_precision"]
             ):
                 raise ValueError("Inner OOF scores do not reproduce tuning")
+        inner_features.clear()
         f = prepare(data, cache, meta, train, cfg, name)
         if signature(f) != obj["preprocessor"]:
             raise ValueError("Outer train-only transform mismatch")
@@ -312,9 +331,9 @@ def audit(out, partial=False, limit=None):
                 )
                 gate = np.full(len(test), np.nan)
             else:
-                model = build_model(name, f, cfg, obj["selected_param"]["hidden"]).to(
-                    device
-                )
+                model = build_model(
+                    name, f, cfg, obj["selected_param"]["hidden"], mode=mode
+                ).to(device)
                 model.load_state_dict(saved["state"], strict=True)
                 scores, gate, available = infer(model, f, test, mode, cfg, device)
                 if not np.allclose(
@@ -354,12 +373,14 @@ def audit(out, partial=False, limit=None):
     if not partial:
         if audited_jobs != expected_jobs:
             raise ValueError("Incomplete model/mode/fold coverage")
-        pd.DataFrame(interventions).to_csv(
-            out / "audit/gate_interventions.csv", index=False
-        )
-        pd.DataFrame(reference).to_csv(
-            out / "audit/reference_prediction.csv", index=False
-        )
+        if interventions:
+            pd.DataFrame(interventions).to_csv(
+                out / "audit/gate_interventions.csv", index=False
+            )
+        if reference:
+            pd.DataFrame(reference).to_csv(
+                out / "audit/reference_prediction.csv", index=False
+            )
     pd.DataFrame(rows).to_csv(out / "audit/replay_counts.csv", index=False)
     save_json(out / "audit/checkpoint_hashes.json", hashes)
     result = {
@@ -368,6 +389,7 @@ def audit(out, partial=False, limit=None):
         "model_fold_jobs": len(files),
         "final_models_replayed": final_replays,
         "inner_fit_checks": inner_checks,
+        "inner_models_replayed": inner_replays,
         "neural_training_traces_verified": training_traces,
         "patient_disjoint_inner_outer": True,
         "canonical_outer_coverage_verified": True,

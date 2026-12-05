@@ -1,0 +1,50 @@
+dataset: data/clean/bachmai_task3_postdischarge/v1
+output: results/bachmai_task3_multihorizon/v1
+cache: data/clean/bachmai_task3_postdischarge_features/v1_notes
+cohort: all_routine_inpatient
+label_profile: contact_proxy
+horizons_days: [30, 90]
+outer_folds: 5
+inner_folds: 3
+min_patients_per_class: 25
+seed: 20261203
+
+models: [
+  prevalence, index_lr, summary_lr, extra_trees,
+  lstm, retain, hitanet, ode_gat, gt_behrt, kedgn, ethos, carer, tft,
+  haced, haced_no_rank, haced_index_only, haced_internal
+]
+pretrained_model: demdecuong/vihealthbert-base-syllable
+model_revision: 419317680eaa513e6cc786f55dd9316d5e446e9a
+note_dim: 128
+max_length: 256
+embedding_batch_size: 32
+max_codes: 24
+mode: multimodal
+
+lr_C: [0.05, 0.5, 5.0]
+tree_min_leaf: [5, 15]
+tree_estimators: 250
+hidden_sizes: [32, 64]
+epochs: 10
+early_stopping_patience: 3
+learning_rate: 0.001
+weight_decay: 0.001
+dropout: 0.2
+batch_size: 64
+pos_weight_cap: 20.0
+original_history_slots: 8
+ethos_pretrain_epochs: 2
+monotonic_weight: 0.01
+gate_prior_weight: 0.01
+gate_chronic_prior: [0.2777777778, 0.4705882353]
+rank_weight: 0.05
+rank_margin: 0.02
+rank_mining_quantile: 0.75
+prediction_weight: 0.05
+
+device: cuda
+workers: 3
+threads: 1
+gpu_memory_fraction: 0.032
+bootstrap_iterations: 1000

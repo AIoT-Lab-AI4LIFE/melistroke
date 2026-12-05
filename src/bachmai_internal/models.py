@@ -11,6 +11,7 @@ from torch.nn import functional as F
 from torch.nn.utils.rnn import pack_padded_sequence
 from torch.utils.checkpoint import checkpoint
 
+from src.bachmai_internal.original import ORIGINAL_BINARY, HACEDOriginalBinary
 from src.baselines.carer import DemographicEncoder, ICDSequenceEncoder, LabValueEncoder
 from src.baselines.ethos import EthosTransformerLM
 from src.baselines.gt_behrt import GTBEHRTClassifier
@@ -67,7 +68,14 @@ class HACEDInternal(nn.Module):
     tag = "haced-internal"
 
     def __init__(
-        self, structured_dim, note_dim, hidden=32, dropout=0.2, variant="haced-internal"
+        self,
+        structured_dim,
+        note_dim,
+        hidden=32,
+        dropout=0.2,
+        variant="haced-internal",
+        *,
+        num_outputs=1,
     ):
         super().__init__()
         self.variant = variant
@@ -101,8 +109,10 @@ class HACEDInternal(nn.Module):
         self.gate = nn.Sequential(
             nn.Linear(2 * hidden + 2, hidden), nn.Tanh(), nn.Linear(hidden, 1)
         )
-        self.head = nn.Linear(hidden, 1)
-        self.bypass = nn.Linear(3 * hidden, 1) if variant == "haced-bypass" else None
+        self.head = nn.Linear(hidden, num_outputs)
+        self.bypass = (
+            nn.Linear(3 * hidden, num_outputs) if variant == "haced-bypass" else None
+        )
         if variant == "haced-state-only":
             for module in [self.innovation, self.innovation_score, self.gate]:
                 module.requires_grad_(False)
@@ -307,6 +317,8 @@ class SequenceAdapter(nn.Module):
         code_dim,
         num_dim,
         native=None,
+        *,
+        num_outputs=1,
     ):
         super().__init__()
         self.kind = kind
@@ -316,12 +328,16 @@ class SequenceAdapter(nn.Module):
             else None
         )
         self.score = nn.Linear(hidden, 1)
-        self.head = nn.Linear(hidden, 1)
+        self.head = nn.Linear(hidden, num_outputs)
         if kind == "gru":
             self.core = nn.GRU(hidden + 1, hidden, batch_first=True)
         elif kind == "lstm":
             self.core = LSTMClassifier(
-                hidden + 1, 0, hidden_dim=hidden, num_classes=1, dropout=dropout
+                hidden + 1,
+                0,
+                hidden_dim=hidden,
+                num_classes=num_outputs,
+                dropout=dropout,
             )
         elif kind == "retain":
             self.alpha = nn.GRU(hidden + 1, hidden, batch_first=True)
@@ -332,7 +348,7 @@ class SequenceAdapter(nn.Module):
             self.core = HiTANetClassifier(
                 hidden + 1,
                 0,
-                1,
+                num_outputs,
                 hidden_dim=hidden,
                 time_hidden_dim=hidden,
                 key_hidden_dim=hidden,
@@ -347,7 +363,7 @@ class SequenceAdapter(nn.Module):
             )
         elif kind == "tft":
             self.core = TemporalFusionCore(
-                hidden + 1, structured_dim, 1, hidden, hidden * 2, 2, dropout
+                hidden + 1, structured_dim, num_outputs, hidden, hidden * 2, 2, dropout
             )
         elif kind == "carer":
             self.icd = ICDSequenceEncoder(
@@ -373,7 +389,7 @@ class SequenceAdapter(nn.Module):
             self.core = ODEGATClassifier(
                 structured_dim,
                 0,
-                1,
+                num_outputs,
                 hidden,
                 hidden,
                 2,
@@ -388,7 +404,7 @@ class SequenceAdapter(nn.Module):
         elif kind == "gt_behrt":
             self.core = GTBEHRTClassifier(
                 native["vocab_size"],
-                1,
+                num_outputs,
                 max_visits,
                 graph_embed_dim=hidden,
                 graph_layers=1,
@@ -402,7 +418,7 @@ class SequenceAdapter(nn.Module):
         elif kind == "kedgn":
             self.core = KEDGNClassifier(
                 native["num_variables"],
-                1,
+                num_outputs,
                 hidden_dim=8,
                 static_dim=0,
                 classifier_hidden=hidden,
@@ -421,7 +437,7 @@ class SequenceAdapter(nn.Module):
                 1,
                 ff_mult=2,
                 dropout=dropout,
-                num_horizons=1,
+                num_horizons=num_outputs,
             )
         elif kind == "adacare":
             self.convs = nn.ModuleList(
@@ -508,25 +524,33 @@ class SequenceAdapter(nn.Module):
             )[0].squeeze(-1)
             textmask = b["mask"] & b["chunk_mask"].any(-1)
             ctx, _ = masked_pool(h, self.score(h).squeeze(-1), textmask)
-            logit = base + self.head(ctx).squeeze(-1) * textmask.any(-1)
+            logit = base + self.head(ctx).squeeze(-1) * textmask.any(-1).view(
+                -1, *([1] if base.ndim == 2 else [])
+            )
         elif kind == "gt_behrt":
             base = packed_graph_forward(self.core, b).squeeze(-1)
             textmask = b["mask"] & b["chunk_mask"].any(-1)
             ctx, _ = masked_pool(h, self.score(h).squeeze(-1), textmask)
-            logit = base + self.head(ctx).squeeze(-1) * textmask.any(-1)
+            logit = base + self.head(ctx).squeeze(-1) * textmask.any(-1).view(
+                -1, *([1] if base.ndim == 2 else [])
+            )
         elif kind == "kedgn":
             base = self.core(b["kv"], b["km"], b["lengths"], b["ka"], b["kt"]).squeeze(
                 -1
             )
             textmask = b["mask"] & b["chunk_mask"].any(-1)
             ctx, _ = masked_pool(h, self.score(h).squeeze(-1), textmask)
-            logit = base + self.head(ctx).squeeze(-1) * textmask.any(-1)
+            logit = base + self.head(ctx).squeeze(-1) * textmask.any(-1).view(
+                -1, *([1] if base.ndim == 2 else [])
+            )
         elif kind == "ethos":
             rep = self.core.get_prefix_representation(b["prefix_ids"], b["prefix_mask"])
             base = self.core.multihorizon_head(rep).squeeze(-1)
             textmask = b["mask"] & b["chunk_mask"].any(-1)
             ctx, _ = masked_pool(h, self.score(h).squeeze(-1), textmask)
-            logit = base + self.head(ctx).squeeze(-1) * textmask.any(-1)
+            logit = base + self.head(ctx).squeeze(-1) * textmask.any(-1).view(
+                -1, *([1] if base.ndim == 2 else [])
+            )
         elif kind == "adacare":
             xx = x.transpose(1, 2)
             conv = torch.cat(
@@ -569,7 +593,19 @@ def matched_width(name, structured_dim, note_dim, hidden, dropout):
     )
 
 
-def build_model(name, features, cfg, hidden):
+def build_model(name, features, cfg, hidden, *, mode=None):
+    if name == ORIGINAL_BINARY:
+        if features.max_visits > cfg["original_history_slots"]:
+            raise ValueError("Original HACED history slot limit would truncate input")
+        return HACEDOriginalBinary(
+            features.code_dim,
+            features.num_dim,
+            cfg["note_dim"],
+            hidden,
+            cfg["dropout"],
+            cfg["original_history_slots"],
+            mode,
+        )
     if name in {
         "shared-backbone",
         "haced-dual",

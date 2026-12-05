@@ -216,7 +216,7 @@ def run(cfg, out, models=None, smoke=False, prepare_only=False):
     sources = [
         *Path("src/bachmai_internal").glob("*.py"),
         *Path("src/baselines").glob("*.py"),
-        Path("src/haced/attention.py"),
+        *Path("src/haced").glob("*.py"),
         Path("src/bachmai_recurrence/io.py"),
         Path("tools/run_bachmai_diagnosis.py"),
         Path("tools/run_bachmai_internal.py"),
