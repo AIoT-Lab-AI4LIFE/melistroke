@@ -456,7 +456,7 @@
     let svg = '';
     for (let i = 0; i < 4; i++) {
       const v = min + (max - min) * (3 - i) / 3, yy = y(v);
-      svg += '<line x1="' + left + '" y1="' + yy + '" x2="' + (W - right) + '" y2="' + yy + '" stroke="#e4edf3"/>' +
+      svg += '<line x1="' + left + '" y1="' + yy + '" x2="' + (W - right) + '" y2="' + yy + '" stroke="#e5e5e5"/>' +
         '<text x="' + (left - 8) + '" y="' + (yy + 4) + '" text-anchor="end" fill="#7b8d9b" font-size="10">' + esc(fmt(v, 1)) + '</text>';
     }
     const refs = points.map((p) => p.reference_range);
@@ -471,9 +471,9 @@
       }});
     }
     if (points.length > 1) svg += '<polyline points="' + points.map((p, i) => x(i) + ',' + y(p.value)).join(' ') +
-      '" fill="none" stroke="#128ac3" stroke-width="3" stroke-linejoin="round"/>';
+      '" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/>';
     points.forEach((p, i) => {
-      svg += '<circle cx="' + x(i) + '" cy="' + y(p.value) + '" r="5" fill="#128ac3" stroke="white" stroke-width="2">' +
+      svg += '<circle cx="' + x(i) + '" cy="' + y(p.value) + '" r="5" fill="currentColor" stroke="white" stroke-width="2">' +
         '<title>' + esc(dateText(p.measured_at) + ': ' + fmt(p.value, 2) + ' ' + (trend.unit || '')) + '</title></circle>' +
         '<text x="' + x(i) + '" y="' + (H - 17) + '" text-anchor="middle" fill="#7b8d9b" font-size="9">' +
         esc(String(p.measured_at).slice(0, 10)) + '</text>';
