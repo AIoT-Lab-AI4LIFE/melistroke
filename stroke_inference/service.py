@@ -79,6 +79,9 @@ class Predictor:
         if variant is None:
             raise ValueError(f"HACED_EXPERIMENT không tồn tại trong config: {settings.experiment}")
         self.config = self._merge_config(base_config, variant)
+        local_encoder = os.environ.get("HACED_NOTE_ENCODER_PATH")
+        if local_encoder:
+            self.config["model"]["note_encoder_name"] = local_encoder
         if self.config["data"].get("note_text_key") != "notes_vi" or self.config["data"].get("notes_language") != "vi_original":
             raise ValueError("Inference PhoBERT yêu cầu notes_vi tiếng Việt gốc; không dùng notes tiếng Anh")
         if not self.config["model"].get("note_encoder_name"):

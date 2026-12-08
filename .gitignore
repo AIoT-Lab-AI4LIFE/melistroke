@@ -55,6 +55,7 @@ checkpoints/
 *.pth
 *.ckpt
 *.onnx
+stroke_inference/models/phobert-base-v2
 
 # =====================
 # Results & outputs
