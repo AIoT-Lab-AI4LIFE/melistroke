@@ -1,0 +1,79 @@
+name: bachmai-review
+x-python: &python
+  image: bachmai-review-api:local
+  build: ./api
+  depends_on:
+    db:
+      condition: service_healthy
+  networks: [storage]
+  security_opt: [no-new-privileges:true]
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: registry
+      POSTGRES_USER: registry_owner
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    networks: [storage]
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U registry_owner -d registry"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  ops:
+    <<: *python
+    profiles: [tools]
+    user: "${LOCAL_UID}:${LOCAL_GID}"
+    environment:
+      DB_USER: registry_owner
+      DB_PASS: ${POSTGRES_PASSWORD:?}
+      APP_PASSWORD: ${APP_PASSWORD:?}
+      DOCTOR_USER: ${DOCTOR_USER:?}
+      DOCTOR_PASSWORD: ${DOCTOR_PASSWORD:?}
+    volumes:
+      - ../data/raw/BachMai/BN1/raw-by-code-deid:/in/BN1/raw-by-code-deid:ro
+      - ../data/raw/BachMai/BN2/benh-an-dot-2-by-code-deid:/in/BN2/benh-an-dot-2-by-code-deid:ro
+      - ../data/raw/BachMai/BN3/benh-an-dot-3-by-code-deid:/in/BN3/benh-an-dot-3-by-code-deid:ro
+      - ../data/raw/BachMai/BN4/mimic-by-code-deid:/in/BN4/mimic-by-code-deid:ro
+      - ../results/bachmai_dataset_paper_enriched:/in/enriched:ro
+      - ../results/bachmai_dataset_paper_rules:/in/rules:ro
+      - ./private:/private
+      - ./checks:/checks:ro
+    entrypoint: ["python","admin.py"]
+  api:
+    <<: *python
+    environment:
+      DB_USER: registry_web
+      DB_PASS: ${APP_PASSWORD:?}
+    read_only: true
+    restart: unless-stopped
+    networks: [storage,front]
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health')"]
+      interval: 8s
+      timeout: 4s
+      retries: 10
+  web:
+    build: ./web
+    networks: [front]
+    restart: unless-stopped
+    ports: ["127.0.0.1:${WEB_PORT:-8463}:443"]
+    volumes:
+      - ./private/site.crt:/etc/nginx/site.crt:ro
+      - ./private/site.key:/etc/nginx/site.key:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL","curl -kfsS https://127.0.0.1/api/v1/health > /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+volumes:
+  pgdata:
+networks:
+  storage:
+    internal: true
+  front:
