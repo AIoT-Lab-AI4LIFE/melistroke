@@ -45,7 +45,23 @@ Thay `LT-MA_LUOT` bằng mã lượt được phép. Chọn một phạm vi tron
 
 Tắt tài khoản bằng `docker compose run --rm ops disable bs01`. Đóng các phân công trước khi tắt. Phiên đăng nhập có thời hạn 8 giờ.
 
-## Triển khai và nhập liệu
+## Chuyển website sang máy chủ khác bằng bản sao database
+
+Gói chuyển ngày 15/12/2026 gồm `restore.sh` và `private/bachmai_review.dump`. Máy đích cần Docker Engine, Docker Compose v2 (đã thử với 2.28.1) và kết nối để tải image, thư viện khi build. Không cần cài Python, Node, OpenSSL hay PostgreSQL trên máy đích. Không cần sao chép dữ liệu raw, hai báo cáo, `.env` hay chứng chỉ cũ.
+
+1. Trên máy đích, lấy code từ Git và vào thư mục `bachmai_review`. Đặt `restore.sh` cạnh `compose.yaml` nếu commit đã lấy chưa có script.
+2. Dùng SSH/SCP để chuyển riêng tệp `bachmai_review.dump` vào thư mục `private/` trên máy đích. Tệp chứa bệnh án, văn bản và bằng chứng nguồn, có nén nhưng không được mã hóa riêng. Giới hạn quyền truy cập và không đưa vào Git, image hoặc thư mục web.
+3. Chạy lệnh sau với database đích trống. Nếu lưu tệp ở nơi khác, truyền đường dẫn làm đối số duy nhất.
+
+```bash
+sh restore.sh
+```
+
+Script kiểm tra SHA-256 của đúng bản chuyển, từ chối ghi đè database đã có schema, tạo cấu hình cục bộ, nạp PostgreSQL trong một giao dịch, kiểm tra số lượng và khởi động web. Tài khoản `bacsi` giữ phân công và lịch sử với mật khẩu mới ở `DOCTOR_PASSWORD` trong `.env` trên máy đích. Bản chuyển không mang theo mật khẩu cũ hay phiên đăng nhập. Sau khi khôi phục, mở `https://localhost:8463` qua đường hầm SSH như trên. Các lần khởi động sau chỉ cần `docker compose up -d --wait`.
+
+Đây là ảnh chụp dữ liệu tại thời điểm xuất. Thay đổi ở máy cũ sau đó không tự đồng bộ sang máy mới. Script gắn với checksum của tệp này. Bản sao vận hành do `backup.sh` tạo có quy trình riêng.
+
+## Triển khai từ JSON và báo cáo phân tích
 
 ```bash
 ./deploy.sh
